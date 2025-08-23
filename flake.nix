@@ -1,4 +1,4 @@
-# /etc/nixos/templates/flake-rust.nix
+# flake.nix
 # ===================================================================
 # A Universal Rust Development Flake
 #
@@ -38,45 +38,6 @@
       # A helper library for fast, cached Rust builds.
       naersk-lib = pkgs.callPackage naersk { };
 
-      # ===================================================================
-      # --- Centralized Dependency Sets ---
-      #
-      # Instead of importing from a `deps` folder, all common dependency
-      # sets are defined here. Simply uncomment the set you need in the
-      # devShells below.
-      # ===================================================================
-
-      # Dependencies for Bevy game engine development.
-      bevyDeps = with pkgs; [
-        alsa-lib
-        libxkbcommon
-        wayland
-        xorg.libX11
-        xorg.libXcursor
-        pkg-config
-        cargo-watch # For hot-reloading
-      ];
-
-      # Dependencies for hardware/embedded development (example for ARM).
-      hardwareDeps = with pkgs; [
-        pkgsCross.armv7l-hf-multiplatform.stdenv.cc
-        openocd
-        gdb
-      ];
-
-      # Dependencies for WebAssembly (WASM) development.
-      webDeps = with pkgs; [
-        wasm-pack
-        cargo-watch
-      ];
-
-      # Dependencies for projects using GTK4.
-      gtkDeps = with pkgs; [
-        gtk4
-        glib
-        pkg-config
-      ];
-
     in
     {
       # ===================================================================
@@ -92,12 +53,6 @@
             rustToolchain
             pkgs.pkg-config # Often needed for -sys crates
             pkgs.openssl    # A very common dependency for web projects
-
-            # --- UNCOMMENT THE DEPENDENCY SET YOU NEED ---
-            # ++ bevyDeps
-            # ++ hardwareDeps
-            # ++ webDeps
-            # ++ gtkDeps
           ];
 
           # This environment variable is required by rust-analyzer.
