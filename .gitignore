@@ -3,7 +3,7 @@
 temp/
 
 # To store Cargo's subcommand output
-Cargo.lock
+# Cargo.lock
 
 # all that start with a dot except .gitignore
 .*
