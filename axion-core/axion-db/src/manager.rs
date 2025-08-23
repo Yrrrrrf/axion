@@ -7,7 +7,7 @@ use crate::{
     // IMPORTANT: Make RoutineKind accessible for matching
     metadata::{DatabaseMetadata, RoutineKind},
 };
-use comfy_table::{presets::UTF8_FULL, Cell, CellAlignment, Table}; // Import comfy-table
+use comfy_table::{Cell, CellAlignment, Table, presets::UTF8_FULL}; // Import comfy-table
 use owo_colors::OwoColorize; // Import the colorize trait
 use std::sync::Arc;
 use tracing::info;
@@ -102,7 +102,12 @@ impl ModelManager {
                     }
                 }
 
-                let schema_total = tables_count + views_count + enums_count + functions_count + procedures_count + triggers_count;
+                let schema_total = tables_count
+                    + views_count
+                    + enums_count
+                    + functions_count
+                    + procedures_count
+                    + triggers_count;
 
                 // --- Add to Grand Totals ---
                 total_tables += tables_count;
@@ -115,31 +120,70 @@ impl ModelManager {
                 // --- Build and Add the Row ---
                 table.add_row(vec![
                     Cell::new(schema_name).fg(comfy_table::Color::Cyan),
-                    Cell::new(tables_count).set_alignment(CellAlignment::Right).fg(comfy_table::Color::Blue),
-                    Cell::new(views_count).set_alignment(CellAlignment::Right).fg(comfy_table::Color::Green),
-                    Cell::new(enums_count).set_alignment(CellAlignment::Right).fg(comfy_table::Color::Magenta),
-                    Cell::new(functions_count).set_alignment(CellAlignment::Right).fg(comfy_table::Color::Red),
-                    Cell::new(procedures_count).set_alignment(CellAlignment::Right).fg(comfy_table::Color::Yellow),
-                    Cell::new(triggers_count).set_alignment(CellAlignment::Right).fg(comfy_table::Color::DarkYellow),
-                    Cell::new(schema_total).set_alignment(CellAlignment::Right).add_attribute(comfy_table::Attribute::Bold),
+                    Cell::new(tables_count)
+                        .set_alignment(CellAlignment::Right)
+                        .fg(comfy_table::Color::Blue),
+                    Cell::new(views_count)
+                        .set_alignment(CellAlignment::Right)
+                        .fg(comfy_table::Color::Green),
+                    Cell::new(enums_count)
+                        .set_alignment(CellAlignment::Right)
+                        .fg(comfy_table::Color::Magenta),
+                    Cell::new(functions_count)
+                        .set_alignment(CellAlignment::Right)
+                        .fg(comfy_table::Color::Red),
+                    Cell::new(procedures_count)
+                        .set_alignment(CellAlignment::Right)
+                        .fg(comfy_table::Color::Yellow),
+                    Cell::new(triggers_count)
+                        .set_alignment(CellAlignment::Right)
+                        .fg(comfy_table::Color::DarkYellow),
+                    Cell::new(schema_total)
+                        .set_alignment(CellAlignment::Right)
+                        .add_attribute(comfy_table::Attribute::Bold),
                 ]);
             }
         }
 
         // --- Grand Total Calculation ---
-        let grand_total = total_tables + total_views + total_enums + total_functions + total_procedures + total_triggers;
+        let grand_total = total_tables
+            + total_views
+            + total_enums
+            + total_functions
+            + total_procedures
+            + total_triggers;
 
         // --- Add the TOTAL row which will act as the footer ---
         // This row will have the bottom border of the table drawn after it.
         table.add_row(vec![
             Cell::new("TOTAL").add_attribute(comfy_table::Attribute::Bold),
-            Cell::new(total_tables).set_alignment(CellAlignment::Right).fg(comfy_table::Color::Blue).add_attribute(comfy_table::Attribute::Bold),
-            Cell::new(total_views).set_alignment(CellAlignment::Right).fg(comfy_table::Color::Green).add_attribute(comfy_table::Attribute::Bold),
-            Cell::new(total_enums).set_alignment(CellAlignment::Right).fg(comfy_table::Color::Magenta).add_attribute(comfy_table::Attribute::Bold),
-            Cell::new(total_functions).set_alignment(CellAlignment::Right).fg(comfy_table::Color::Red).add_attribute(comfy_table::Attribute::Bold),
-            Cell::new(total_procedures).set_alignment(CellAlignment::Right).fg(comfy_table::Color::Yellow).add_attribute(comfy_table::Attribute::Bold),
-            Cell::new(total_triggers).set_alignment(CellAlignment::Right).fg(comfy_table::Color::DarkYellow).add_attribute(comfy_table::Attribute::Bold),
-            Cell::new(grand_total).set_alignment(CellAlignment::Right).add_attribute(comfy_table::Attribute::Bold),
+            Cell::new(total_tables)
+                .set_alignment(CellAlignment::Right)
+                .fg(comfy_table::Color::Blue)
+                .add_attribute(comfy_table::Attribute::Bold),
+            Cell::new(total_views)
+                .set_alignment(CellAlignment::Right)
+                .fg(comfy_table::Color::Green)
+                .add_attribute(comfy_table::Attribute::Bold),
+            Cell::new(total_enums)
+                .set_alignment(CellAlignment::Right)
+                .fg(comfy_table::Color::Magenta)
+                .add_attribute(comfy_table::Attribute::Bold),
+            Cell::new(total_functions)
+                .set_alignment(CellAlignment::Right)
+                .fg(comfy_table::Color::Red)
+                .add_attribute(comfy_table::Attribute::Bold),
+            Cell::new(total_procedures)
+                .set_alignment(CellAlignment::Right)
+                .fg(comfy_table::Color::Yellow)
+                .add_attribute(comfy_table::Attribute::Bold),
+            Cell::new(total_triggers)
+                .set_alignment(CellAlignment::Right)
+                .fg(comfy_table::Color::DarkYellow)
+                .add_attribute(comfy_table::Attribute::Bold),
+            Cell::new(grand_total)
+                .set_alignment(CellAlignment::Right)
+                .add_attribute(comfy_table::Attribute::Bold),
         ]);
 
         // Print the title and the final table
@@ -164,7 +208,7 @@ impl ModelManager {
             if let Some(schema_data) = self.metadata.schemas.get(schema_name) {
                 for table_data in schema_data.tables.values() {
                     // This now uses the beautiful `Display` implementation we wrote for TableMetadata
-                    println!("{}\n", table_data);
+                    println!("{table_data}\n");
                 }
             }
         }
@@ -187,7 +231,7 @@ impl ModelManager {
             if let Some(schema_data) = self.metadata.schemas.get(schema_name) {
                 for view_data in schema_data.views.values() {
                     // Uses the `Display` implementation for ViewMetadata
-                    println!("{}\n", view_data);
+                    println!("{view_data}\n");
                 }
             }
         }
@@ -207,20 +251,20 @@ impl ModelManager {
         };
 
         for schema_name in schemas_to_display {
-            if let Some(schema_data) = self.metadata.schemas.get(schema_name) {
-                if !schema_data.enums.is_empty() {
-                    println!("Schema '{}':", schema_name.cyan().bold());
-                    for enum_data in schema_data.enums.values() {
-                        // Print the enum name, indented and in yellow.
-                        println!("  {}", enum_data.name.yellow());
+            if let Some(schema_data) = self.metadata.schemas.get(schema_name)
+                && !schema_data.enums.is_empty()
+            {
+                println!("Schema '{}':", schema_name.cyan().bold());
+                for enum_data in schema_data.enums.values() {
+                    // Print the enum name, indented and in yellow.
+                    println!("  {}", enum_data.name.yellow());
 
-                        // Format the values string, indented further, and styled.
-                        let values_str = format!("({})", enum_data.values.join(", "));
-                        println!("    {}", values_str.dimmed().italic());
+                    // Format the values string, indented further, and styled.
+                    let values_str = format!("({})", enum_data.values.join(", "));
+                    println!("    {}", values_str.dimmed().italic());
 
-                        // Add a blank line for spacing between enums.
-                        println!();
-                    }
+                    // Add a blank line for spacing between enums.
+                    println!();
                 }
             }
         }

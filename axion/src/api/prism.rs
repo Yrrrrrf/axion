@@ -135,7 +135,7 @@ impl PrismApi {
             debug!("{}", desc);
         }
         info!("===========================================");
-        let address = format!("http://{}:{}", host, port);
+        let address = format!("http://{host}:{port}");
         info!("📚 API documentation: {address}/docs");
         info!("📡 Server running at: {address}");
         info!("🏥 Health status: {address}/health");
@@ -178,7 +178,7 @@ impl PrismApi {
                 SocketAddr::from(([127, 0, 0, 1], self.config.port))
             });
 
-        println!("Binding to {}", socket_addr);
+        println!("Binding to {socket_addr}");
 
         // Create the listener with the resolved socket address
         let listener = TcpListener::bind(socket_addr).await?;

@@ -50,10 +50,7 @@ impl DbClient {
 
     pub async fn get_db_version(&self) -> DbResult<String> {
         debug!("Fetching database version...");
-        let query = match self.config.db_type {
-            // Simplified for brevity
-            _ => "SELECT version()",
-        };
+        let query = "SELECT version()";
         let (version,): (String,) = sqlx::query_as(query).fetch_one(&*self.pool).await?;
         debug!("Database version: {}", version);
         Ok(version)

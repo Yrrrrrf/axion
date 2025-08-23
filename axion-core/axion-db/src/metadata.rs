@@ -41,7 +41,7 @@ impl fmt::Debug for DatabaseMetadata {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "DatabaseMetadata ({} schemas):", self.schemas.len())?;
         for (name, schema) in &self.schemas {
-            writeln!(f, "{:#?}", schema)?;
+            writeln!(f, "{schema:#?}")?;
         }
         Ok(())
     }
@@ -108,8 +108,8 @@ impl fmt::Display for AxionDataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text => write!(f, "TEXT"),
-            Self::Integer(bits) => write!(f, "INT{}", bits),
-            Self::Float(bits) => write!(f, "FLOAT{}", bits),
+            Self::Integer(bits) => write!(f, "INT{bits}"),
+            Self::Float(bits) => write!(f, "FLOAT{bits}"),
             Self::Numeric => write!(f, "NUMERIC"),
             Self::Boolean => write!(f, "BOOL"),
             Self::Timestamp => write!(f, "TIMESTAMP"),
@@ -121,9 +121,9 @@ impl fmt::Display for AxionDataType {
             Self::Json => write!(f, "JSON"),
             Self::JsonB => write!(f, "JSONB"),
             Self::Inet => write!(f, "INET"),
-            Self::Enum(name) => write!(f, "{}", name),
-            Self::Array(inner) => write!(f, "{}[]", inner),
-            Self::Unsupported(name) => write!(f, "UNSUPPORTED({})", name),
+            Self::Enum(name) => write!(f, "{name}"),
+            Self::Array(inner) => write!(f, "{inner}[]"),
+            Self::Unsupported(name) => write!(f, "UNSUPPORTED({name})"),
         }
     }
 }
@@ -134,7 +134,7 @@ impl fmt::Debug for AxionDataType {
             Self::Enum(name) => f.debug_tuple("Enum").field(name).finish(),
             Self::Array(inner) => f.debug_tuple("Array").field(inner).finish(),
             Self::Unsupported(name) => f.debug_tuple("Unsupported").field(name).finish(),
-            _ => write!(f, "{}", self), // For simple variants, Display and Debug are the same
+            _ => write!(f, "{self}"), // For simple variants, Display and Debug are the same
         }
     }
 }
@@ -208,7 +208,7 @@ impl fmt::Display for ColumnMetadata {
             _ => Box::new(binding.style(type_style)),
         };
 
-        write!(f, "{:<20}", axion_type_display)?;
+        write!(f, "{axion_type_display:<20}")?;
 
         // 4. Constraints (PK, FK)
         let mut constraints = Vec::new();
@@ -257,7 +257,7 @@ impl fmt::Display for TableMetadata {
 
         // Print columns
         for col in &self.columns {
-            writeln!(f, "{}", col)?;
+            writeln!(f, "{col}")?;
         }
         Ok(())
     }
@@ -269,7 +269,7 @@ impl fmt::Debug for TableMetadata {
         write_field!(f, "Comment", &self.comment)?;
         writeln!(f, "  Columns ({}):", self.columns.len())?;
         for col in &self.columns {
-            writeln!(f, "{:#?}", col)?;
+            writeln!(f, "{col:#?}")?;
         }
         Ok(())
     }
@@ -296,7 +296,7 @@ impl fmt::Display for ViewMetadata {
         )?;
 
         for col in &self.columns {
-            writeln!(f, "{}", col)?;
+            writeln!(f, "{col}")?;
         }
         Ok(())
     }
@@ -314,7 +314,7 @@ impl fmt::Debug for ViewMetadata {
         }
         writeln!(f, "  Columns ({}):", self.columns.len())?;
         for col in &self.columns {
-            writeln!(f, "{:#?}", col)?;
+            writeln!(f, "{col:#?}")?;
         }
         Ok(())
     }

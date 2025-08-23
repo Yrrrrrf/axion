@@ -4,7 +4,7 @@
 package.version = "0.0.4"
 members = [
     "axion",
-    # "axion-core/axion-db",
+    "axion-core/axion-db",
     # "axion-core/axion-server",
     # "axion-macros"
 ]
@@ -17,15 +17,24 @@ exclude = [
 
 # ignore some of the directories...
 
+# # COMPILE OPTIMIZATION ------------------------------------------------------------------------
+# [profile.dev]
+# opt-level = 0  # no optimizations (fastest compile time, slowest runtime)
 
-# COMPILE OPTIMIZATION ... (keep existing settings) ...
+# [profile.dev.package."*"]
+# opt-level = 3  # Optimize the dependencies at the highest level
+
+# [profile.release]
+# opt-level = 3  # full optimizations
+# lto = true     # link-time optimizations for better runtime performance
+
 
 # WORKSPACE DEPENDENCIES ---------------------------------------------------------------------
 [workspace.dependencies]
 
 # Internal crates
-axion-db = { workspace = true }
-axion-server = { workspace = true }
+# axion-db = { workspace = true }
+# axion-server = { workspace = true }
 # axion-macros = { workspace = true } # Keep optional if it's a feature
 
 # Web framework and HTTP utilities

@@ -4,17 +4,12 @@ use serde::{Deserialize, Serialize};
 use sqlx::any::AnyConnectOptions;
 use std::str::FromStr;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub enum DatabaseType {
+    #[default]
     Postgres,
     Mysql,
     Sqlite,
-}
-
-impl Default for DatabaseType {
-    fn default() -> Self {
-        DatabaseType::Postgres // Default to Postgres
-    }
 }
 
 impl FromStr for DatabaseType {
@@ -25,7 +20,7 @@ impl FromStr for DatabaseType {
             "postgres" | "postgresql" => Ok(DatabaseType::Postgres),
             "mysql" | "mariadb" => Ok(DatabaseType::Mysql),
             "sqlite" => Ok(DatabaseType::Sqlite),
-            _ => Err(DbError::Config(format!("Unsupported database type: {}", s))),
+            _ => Err(DbError::Config(format!("Unsupported database type: {s}"))),
         }
     }
 }
@@ -167,7 +162,7 @@ impl DbConfig {
                 if path.is_empty() {
                     Ok("sqlite::memory:".to_string()) // In-memory if path is empty
                 } else {
-                    Ok(format!("sqlite:{}", path))
+                    Ok(format!("sqlite:{path}"))
                 }
             }
         }
@@ -176,7 +171,7 @@ impl DbConfig {
     pub fn to_sqlx_any_options(&self) -> DbResult<sqlx::any::AnyConnectOptions> {
         let cs = self.build_connection_string()?;
         AnyConnectOptions::from_str(&cs).map_err(|e| {
-            DbError::Config(format!("Failed to parse connection string for sqlx: {}", e))
+            DbError::Config(format!("Failed to parse connection string for sqlx: {e}"))
         })
     }
 }

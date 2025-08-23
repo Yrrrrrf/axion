@@ -1,7 +1,6 @@
 #![allow(unused)]
 // axion/examples/axion_db_test.rs
 
-
 use axion_db::prelude::*;
 use tracing::error;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -52,24 +51,24 @@ async fn main() -> DbResult<()> {
         // * A-Hub schemas
         "agnostic",
         "infrastruct",
-        "hr",
-        "academic",
-        "course_offer",
-        "student",
-        "library",
+        // "hr",
+        // "academic",
+        // "course_offer",
+        // "student",
+        // "library",
     ];
 
-    // Display a summary of everything found.
-    // model_manager.display_summary();
-
     // Display a detailed breakdown of tables from specific schemas.
-    // model_manager.display_tables(&schemas);
+    model_manager.display_tables(&schemas);
 
-    // // Display a detailed breakdown of all discovered views.
-    model_manager.display_views(&[]); // Empty slice means "all schemas"
+    // // // Display a detailed breakdown of all discovered views.
+    // model_manager.display_views(&[]); // Empty slice means "all schemas"
 
-    // Display a summary of all discovered enums.
-    model_manager.display_enums(&[]);
+    // // Display a summary of all discovered enums.
+    // model_manager.display_enums(&[]);
+
+    // Display a summary of everything found.
+    model_manager.display_summary();
 
     Ok(())
 }

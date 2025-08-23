@@ -224,8 +224,7 @@ impl Introspector for PostgresIntrospector {
 
         if column_rows.is_empty() {
             return Err(DbError::Introspection(format!(
-                "Table {}.{} not found or has no columns",
-                schema_name, table_name
+                "Table {schema_name}.{table_name} not found or has no columns"
             )));
         }
 

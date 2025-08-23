@@ -31,10 +31,10 @@ impl TypeMapper for PostgresTypeMapper {
         }
 
         // Handle User-Defined types next (this is for custom enums)
-        if sql_type == "USER-DEFINED" {
-            if let Some(udt) = udt_name {
-                return AxionDataType::Enum(udt.to_string());
-            }
+        if sql_type == "USER-DEFINED"
+            && let Some(udt) = udt_name
+        {
+            return AxionDataType::Enum(udt.to_string());
         }
 
         // Handle all other standard types
