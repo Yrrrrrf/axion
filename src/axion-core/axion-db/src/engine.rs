@@ -1,0 +1,991 @@
+//! Shared operation engine. One graph generation and transaction per operation.
+use std::{
+    any::Any,
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
+
+use async_trait::async_trait;
+use futures::future::BoxFuture;
+use serde_json::{Map, Value, json};
+use thiserror::Error;
+
+pub use crate::contract::ReadLimits;
+use crate::{
+    contract::{
+        Filter, Operation, QuerySpec, RecordRef, Relationship, Resource, ResourceId, Routine,
+        SchemaGraph, Traverse,
+    },
+    validation::{self, Purpose},
+};
+
+/// Optional per-request execution context (caller identity, tenant scope, session variables).
+///
+/// Drivers that enforce database-level permissions (e.g. SurrealDB `$auth`, PostgreSQL RLS)
+/// can inspect this context in [`BackendAdapter::begin_with`] and [`BackendAdapter::execute_direct`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecutionContext {
+    /// Bearer/session token for database-native record authentication (e.g. SurrealDB `$auth`).
+    pub token: Option<String>,
+    /// Arbitrary caller claims (user id, roles, tenant id).
+    pub claims: Value,
+    /// Optional namespace override for multi-tenant backends.
+    pub namespace: Option<String>,
+    /// Optional database override for multi-tenant backends.
+    pub database: Option<String>,
+    /// Driver-specific session variables (e.g. PostgreSQL `SET LOCAL` or SurrealQL `LET`).
+    pub session: BTreeMap<String, Value>,
+}
+
+impl ExecutionContext {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+    pub fn with_claims(mut self, claims: Value) -> Self {
+        self.claims = claims;
+        self
+    }
+    pub fn with_scope(mut self, namespace: impl Into<String>, database: impl Into<String>) -> Self {
+        self.namespace = Some(namespace.into());
+        self.database = Some(database.into());
+        self
+    }
+    pub fn with_var(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.session.insert(key.into(), value);
+        self
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    InvalidRecord(String),
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("Record not found")]
+    Missing,
+    #[error("Database constraint conflict")]
+    Conflict,
+    /// Retryable concurrency/snapshot failure (e.g. Turso MVCC `BusySnapshot`, SurrealDB OCC conflict).
+    #[error("Transient backend conflict: {0}")]
+    Transient(String),
+    /// Opaque driver/backend error (never leaked directly to HTTP clients).
+    #[error("Database operation failed")]
+    Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl EngineError {
+    /// Wrap any driver-specific error into [`EngineError::Backend`].
+    pub fn backend(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Backend(Box::new(error))
+    }
+    /// Construct a retryable MVCC/OCC conflict error.
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self::Transient(message.into())
+    }
+}
+
+#[derive(Debug)]
+pub enum BackendResult {
+    Rows(Vec<Value>),
+    Record(Option<Value>),
+    Count(u64),
+    /// Supports bridging a dynamically typed adapter.
+    DeleteValue(Value),
+}
+
+#[async_trait]
+pub trait BackendTransaction: Send {
+    async fn execute(
+        &mut self,
+        resource: &Resource,
+        operation: &Operation,
+    ) -> Result<BackendResult, EngineError>;
+    async fn traverse(
+        &mut self,
+        source: &Resource,
+        target: &Resource,
+        backing: Option<&Resource>,
+        relationship: &Relationship,
+        operation: &Traverse,
+    ) -> Result<Vec<Value>, EngineError> {
+        if relationship.kind != "foreign_key" || backing.is_some() {
+            return Err(unsupported("Relationship traversal unsupported"));
+        }
+        traverse_fk(self, source, target, relationship, operation).await
+    }
+    async fn invoke(
+        &mut self,
+        _routine: &Routine,
+        _arguments: Value,
+    ) -> Result<Value, EngineError> {
+        Err(unsupported("Routine invocation unsupported"))
+    }
+    async fn commit(self: Box<Self>) -> Result<(), EngineError>;
+    async fn rollback(self: Box<Self>) -> Result<(), EngineError>;
+}
+#[async_trait]
+pub trait BackendAdapter: Send + Sync {
+    async fn discover(
+        &self,
+        namespaces: &[String],
+        source: &str,
+    ) -> Result<SchemaGraph, EngineError>;
+    async fn begin(&self) -> Result<Box<dyn BackendTransaction>, EngineError>;
+    /// Begin a transaction with per-request [`ExecutionContext`] (defaults to [`Self::begin`]).
+    async fn begin_with(
+        &self,
+        _ctx: &ExecutionContext,
+    ) -> Result<Box<dyn BackendTransaction>, EngineError> {
+        self.begin().await
+    }
+    /// Optional fast-path single-statement execution without an explicit `BEGIN`/`COMMIT`.
+    ///
+    /// Return `Some(result)` when the driver can execute `operation` atomically in one round-trip
+    /// (e.g. pool-direct reads on PostgreSQL/SQLite, or standalone statements on SurrealDB/Turso).
+    async fn execute_direct(
+        &self,
+        _resource: &Resource,
+        _operation: &Operation,
+        _ctx: &ExecutionContext,
+    ) -> Option<Result<BackendResult, EngineError>> {
+        None
+    }
+    /// Optional driver-native raw query escape hatch (SQL, SurrealQL, etc.).
+    async fn exec_raw(&self, _query: &str, _params: Value) -> Result<Value, EngineError> {
+        Err(unsupported("Adapter does not support raw query execution"))
+    }
+    async fn ping(&self) -> bool;
+    fn fork(&self) -> Result<Arc<dyn BackendAdapter>, EngineError> {
+        Err(unsupported("Adapter does not support refresh"))
+    }
+    /// Optional downcast hook so [`Engine::adapter`] can expose driver-specific handles cleanly.
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
+    fn normalize_identity(
+        &self,
+        resource: &Resource,
+        values: Vec<(String, Value)>,
+    ) -> Result<Vec<(String, Value)>, EngineError> {
+        normalize_identity(resource, values, true)
+    }
+    fn encode_reference(
+        &self,
+        resource: &Resource,
+        id: ResourceId,
+        values: Vec<(String, Value)>,
+    ) -> Result<RecordRef, EngineError> {
+        RecordRef::from_identity(id, &resource.identity_spec, &values)
+            .map_err(|e| invalid(e.to_string()))
+    }
+    fn decode_reference(
+        &self,
+        resource: &Resource,
+        reference: &RecordRef,
+    ) -> Result<Vec<(String, Value)>, EngineError> {
+        reference
+            .decoded_identity_for_spec(&resource.identity_spec)
+            .map_err(|e| invalid(e.to_string()))
+    }
+}
+
+fn index_resources(graph: &SchemaGraph) -> Arc<HashMap<ResourceId, usize>> {
+    Arc::new(
+        graph
+            .resources
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.resource_id(&graph.source), i))
+            .collect(),
+    )
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    adapter: Arc<dyn BackendAdapter>,
+    graph: Arc<SchemaGraph>,
+    resource_index: Arc<HashMap<ResourceId, usize>>,
+    namespaces: Arc<[String]>,
+    limits: ReadLimits,
+}
+impl Engine {
+    pub async fn discover(
+        adapter: Arc<dyn BackendAdapter>,
+        namespaces: Vec<String>,
+        source: impl Into<String>,
+    ) -> Result<Self, EngineError> {
+        let graph = adapter.discover(&namespaces, &source.into()).await?;
+        graph.validate().map_err(|e| invalid(e.to_string()))?;
+        let resource_index = index_resources(&graph);
+        Ok(Self {
+            adapter,
+            graph: Arc::new(graph),
+            resource_index,
+            namespaces: namespaces.into(),
+            limits: ReadLimits::default(),
+        })
+    }
+    pub fn graph(&self) -> &SchemaGraph {
+        &self.graph
+    }
+    pub fn with_graph(&self, graph: SchemaGraph) -> Result<Self, EngineError> {
+        graph.validate().map_err(|e| invalid(e.to_string()))?;
+        let resource_index = index_resources(&graph);
+        Ok(Self {
+            graph: Arc::new(graph),
+            resource_index,
+            ..self.clone()
+        })
+    }
+    pub fn with_limits(self, limits: ReadLimits) -> Result<Self, EngineError> {
+        limits.validate().map_err(|e| invalid(e.to_string()))?;
+        Ok(Self { limits, ..self })
+    }
+    pub async fn rediscover(&self) -> Result<Self, EngineError> {
+        Self::discover(
+            self.adapter.fork()?,
+            self.namespaces.to_vec(),
+            self.graph.source.clone(),
+        )
+        .await?
+        .with_limits(self.limits.clone())
+    }
+    pub async fn ping(&self) -> bool {
+        self.adapter.ping().await
+    }
+    /// Downcast the underlying [`BackendAdapter`] to a concrete driver type (e.g. `PostgresAdapter`).
+    pub fn adapter<T: BackendAdapter + 'static>(&self) -> Option<&T> {
+        self.adapter.as_any()?.downcast_ref::<T>()
+    }
+    /// Execute a driver-native raw query (SQL, SurrealQL, etc.) with optional JSON parameters.
+    pub async fn exec_raw(&self, query: &str, params: Value) -> Result<Value, EngineError> {
+        self.adapter.exec_raw(query, params).await
+    }
+    /// Execute a native SQL statement on the underlying SQL backend, returning rows affected.
+    pub async fn exec_raw_sql(&self, sql: &str) -> Result<u64, EngineError> {
+        let result = self.exec_raw(sql, Value::Null).await?;
+        result
+            .get("rows_affected")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| bad_record("Adapter did not return rows_affected"))
+    }
+    pub fn parse_identity(
+        &self,
+        resource: &Resource,
+        pairs: Vec<(String, Value)>,
+    ) -> Result<Vec<(String, Value)>, EngineError> {
+        self.adapter
+            .normalize_identity(resource, normalize_identity(resource, pairs, false)?)
+    }
+    pub fn resolve_ref(&self, reference: &RecordRef) -> Result<Vec<(String, Value)>, EngineError> {
+        let resource = self.resource(&reference.resource)?;
+        self.adapter.normalize_identity(
+            resource,
+            self.adapter.decode_reference(resource, reference)?,
+        )
+    }
+    pub fn reference(
+        &self,
+        id: ResourceId,
+        values: Vec<(String, Value)>,
+    ) -> Result<RecordRef, EngineError> {
+        let resource = self.resource(&id)?;
+        self.adapter.encode_reference(
+            resource,
+            id,
+            self.adapter.normalize_identity(resource, values)?,
+        )
+    }
+    pub async fn read(&self, resource: ResourceId, query: QuerySpec) -> Result<Value, EngineError> {
+        self.execute(read_operation(resource, query, vec![])).await
+    }
+    pub async fn mutate(
+        &self,
+        reference: &RecordRef,
+        values: Vec<(String, Value)>,
+        unset: Vec<String>,
+    ) -> Result<Value, EngineError> {
+        self.execute(Operation {
+            kind: "update".into(),
+            resource: reference.resource.clone(),
+            query: Default::default(),
+            identity: self.resolve_ref(reference)?,
+            values,
+            unset,
+        })
+        .await
+    }
+    pub async fn execute(&self, operation: Operation) -> Result<Value, EngineError> {
+        self.run(operation, false, &ExecutionContext::default())
+            .await
+    }
+    pub async fn execute_with(
+        &self,
+        operation: Operation,
+        ctx: &ExecutionContext,
+    ) -> Result<Value, EngineError> {
+        self.run(operation, false, ctx).await
+    }
+    pub async fn execute_http(&self, operation: Operation) -> Result<Value, EngineError> {
+        self.run(operation, true, &ExecutionContext::default())
+            .await
+    }
+    pub async fn execute_http_with(
+        &self,
+        operation: Operation,
+        ctx: &ExecutionContext,
+    ) -> Result<Value, EngineError> {
+        self.run(operation, true, ctx).await
+    }
+    async fn run(
+        &self,
+        mut operation: Operation,
+        http: bool,
+        ctx: &ExecutionContext,
+    ) -> Result<Value, EngineError> {
+        operation.validate().map_err(|e| invalid(e.to_string()))?;
+        let resource = self.resource(&operation.resource)?;
+        if !self.supports(resource, &operation.kind) {
+            return Err(unsupported("Operation unsupported for resource"));
+        }
+        if !operation.identity.is_empty() || matches!(operation.kind.as_str(), "update" | "delete")
+        {
+            operation.identity = self
+                .adapter
+                .normalize_identity(resource, operation.identity)?;
+        }
+        match operation.kind.as_str() {
+            "create" | "update" => {
+                let purpose = if operation.kind == "create" {
+                    Purpose::Create
+                } else {
+                    Purpose::Update
+                };
+                let value = Value::Object(operation.values.into_iter().collect());
+                operation.values = object(validation::normalize_record(resource, purpose, value)?)?
+                    .into_iter()
+                    .collect();
+                validation::validate_unset(
+                    resource,
+                    &operation.unset,
+                    self.graph.capabilities.unset_fields,
+                )?;
+            }
+            "read" | "delete" if operation.values.is_empty() && operation.unset.is_empty() => (),
+            "read" | "delete" => return Err(invalid("Values require a mutation")),
+            _ => return Err(unsupported("Operation unsupported")),
+        }
+        if operation.kind == "read" {
+            self.validate_query(resource, &mut operation.query, 0)?;
+            if operation.query.expand.is_empty() {
+                let raw = read_operation(
+                    operation.resource.clone(),
+                    raw_query(&operation.query),
+                    operation.identity.clone(),
+                );
+                if let Some(direct) = self.adapter.execute_direct(resource, &raw, ctx).await {
+                    let rows = match direct? {
+                        BackendResult::Rows(rows) => rows,
+                        _ => return Err(bad_record("Adapter did not return rows")),
+                    };
+                    if rows.len() > self.limits.max_nodes {
+                        return Err(invalid("Read record limit exceeded"));
+                    }
+                    return shape_flat_rows(resource, rows, &operation.query);
+                }
+            }
+        }
+        let mut tx = self.adapter.begin_with(ctx).await?;
+        let result = if operation.kind == "read" {
+            Reader::new(self, tx.as_mut())
+                .read(resource, operation)
+                .await
+        } else {
+            async {
+                let result = tx.execute(resource, &operation).await?;
+                match (operation.kind.as_str(), result) {
+                    ("create" | "update", BackendResult::Record(Some(row))) => {
+                        validation::normalize_record(resource, Purpose::Read, row)
+                    }
+                    ("create", BackendResult::Record(None)) => {
+                        Err(bad_record("Adapter did not return the created record"))
+                    }
+                    ("update", BackendResult::Record(None)) if http => Err(EngineError::Missing),
+                    ("update", BackendResult::Record(None)) => Ok(Value::Null),
+                    ("delete", BackendResult::Count(0)) if http => Err(EngineError::Missing),
+                    ("delete", BackendResult::Count(count)) => Ok(json!(count)),
+                    ("delete", BackendResult::DeleteValue(value)) if http => {
+                        if truthy(&value) {
+                            Ok(Value::Null)
+                        } else {
+                            Err(EngineError::Missing)
+                        }
+                    }
+                    ("delete", BackendResult::DeleteValue(value)) => {
+                        if value.as_u64().is_some() {
+                            Ok(value)
+                        } else {
+                            Err(bad_record("Adapter did not return a deletion count"))
+                        }
+                    }
+                    _ => Err(bad_record("Adapter returned the wrong operation result")),
+                }
+            }
+            .await
+        };
+        finish(tx, result).await
+    }
+    pub async fn traverse(&self, mut op: Traverse) -> Result<Value, EngineError> {
+        op.validate().map_err(|e| invalid(e.to_string()))?;
+        let ep = self.traversal(&op.relationship, &op.direction)?;
+        self.validate_edge(ep.backing, &mut op.edge_filters, op.with_edge)?;
+        if op.with_edge && op.query.result.cardinality != "many" {
+            return Err(invalid("Edge results require many cardinality"));
+        }
+        op.identity = self.adapter.normalize_identity(ep.source, op.identity)?;
+        self.validate_query(ep.target, &mut op.query, 0)?;
+        let mut tx = self.adapter.begin().await?;
+        let result = Reader::new(self, tx.as_mut()).related(op).await;
+        finish(tx, result).await
+    }
+    pub async fn invoke_http(
+        &self,
+        routine: &Routine,
+        arguments: Value,
+    ) -> Result<Value, EngineError> {
+        self.invoke(routine, arguments).await
+    }
+    pub async fn invoke(&self, routine: &Routine, arguments: Value) -> Result<Value, EngineError> {
+        let routine = self
+            .graph
+            .routines
+            .iter()
+            .find(|r| *r == routine)
+            .ok_or(EngineError::Missing)?;
+        if !routine.supported
+            || !self
+                .graph
+                .capabilities
+                .operations
+                .iter()
+                .any(|op| op == "invoke")
+        {
+            return Err(unsupported("Routine invocation unsupported"));
+        }
+        let args = validation::normalize_routine_args(routine, arguments)?;
+        let mut tx = self.adapter.begin().await?;
+        let result = async {
+            let result = tx.invoke(routine, args).await?;
+            validation::normalize_routine_output(routine, result)
+        }
+        .await;
+        finish(tx, result).await
+    }
+    fn supports(&self, resource: &Resource, operation: &str) -> bool {
+        resource.supported_operations.iter().any(|v| v == operation)
+            && self
+                .graph
+                .capabilities
+                .operations
+                .iter()
+                .any(|v| v == operation)
+    }
+    fn resource(&self, id: &ResourceId) -> Result<&Resource, EngineError> {
+        self.resource_index
+            .get(id)
+            .map(|&idx| &self.graph.resources[idx])
+            .ok_or(EngineError::Missing)
+    }
+    fn traversal(&self, id: &str, direction: &str) -> Result<Endpoints<'_>, EngineError> {
+        let relation = self
+            .graph
+            .relationships
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| invalid("Unknown or excluded relationship"))?;
+        if !self
+            .graph
+            .capabilities
+            .relationships
+            .contains(&relation.kind)
+        {
+            return Err(unsupported("Relationship kind unsupported"));
+        }
+        let locate = |id| {
+            self.graph
+                .resource(id)
+                .ok_or_else(|| invalid("Unknown or excluded relationship endpoint"))
+        };
+        let (source, target) = match direction {
+            "out" => (locate(&relation.source)?, locate(&relation.target)?),
+            "in" => (locate(&relation.target)?, locate(&relation.source)?),
+            _ => return Err(invalid("Invalid traversal direction")),
+        };
+        let backing = relation.backing_resource.as_ref().map(locate).transpose()?;
+        if source.identity_spec.components.is_empty()
+            || !self.supports(source, "read")
+            || !self.supports(target, "read")
+            || backing.is_some_and(|b| !self.supports(b, "read"))
+        {
+            return Err(invalid(
+                "Relationship endpoint is not readable or addressable",
+            ));
+        }
+        Ok(Endpoints {
+            relation,
+            source,
+            target,
+            backing,
+        })
+    }
+    fn validate_edge(
+        &self,
+        backing: Option<&Resource>,
+        filters: &mut [Filter],
+        with_edge: bool,
+    ) -> Result<(), EngineError> {
+        if let Some(b) = backing {
+            validation::normalize_filters(b, &self.graph.capabilities, filters)?;
+        } else if with_edge || !filters.is_empty() {
+            return Err(invalid("Relationship has no edge resource"));
+        }
+        Ok(())
+    }
+    fn validate_query(
+        &self,
+        resource: &Resource,
+        query: &mut QuerySpec,
+        depth: usize,
+    ) -> Result<(), EngineError> {
+        let caps = &self.graph.capabilities;
+        if !self.supports(resource, "read") {
+            return Err(invalid("Resource is not readable"));
+        }
+        if query.limit == 0 || query.limit > self.limits.max_limit || query.offset > i64::MAX as u64
+        {
+            return Err(invalid("Invalid pagination"));
+        }
+        validation::normalize_filters(resource, caps, &mut query.filters)?;
+        if (!caps.sorting && !query.sort.is_empty())
+            || query
+                .sort
+                .iter()
+                .any(|s| resource.column(&s.field).is_none())
+        {
+            return Err(invalid("Sorting unsupported or field unknown"));
+        }
+        let scalar = query.result.cardinality == "scalar";
+        if (!query.projection.is_empty() || scalar) && !caps.projection {
+            return Err(invalid("Projection unsupported"));
+        }
+        if scalar {
+            selection_type(resource, &query.result.field)?;
+        }
+        for path in &query.projection {
+            selection_type(resource, path)?;
+        }
+        if !query.expand.is_empty() && (!caps.expansion || depth >= self.limits.max_depth) {
+            return Err(invalid("Expansion unsupported or depth exceeded"));
+        }
+        let mut aliases = HashSet::new();
+        for e in &mut query.expand {
+            if resource.column(&e.alias).is_some() || !aliases.insert(e.alias.clone()) {
+                return Err(invalid("Invalid or conflicting expansion alias"));
+            }
+            let ep = self.traversal(&e.relationship, &e.direction)?;
+            if resource.resource_id(&self.graph.source) != ep.source.resource_id(&self.graph.source)
+            {
+                return Err(invalid("Expansion starts at another resource"));
+            }
+            self.validate_edge(ep.backing, &mut e.edge_filters, e.with_edge)?;
+            self.validate_query(ep.target, &mut e.query, depth + 1)?;
+        }
+        Ok(())
+    }
+}
+struct Endpoints<'a> {
+    relation: &'a Relationship,
+    source: &'a Resource,
+    target: &'a Resource,
+    backing: Option<&'a Resource>,
+}
+struct Reader<'a> {
+    engine: &'a Engine,
+    tx: &'a mut dyn BackendTransaction,
+    queries: usize,
+    nodes: usize,
+}
+impl<'a> Reader<'a> {
+    fn new(engine: &'a Engine, tx: &'a mut dyn BackendTransaction) -> Self {
+        Self {
+            engine,
+            tx,
+            queries: 0,
+            nodes: 0,
+        }
+    }
+    fn query(&mut self) -> Result<(), EngineError> {
+        if self.queries >= self.engine.limits.max_queries {
+            return Err(invalid("Expansion query budget exceeded"));
+        }
+        self.queries += 1;
+        Ok(())
+    }
+    fn account(&mut self, rows: &[Value], limit: u64, edges: bool) -> Result<(), EngineError> {
+        if rows.len() as u64 > limit {
+            return Err(bad_record("Adapter exceeded the requested row limit"));
+        }
+        self.nodes += rows.len() * if edges { 2 } else { 1 };
+        if self.nodes > self.engine.limits.max_nodes {
+            return Err(invalid("Expansion node budget exceeded"));
+        }
+        Ok(())
+    }
+    async fn read(&mut self, resource: &Resource, mut op: Operation) -> Result<Value, EngineError> {
+        let query = std::mem::take(&mut op.query);
+        op.query = raw_query(&query);
+        self.query()?;
+        let rows = rows(self.tx.execute(resource, &op).await?)?;
+        self.account(&rows, query.limit, false)?;
+        self.shape(resource, rows, &query).await
+    }
+    fn related<'b>(&'b mut self, mut op: Traverse) -> BoxFuture<'b, Result<Value, EngineError>> {
+        Box::pin(async move {
+            let ep = self.engine.traversal(&op.relationship, &op.direction)?;
+            let query = std::mem::take(&mut op.query);
+            op.query = raw_query(&query);
+            self.query()?;
+            let rows = self
+                .tx
+                .traverse(ep.source, ep.target, ep.backing, ep.relation, &op)
+                .await?;
+            self.account(&rows, query.limit, op.with_edge)?;
+            if !op.with_edge {
+                return self.shape(ep.target, rows, &query).await;
+            }
+            let backing = ep
+                .backing
+                .ok_or_else(|| invalid("Relationship has no edge resource"))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for pair in rows {
+                let mut pair = object(pair).map_err(|_| bad_record("Invalid edge result"))?;
+                if pair.len() != 2 {
+                    return Err(bad_record("Invalid edge result"));
+                }
+                let record = pair
+                    .remove("record")
+                    .ok_or_else(|| bad_record("Invalid edge result"))?;
+                let edge = pair
+                    .remove("edge")
+                    .ok_or_else(|| bad_record("Invalid edge result"))?;
+                let identity = self.row_identity(backing, &edge)?;
+                let reference = self
+                    .engine
+                    .adapter
+                    .encode_reference(
+                        backing,
+                        backing.resource_id(&self.engine.graph.source),
+                        identity,
+                    )
+                    .map_err(|_| bad_record("Invalid edge identity"))?;
+                let edge = validation::normalize_record(backing, Purpose::Read, edge)?;
+                let record = self.shape(ep.target, vec![record], &query).await?;
+                out.push(json!({"record":record[0],"edge":edge,"ref":reference}));
+            }
+            Ok(Value::Array(out))
+        })
+    }
+    fn row_identity(
+        &self,
+        resource: &Resource,
+        row: &Value,
+    ) -> Result<Vec<(String, Value)>, EngineError> {
+        let values = resource
+            .identity_spec
+            .names()
+            .map(|name| {
+                row.get(name)
+                    .cloned()
+                    .map(|v| (name.to_owned(), v))
+                    .ok_or_else(|| bad_record("Missing identity component"))
+            })
+            .collect::<Result<_, _>>()?;
+        self.engine
+            .adapter
+            .normalize_identity(resource, values)
+            .map_err(|_| bad_record("Invalid adapter identity"))
+    }
+    async fn shape(
+        &mut self,
+        resource: &Resource,
+        rows: Vec<Value>,
+        q: &QuerySpec,
+    ) -> Result<Value, EngineError> {
+        let many = q.result.cardinality == "many";
+        if !many && rows.len() > 1 {
+            return Err(invalid("Result cardinality exceeded"));
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let needs_expand = q.result.cardinality != "scalar" && !q.expand.is_empty();
+            let identity = if needs_expand {
+                Some(self.row_identity(resource, &row)?)
+            } else {
+                None
+            };
+            let mut data = shape_row(resource, row, q)?;
+            if let Some(identity) = identity {
+                for e in &q.expand {
+                    let nested = self
+                        .related(Traverse {
+                            relationship: e.relationship.clone(),
+                            query: e.query.clone(),
+                            identity: identity.clone(),
+                            direction: e.direction.clone(),
+                            edge_filters: e.edge_filters.clone(),
+                            with_edge: e.with_edge,
+                        })
+                        .await?;
+                    data.as_object_mut()
+                        .ok_or_else(|| bad_record("Invalid adapter record"))?
+                        .insert(e.alias.clone(), nested);
+                }
+            }
+            out.push(data);
+        }
+        Ok(if many {
+            Value::Array(out)
+        } else {
+            out.pop().unwrap_or(Value::Null)
+        })
+    }
+}
+fn shape_row(resource: &Resource, row: Value, q: &QuerySpec) -> Result<Value, EngineError> {
+    let data = validation::normalize_record(resource, Purpose::Read, row)?;
+    if q.result.cardinality == "scalar" {
+        return Ok(q
+            .result
+            .field
+            .iter()
+            .try_fold(&data, |v, k| v.get(k))
+            .cloned()
+            .unwrap_or(Value::Null));
+    }
+    if !q.projection.is_empty() {
+        let mut result = Map::new();
+        for path in &q.projection {
+            project(&mut result, &data, path);
+        }
+        return Ok(Value::Object(result));
+    }
+    Ok(data)
+}
+fn shape_flat_rows(
+    resource: &Resource,
+    rows: Vec<Value>,
+    q: &QuerySpec,
+) -> Result<Value, EngineError> {
+    let many = q.result.cardinality == "many";
+    if !many && rows.len() > 1 {
+        return Err(invalid("Result cardinality exceeded"));
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(shape_row(resource, row, q)?);
+    }
+    Ok(if many {
+        Value::Array(out)
+    } else {
+        out.pop().unwrap_or(Value::Null)
+    })
+}
+fn raw_query(q: &QuerySpec) -> QuerySpec {
+    QuerySpec {
+        projection: vec![],
+        expand: vec![],
+        result: Default::default(),
+        ..q.clone()
+    }
+}
+fn read_operation(
+    resource: ResourceId,
+    query: QuerySpec,
+    identity: Vec<(String, Value)>,
+) -> Operation {
+    Operation {
+        kind: "read".into(),
+        resource,
+        query,
+        identity,
+        values: vec![],
+        unset: vec![],
+    }
+}
+fn rows(result: BackendResult) -> Result<Vec<Value>, EngineError> {
+    match result {
+        BackendResult::Rows(rows) => Ok(rows),
+        _ => Err(bad_record("Adapter read must return rows")),
+    }
+}
+async fn traverse_fk(
+    tx: &mut (impl BackendTransaction + ?Sized),
+    source: &Resource,
+    target: &Resource,
+    rel: &Relationship,
+    op: &Traverse,
+) -> Result<Vec<Value>, EngineError> {
+    let (from, to, fs, ts) = if op.direction == "out" {
+        (
+            &rel.source,
+            &rel.target,
+            &rel.source_fields,
+            &rel.target_fields,
+        )
+    } else {
+        (
+            &rel.target,
+            &rel.source,
+            &rel.target_fields,
+            &rel.source_fields,
+        )
+    };
+    let from_op = read_operation(
+        from.clone(),
+        QuerySpec {
+            limit: 1,
+            ..Default::default()
+        },
+        op.identity.clone(),
+    );
+    let result = rows(tx.execute(source, &from_op).await?)?;
+    let Some(row) = result.first() else {
+        return Ok(vec![]);
+    };
+    let mut query = op.query.clone();
+    for (f, t) in fs.iter().zip(ts) {
+        let Some(value) = row.get(f).filter(|v| !v.is_null()) else {
+            return Ok(vec![]);
+        };
+        query.filters.push(Filter {
+            field: t.clone(),
+            operator: "eq".into(),
+            value: value.clone(),
+        });
+    }
+    rows(
+        tx.execute(target, &read_operation(to.clone(), query, vec![]))
+            .await?,
+    )
+}
+fn project(out: &mut Map<String, Value>, original: &Value, path: &[String]) {
+    let Some((head, tail)) = path.split_first() else {
+        return;
+    };
+    let Some(value) = original.get(head) else {
+        return;
+    };
+    if tail.is_empty() || value.is_null() {
+        out.insert(head.clone(), value.clone());
+    } else if let Some(nested) = out
+        .entry(head.clone())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    {
+        project(nested, value, tail);
+    }
+}
+fn selection_type(resource: &Resource, path: &[String]) -> Result<(), EngineError> {
+    let Some((first, rest)) = path.split_first() else {
+        return Err(invalid("Empty projection path"));
+    };
+    let mut tp = &resource
+        .column(first)
+        .ok_or_else(|| invalid("Unknown projection field"))?
+        .logical_type;
+    for part in rest {
+        if tp.kind != "object" {
+            return Err(invalid("Projection requires a declared object field"));
+        }
+        tp = &tp
+            .fields
+            .iter()
+            .find(|(key, _)| key == part)
+            .ok_or_else(|| invalid("Unknown projection field"))?
+            .1;
+    }
+    Ok(())
+}
+fn normalize_identity(
+    resource: &Resource,
+    values: Vec<(String, Value)>,
+    strict: bool,
+) -> Result<Vec<(String, Value)>, EngineError> {
+    let count = values.len();
+    let mut values: Map<String, Value> = values.into_iter().collect();
+    let parts = &resource.identity_spec.components;
+    if parts.is_empty() || parts.len() != count || parts.len() != values.len() {
+        return Err(invalid("Complete non-null identity required"));
+    }
+    parts
+        .iter()
+        .map(|part| {
+            let value = values
+                .remove(&part.name)
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| invalid("Complete non-null identity required"))?;
+            Ok((
+                part.name.clone(),
+                validation::normalize_value(&part.r#type, value, strict)?,
+            ))
+        })
+        .collect()
+}
+fn object(value: Value) -> Result<Map<String, Value>, EngineError> {
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(invalid("Expected record object")),
+    }
+}
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+async fn finish<T>(
+    tx: Box<dyn BackendTransaction>,
+    result: Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    match result {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            if let Err(err) = tx.rollback().await {
+                tracing::warn!(error = %err,"Operation rollback failed");
+            }
+            Err(error)
+        }
+    }
+}
+fn invalid(message: impl Into<String>) -> EngineError {
+    EngineError::Invalid(message.into())
+}
+fn unsupported(message: impl Into<String>) -> EngineError {
+    EngineError::Unsupported(message.into())
+}
+fn bad_record(message: impl Into<String>) -> EngineError {
+    EngineError::InvalidRecord(message.into())
+}

@@ -1,1 +1,8 @@
+//! Driver-agnostic Axum HTTP runtime, radix router, and modular OpenAPI/Scalar/Swagger/ReDoc docs.
 
+pub mod api;
+
+pub use api::{
+    Authorizer, DocsConfig, ExposurePolicy, GeneratedApi, GeneratedOptions, OpenApiContact,
+    OpenApiLicense,
+};

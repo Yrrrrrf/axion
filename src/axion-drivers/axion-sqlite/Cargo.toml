@@ -1,0 +1,23 @@
+[package]
+name = "axion-sqlite"
+version = { workspace = true }
+edition = "2024"
+description = "SQLite driver plugin for Axion"
+authors = ["Yrrrrrf"]
+repository = "https://github.com/Yrrrrrf/axion"
+license = "MIT"
+
+[dependencies]
+axion-db = { path = "../../axion-core/axion-db", version = "0.0.5", default-features = false }
+sqlx = { workspace = true, features = ["sqlite"] }
+async-trait = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = "0.22"
+regex = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tokio = { workspace = true }
+pretty_assertions = { workspace = true }

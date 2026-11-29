@@ -1,0 +1,251 @@
+//! Configuration, exposure policies, and builder helpers for [`super::GeneratedApi`].
+use crate::api::docs::DocsConfig;
+use axion_db::contract::{Relationship, Resource, Routine};
+use axum::{
+    http::{Method, request::Parts},
+    response::Response,
+};
+use std::{collections::BTreeSet, future::Future, pin::Pin, sync::Arc};
+
+pub type ResourcePredicate = Arc<dyn Fn(&Resource) -> bool + Send + Sync>;
+pub type OperationPredicate = Arc<dyn Fn(&Resource, &str) -> bool + Send + Sync>;
+pub type RoutinePredicate = Arc<dyn Fn(&Routine) -> bool + Send + Sync>;
+
+/// Application exposure predicates applied before graph and route publication.
+#[derive(Clone)]
+pub struct ExposurePolicy {
+    pub resource: ResourcePredicate,
+    pub operation: OperationPredicate,
+    pub routine: RoutinePredicate,
+}
+
+impl Default for ExposurePolicy {
+    fn default() -> Self {
+        Self {
+            resource: Arc::new(|_| true),
+            operation: Arc::new(|_, _| true),
+            routine: Arc::new(|_| true),
+        }
+    }
+}
+
+/// An asynchronous request-parts authorization hook. The hook can return its own denial response.
+pub type Authorizer = Arc<
+    dyn for<'a> Fn(&'a Parts) -> Pin<Box<dyn Future<Output = Result<(), Response>> + Send + 'a>>
+        + Send
+        + Sync,
+>;
+
+/// OpenAPI contact metadata (populated from `Cargo.toml` by default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenApiContact {
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub url: Option<String>,
+}
+
+/// OpenAPI license metadata (populated from `Cargo.toml` by default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenApiLicense {
+    pub name: String,
+    pub url: Option<String>,
+}
+
+fn default_contact() -> Option<OpenApiContact> {
+    let raw = env!("CARGO_PKG_AUTHORS")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let url = option_env!("CARGO_PKG_HOMEPAGE")
+        .filter(|s| !s.is_empty())
+        .or_else(|| option_env!("CARGO_PKG_REPOSITORY").filter(|s| !s.is_empty()))
+        .map(str::to_owned);
+    let (name, email) = if let Some((n, rest)) = raw.split_once('<') {
+        let n = n.trim();
+        let e = rest.trim_end_matches('>').trim();
+        (
+            (!n.is_empty()).then(|| n.to_owned()),
+            (!e.is_empty()).then(|| e.to_owned()),
+        )
+    } else {
+        ((!raw.is_empty()).then(|| raw.to_owned()), None)
+    };
+    if name.is_none() && email.is_none() && url.is_none() {
+        None
+    } else {
+        Some(OpenApiContact { name, email, url })
+    }
+}
+
+fn default_license() -> Option<OpenApiLicense> {
+    let name = option_env!("CARGO_PKG_LICENSE")
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let url = match name.as_str() {
+        "MIT" => Some("https://choosealicense.com/licenses/mit/".into()),
+        "Apache-2.0" => Some("https://www.apache.org/licenses/LICENSE-2.0".into()),
+        _ => None,
+    };
+    Some(OpenApiLicense { name, url })
+}
+
+#[derive(Clone)]
+pub struct GeneratedOptions {
+    pub title: String,
+    pub version: String,
+    pub description: Option<String>,
+    pub contact: Option<OpenApiContact>,
+    pub license: Option<OpenApiLicense>,
+    pub default_limit: u64,
+    pub max_limit: u64,
+    pub max_body_bytes: usize,
+    pub exposure: ExposurePolicy,
+    pub authorize: Option<Authorizer>,
+    pub authorize_admin: Option<Authorizer>,
+    pub relationships: Vec<Relationship>,
+    /// The unmounted method/path pairs of host routes which must not be shadowed.
+    pub reserved_routes: Vec<(Method, String)>,
+    /// Modular documentation endpoints (`/openapi.json`, `/scalar`, `/docs`, `/redoc`).
+    pub docs: DocsConfig,
+    /// Mount `/dt/schemas`, `/dt/graph`, and `/dt/{schema}/{objects}`.
+    pub enable_metadata: bool,
+    /// Mount `/health/`, `/health/ping`, `/health/cache`, and `POST /health/clear-cache`.
+    pub enable_health: bool,
+    /// Mount `/$prism/query`, `/$prism/lookup`, and `/$prism/record`.
+    pub enable_prism_routes: bool,
+    /// Attach permissive CORS headers to `GeneratedApi::router()`.
+    pub enable_cors: bool,
+}
+
+impl Default for GeneratedOptions {
+    fn default() -> Self {
+        let description = env!("CARGO_PKG_DESCRIPTION");
+        Self {
+            title: "Axion".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            description: (!description.is_empty()).then(|| description.into()),
+            contact: default_contact(),
+            license: default_license(),
+            default_limit: 100,
+            max_limit: 1000,
+            max_body_bytes: 2 * 1024 * 1024,
+            exposure: ExposurePolicy::default(),
+            authorize: None,
+            authorize_admin: None,
+            relationships: Vec::new(),
+            reserved_routes: Vec::new(),
+            docs: DocsConfig::all(),
+            enable_metadata: true,
+            enable_health: true,
+            enable_prism_routes: true,
+            enable_cors: false,
+        }
+    }
+}
+
+impl GeneratedOptions {
+    /// Create default options populated from `Cargo.toml`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+    pub fn version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
+    }
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+    pub fn contact(mut self, contact: OpenApiContact) -> Self {
+        self.contact = Some(contact);
+        self
+    }
+    pub fn license(mut self, license: OpenApiLicense) -> Self {
+        self.license = Some(license);
+        self
+    }
+    pub fn limits(mut self, default_limit: u64, max_limit: u64) -> Self {
+        self.default_limit = default_limit;
+        self.max_limit = max_limit;
+        self
+    }
+    pub fn docs(mut self, docs: DocsConfig) -> Self {
+        self.docs = docs;
+        self
+    }
+    pub fn without_docs(mut self) -> Self {
+        self.docs = DocsConfig::none();
+        self
+    }
+    pub fn scalar_only(mut self) -> Self {
+        self.docs = DocsConfig::scalar_only();
+        self
+    }
+    pub fn with_metadata(mut self, enabled: bool) -> Self {
+        self.enable_metadata = enabled;
+        self
+    }
+    pub fn with_health(mut self, enabled: bool) -> Self {
+        self.enable_health = enabled;
+        self
+    }
+    pub fn with_prism_routes(mut self, enabled: bool) -> Self {
+        self.enable_prism_routes = enabled;
+        self
+    }
+    pub fn with_cors(mut self, enabled: bool) -> Self {
+        self.enable_cors = enabled;
+        self
+    }
+    pub fn exposure(mut self, exposure: ExposurePolicy) -> Self {
+        self.exposure = exposure;
+        self
+    }
+    /// Expose all resources as read-only (disables create, update, and delete routes).
+    pub fn read_only(mut self) -> Self {
+        let prev = self.exposure.operation.clone();
+        self.exposure.operation = Arc::new(move |r, op| op == "read" && prev(r, op));
+        self
+    }
+    /// Exclude resources by name (matches either `table` or `schema.table`).
+    pub fn exclude_resources<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let blocked: BTreeSet<String> = names.into_iter().map(Into::into).collect();
+        let prev = self.exposure.resource.clone();
+        self.exposure.resource = Arc::new(move |r| {
+            let qualified = format!("{}.{}", r.schema, r.name);
+            !blocked.contains(&r.name) && !blocked.contains(&qualified) && prev(r)
+        });
+        self
+    }
+    /// Exclude entire schemas from resource and routine exposure.
+    pub fn exclude_schemas<I, S>(mut self, schemas: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let blocked: BTreeSet<String> = schemas.into_iter().map(Into::into).collect();
+        let prev_res = self.exposure.resource.clone();
+        let blocked_res = blocked.clone();
+        self.exposure.resource = Arc::new(move |r| !blocked_res.contains(&r.schema) && prev_res(r));
+        let prev_rt = self.exposure.routine.clone();
+        self.exposure.routine = Arc::new(move |r| !blocked.contains(&r.schema) && prev_rt(r));
+        self
+    }
+    pub fn authorize(mut self, hook: Authorizer) -> Self {
+        self.authorize = Some(hook);
+        self
+    }
+    pub fn authorize_admin(mut self, hook: Authorizer) -> Self {
+        self.authorize_admin = Some(hook);
+        self
+    }
+}

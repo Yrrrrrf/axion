@@ -1,0 +1,427 @@
+//! End-to-end HTTP integration tests for SQLite, Turso, and SurrealQL drivers through `GeneratedApi`.
+#[cfg(any(feature = "sqlite", feature = "turso", feature = "surrealql-mem"))]
+use axion::prelude::*;
+#[cfg(any(feature = "sqlite", feature = "turso", feature = "surrealql-mem"))]
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+};
+#[cfg(any(feature = "sqlite", feature = "turso", feature = "surrealql-mem"))]
+use serde_json::Value;
+#[cfg(any(feature = "turso", feature = "surrealql-mem"))]
+use serde_json::json;
+#[cfg(any(feature = "sqlite", feature = "turso", feature = "surrealql-mem"))]
+use tower::ServiceExt;
+
+#[cfg(any(feature = "sqlite", feature = "turso", feature = "surrealql-mem"))]
+async fn send(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let body = if let Some(payload) = body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Body::from(serde_json::to_vec(&payload).expect("serialize request body"))
+    } else {
+        Body::empty()
+    };
+    let response = app
+        .clone()
+        .oneshot(builder.body(body).expect("build request"))
+        .await
+        .expect("oneshot request");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("read response body");
+    let parsed = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("parse response json")
+    };
+    (status, parsed)
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_openapi_native_sql_and_modular_docs_work() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let engine = Engine::sqlite(pool, vec![]).await.unwrap();
+    assert!(engine.sqlite_pool().is_some());
+
+    let affected = engine
+        .exec_raw_sql("INSERT INTO items (id, name) VALUES (1, 'alpha')")
+        .await
+        .unwrap();
+    assert_eq!(affected, 1);
+
+    let count: i64 = engine
+        .sqlite_transaction(|tx| {
+            Box::pin(async move {
+                sqlx::query("INSERT INTO items (id, name) VALUES (2, 'beta')")
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(EngineError::backend)?;
+                let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM items")
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(EngineError::backend)?;
+                Ok(n)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+
+    // OpenAPI metadata populated from Cargo.toml
+    let api = GeneratedApi::new(engine.clone()).unwrap();
+    let app = api.router();
+    let (status, openapi) = send(&app, Method::GET, "/openapi.json", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(openapi["info"]["title"], "Axion");
+    assert_eq!(openapi["info"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(openapi["info"]["contact"]["name"], "Yrrrrrf");
+    assert_eq!(openapi["info"]["license"]["name"], "MIT");
+
+    // Modular docs & route-group toggles
+    let minimal = GeneratedApi::with_options(
+        engine.clone(),
+        GeneratedOptions::new()
+            .without_docs()
+            .with_metadata(false)
+            .with_health(false)
+            .with_prism_routes(false)
+            .read_only()
+            .with_cors(true),
+    )
+    .unwrap()
+    .router();
+    for path in ["/scalar", "/docs", "/redoc", "/openapi.json", "/dt/schemas", "/health/ping"] {
+        let (code, _) = send(&minimal, Method::GET, path, None).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "expected 404 for {path}");
+    }
+
+    let scalar_only = GeneratedApi::with_options(engine, GeneratedOptions::new().scalar_only())
+        .unwrap()
+        .router();
+    let scalar_resp = scalar_only
+        .clone()
+        .oneshot(Request::builder().uri("/scalar").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(scalar_resp.status(), StatusCode::OK);
+    assert_eq!(send(&scalar_only, Method::GET, "/docs", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&scalar_only, Method::GET, "/redoc", None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test]
+async fn turso_generated_api_end_to_end() {
+    let db = ::turso::Builder::new_local(":memory:")
+        .build()
+        .await
+        .expect("open turso memory db");
+    let conn = db.connect().expect("connect");
+    conn.execute_batch(
+        "CREATE TABLE authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL
+        ) STRICT;
+        CREATE TABLE posts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            author_id INTEGER NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
+            title TEXT NOT NULL
+        );",
+    )
+    .await
+    .expect("create schema");
+
+    let engine = Engine::turso(db, vec![]).await.expect("discover turso");
+    assert!(engine.turso_db().is_some());
+    let rel_id = engine.graph().relationships[0].id.clone();
+    let api = GeneratedApi::new(engine.clone()).expect("build api");
+    let app = api.router();
+
+    // Metadata & OpenAPI
+    let (status, graph) = send(&app, Method::GET, "/dt/graph", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(graph["namespaces"], json!(["main"]));
+
+    let (status, openapi) = send(&app, Method::GET, "/openapi.json", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(openapi["paths"]["/main/authors"].is_object());
+    assert!(openapi["paths"]["/main/authors/$prism/query"].is_object());
+
+    // Create author
+    let (status, alice) = send(
+        &app,
+        Method::POST,
+        "/main/authors",
+        Some(json!({ "name": "Alice", "email": "alice@example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let alice_id = alice["id"].as_i64().expect("alice id");
+
+    // Duplicate email -> 409 Conflict
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        "/main/authors",
+        Some(json!({ "name": "Alice 2", "email": "alice@example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Create post
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        "/main/posts",
+        Some(json!({ "author_id": alice_id, "title": "Hello Turso" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Collection GET + item GET
+    let (status, rows) = send(&app, Method::GET, "/main/authors", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+
+    let (status, item) = send(
+        &app,
+        Method::GET,
+        &format!("/main/authors/{alice_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(item["name"], "Alice");
+
+    // Prism lookup + record mutation + structured query with expansion
+    let author_res_id = engine.graph().resources[0].resource_id("default");
+    let author_ref = engine
+        .reference(author_res_id, vec![("id".into(), json!(alice_id))])
+        .expect("author ref");
+    let (status, looked_up) = send(
+        &app,
+        Method::POST,
+        "/main/authors/$prism/lookup",
+        Some(serde_json::to_value(&author_ref).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(looked_up["id"], json!(alice_id));
+
+    let (status, mutated) = send(
+        &app,
+        Method::PATCH,
+        "/main/authors/$prism/record",
+        Some(json!({
+            "ref": author_ref,
+            "values": { "name": "Alice Updated" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mutated["name"], "Alice Updated");
+
+    let (status, queried) = send(
+        &app,
+        Method::POST,
+        "/main/authors/$prism/query",
+        Some(json!({
+            "expand": [{
+                "alias": "posts",
+                "relationship": rel_id,
+                "direction": "in",
+                "query": {}
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(queried[0]["posts"][0]["title"], "Hello Turso");
+
+    // Delete
+    let (status, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/main/authors/{alice_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[cfg(feature = "surrealql-mem")]
+#[test]
+fn surreal_generated_api_end_to_end() {
+    std::thread::Builder::new()
+        .name("surreal-http-test".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build tokio runtime");
+            rt.block_on(async {
+                let db = ::surrealdb::engine::any::connect("mem://")
+                    .await
+                    .expect("connect mem");
+                db.use_ns("test_ns")
+                    .use_db("app_db")
+                    .await
+                    .expect("use ns/db");
+                db.query(
+                    r#"
+                    DEFINE TABLE author SCHEMAFULL;
+                    DEFINE FIELD name ON author TYPE string;
+                    DEFINE FIELD bio ON author TYPE option<string>;
+
+                    DEFINE TABLE post SCHEMAFULL;
+                    DEFINE FIELD title ON post TYPE string;
+                    DEFINE FIELD author ON post TYPE record<author>;
+
+                    DEFINE TABLE likes SCHEMAFULL TYPE RELATION IN author OUT post ENFORCED;
+                    DEFINE FIELD weight ON likes TYPE int DEFAULT 1;
+                    "#,
+                )
+                .await
+                .expect("apply schema")
+                .check()
+                .expect("check schema");
+
+                let engine = Engine::surreal(db, "test_ns", "app_db", vec![])
+                    .await
+                    .expect("discover surreal");
+                assert!(engine.surreal_client().is_some());
+                let api = GeneratedApi::new(engine.clone()).expect("build api");
+                let app = api.router();
+
+                // Metadata & OpenAPI
+                let (status, graph) = send(&app, Method::GET, "/dt/graph", None).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(graph["namespaces"], json!(["app_db"]));
+                assert_eq!(graph["capabilities"]["unset_fields"], json!(true));
+
+                let (status, openapi) = send(&app, Method::GET, "/openapi.json", None).await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(openapi["paths"]["/app_db/author"].is_object());
+                assert!(openapi["paths"]["/app_db/author/$prism/lookup"].is_object());
+                assert!(openapi["paths"]["/app_db/author/$prism/record"].is_object());
+                assert!(openapi["paths"]["/app_db/author/$prism/query"].is_object());
+
+                // POST /app_db/author
+                let (status, ana) = send(
+                    &app,
+                    Method::POST,
+                    "/app_db/author",
+                    Some(json!({ "id": "author:ana", "name": "Ana", "bio": "Graph hacker" })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED);
+                assert_eq!(ana["id"], "author:ana");
+                assert_eq!(ana["bio"], "Graph hacker");
+
+                // POST /app_db/post + edge
+                let (status, post) = send(
+                    &app,
+                    Method::POST,
+                    "/app_db/post",
+                    Some(json!({ "id": "post:p1", "title": "Surreal 4", "author": "author:ana" })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED);
+                assert_eq!(post["id"], "post:p1");
+
+                let (status, _) = send(
+                    &app,
+                    Method::POST,
+                    "/app_db/likes",
+                    Some(json!({ "in": "author:ana", "out": "post:p1", "weight": 5 })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED);
+
+                // GET /app_db/author & GET /app_db/author/author:ana
+                let (status, list) = send(&app, Method::GET, "/app_db/author", None).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(list.as_array().unwrap().len(), 1);
+
+                let (status, one) =
+                    send(&app, Method::GET, "/app_db/author/author:ana", None).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(one["name"], "Ana");
+
+                // POST /app_db/author/$prism/lookup
+                let author_id = axion::contract::ResourceId {
+                    source: "default".into(),
+                    namespace: "app_db".into(),
+                    name: "author".into(),
+                    kind: "table".into(),
+                };
+                let author_ref = engine
+                    .reference(author_id, vec![("id".into(), json!("author:ana"))])
+                    .expect("author ref");
+
+                let (status, looked_up) = send(
+                    &app,
+                    Method::POST,
+                    "/app_db/author/$prism/lookup",
+                    Some(serde_json::to_value(&author_ref).unwrap()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(looked_up["id"], "author:ana");
+
+                // PATCH /app_db/author/$prism/record with `unset: ["bio"]`
+                let (status, patched) = send(
+                    &app,
+                    Method::PATCH,
+                    "/app_db/author/$prism/record",
+                    Some(json!({
+                        "ref": author_ref,
+                        "values": { "name": "Ana M." },
+                        "unset": ["bio"]
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(patched["name"], "Ana M.");
+                assert!(patched.get("bio").is_none());
+
+                // POST /app_db/author/$prism/query with graph edge expansion + with_edge
+                let (status, queried) = send(
+                    &app,
+                    Method::POST,
+                    "/app_db/author/$prism/query",
+                    Some(json!({
+                        "expand": [{
+                            "alias": "liked_posts",
+                            "relationship": "edge:app_db.likes",
+                            "direction": "out",
+                            "with_edge": true,
+                            "query": {}
+                        }]
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(queried[0]["liked_posts"][0]["record"]["id"], "post:p1");
+                assert_eq!(queried[0]["liked_posts"][0]["edge"]["weight"], 5);
+
+                // DELETE /app_db/author/author:ana
+                let (status, _) =
+                    send(&app, Method::DELETE, "/app_db/author/author:ana", None).await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+            });
+        })
+        .expect("spawn surreal http test thread")
+        .join()
+        .expect("surreal http test panicked");
+}

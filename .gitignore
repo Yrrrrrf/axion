@@ -13,8 +13,6 @@ temp/
 resources/data/
 
 # some - temp
-tests/
-axion-macros/
 # axion-core/
 
 # environment variables...

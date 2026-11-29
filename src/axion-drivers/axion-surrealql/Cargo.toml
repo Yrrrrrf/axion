@@ -1,0 +1,28 @@
+[package]
+name = "axion-surrealql"
+version = { workspace = true }
+edition = "2024"
+description = "SurrealDB 4.0.1 (SurrealQL) driver plugin for Axion"
+authors = ["Yrrrrrf"]
+repository = "https://github.com/Yrrrrrf/axion"
+license = "MIT"
+
+[features]
+default = []
+mem = ["surrealdb/kv-mem"]
+
+[dependencies]
+axion-db = { path = "../../axion-core/axion-db", version = "0.0.5", default-features = false }
+surrealdb = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = "0.22"
+chrono = { workspace = true }
+regex = "1"
+sha2 = "0.10"
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+pretty_assertions = { workspace = true }

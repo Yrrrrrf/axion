@@ -1,0 +1,307 @@
+//! Runtime Prism HTTP bindings. A request sees one atomic graph and route generation.
+mod dispatch;
+mod options;
+mod router;
+mod transport;
+
+pub use options::{
+    Authorizer, ExposurePolicy, GeneratedOptions, OpenApiContact, OpenApiLicense,
+    OperationPredicate, ResourcePredicate, RoutinePredicate,
+};
+pub(crate) use router::{Action, Route, key_path_name, scalar_key};
+
+use crate::api::docs;
+use axion_db::{
+    contract::ResourceId,
+    engine::{Engine, EngineError},
+};
+use axum::Router;
+use bytes::Bytes;
+use router::{META_LABELS, RouteTable, compile_routes, metadata};
+use serde_json::Value;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, RwLock},
+    time::Instant,
+};
+use tokio::{net::TcpListener, sync::Mutex};
+use tower_http::{
+    cors::CorsLayer,
+    trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
+};
+use tracing::Level;
+
+#[derive(Clone)]
+pub struct GeneratedApi {
+    state: Arc<Published>,
+}
+
+struct Published {
+    current: RwLock<Arc<Generation>>,
+    refresh: Mutex<()>,
+    started: Instant,
+    options: GeneratedOptions,
+}
+
+struct Generation {
+    engine: Engine,
+    routes: Vec<Route>,
+    router: RouteTable,
+    resource_index: HashMap<ResourceId, usize>,
+    openapi_bytes: Bytes,
+    graph_bytes: Bytes,
+    schemas_bytes: Bytes,
+    metadata_bytes: HashMap<(String, &'static str), Bytes>,
+    revision: String,
+}
+
+impl GeneratedApi {
+    pub fn new(engine: Engine) -> Result<Self, EngineError> {
+        Self::with_options(engine, GeneratedOptions::default())
+    }
+
+    pub fn with_options(engine: Engine, options: GeneratedOptions) -> Result<Self, EngineError> {
+        if options.default_limit == 0
+            || options.default_limit > options.max_limit
+            || options.max_body_bytes == 0
+        {
+            return Err(EngineError::Invalid(
+                "Invalid pagination or request body limits".into(),
+            ));
+        }
+        let generation = Generation::build(engine, &options)?;
+        Ok(Self {
+            state: Arc::new(Published {
+                current: RwLock::new(Arc::new(generation)),
+                refresh: Mutex::new(()),
+                started: Instant::now(),
+                options,
+            }),
+        })
+    }
+
+    /// Connect using any pluggable [`axion_db::driver::Driver`], discover schemas, and build the API.
+    pub async fn connect_driver<D: axion_db::driver::Driver>(
+        driver: &D,
+        url: &str,
+        schemas: Vec<String>,
+        options: GeneratedOptions,
+    ) -> Result<Self, EngineError> {
+        let adapter = driver.connect(url).await?;
+        let engine = Engine::discover(adapter, schemas, "default").await?;
+        Self::with_options(engine, options)
+    }
+
+    /// Mount at the root or nest under a prefix with Axum.
+    pub fn router(&self) -> Router {
+        let router = Router::new()
+            .fallback(dispatch::dispatch)
+            .with_state(self.state.clone());
+        if self.state.options.enable_cors {
+            router.layer(CorsLayer::permissive())
+        } else {
+            router
+        }
+    }
+
+    /// Bind to `addr`, print the schema summary, attach HTTP request tracing, and serve until Ctrl+C.
+    pub async fn serve(&self, addr: &str) -> std::io::Result<()> {
+        let listener = TcpListener::bind(addr).await?;
+        self.serve_listener(listener).await
+    }
+
+    /// Serve on an already-bound [`TcpListener`] with summary output, HTTP tracing, and graceful Ctrl+C shutdown.
+    pub async fn serve_listener(&self, listener: TcpListener) -> std::io::Result<()> {
+        let addr = listener.local_addr()?;
+        let base_url = format!("http://{addr}");
+        self.print_summary(&base_url);
+        tracing::info!("Axion API listening on {base_url}");
+        let trace = TraceLayer::new_for_http()
+            .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+            .on_response(DefaultOnResponse::new().level(Level::INFO));
+        let app = self.router().layer(trace);
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+    }
+
+    /// A clone of the currently published embedded engine.
+    pub fn engine(&self) -> Engine {
+        self.state.snapshot().engine.clone()
+    }
+
+    /// Total number of mounted routes in the active generation.
+    pub fn route_count(&self) -> usize {
+        self.state.snapshot().routes.len()
+    }
+
+    /// Print the discovered schema summary table and enabled API endpoint links.
+    pub fn print_summary(&self, base_url: &str) {
+        let snapshot = self.state.snapshot();
+        let opts = &self.state.options;
+        #[cfg(feature = "display")]
+        snapshot.engine.graph().display_summary();
+        let base = base_url.trim_end_matches('/');
+        println!(
+            "\n{} {} ({} routes mounted)",
+            opts.title,
+            opts.version,
+            snapshot.routes.len()
+        );
+        if opts.docs.scalar {
+            println!("  Docs (Scalar):  {base}/scalar");
+        }
+        if opts.docs.swagger {
+            println!("  Docs (Swagger): {base}/docs");
+        }
+        if opts.docs.redoc {
+            println!("  Docs (ReDoc):   {base}/redoc");
+        }
+        if opts.docs.needs_openapi() {
+            println!("  OpenAPI spec:   {base}/openapi.json");
+        }
+        if opts.enable_metadata {
+            println!("  Schemas:        {base}/dt/schemas");
+            println!("  Schema graph:   {base}/dt/graph");
+        }
+        if opts.enable_health {
+            println!("  Health:         {base}/health/");
+        }
+    }
+
+    /// Print detailed enum, table/view (SQL + Rust types), and routine breakdowns.
+    #[cfg(feature = "display")]
+    pub fn print_details(&self) {
+        let snapshot = self.state.snapshot();
+        let graph = snapshot.engine.graph();
+        if !graph.enums.is_empty() {
+            println!("\n--- Enums ---\n");
+            graph.display_enums(&[]);
+        }
+        println!("--- Tables & Views (SQL -> Rust) ---\n");
+        graph.display_resources(&[]);
+        if !graph.routines.is_empty() {
+            println!("--- Routines ---\n");
+            graph.display_routines(&[]);
+            println!();
+        }
+    }
+
+    /// Stage and publish a new generation. Failure leaves the previous generation installed.
+    pub async fn refresh(&self) -> Result<String, EngineError> {
+        self.state.reload().await
+    }
+}
+
+impl Published {
+    fn snapshot(&self) -> Arc<Generation> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    async fn reload(&self) -> Result<String, EngineError> {
+        let _gate = self.refresh.lock().await;
+        let engine = self.snapshot().engine.rediscover().await?;
+        let candidate = Arc::new(Generation::build(engine, &self.options)?);
+        let revision = candidate.revision.clone();
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = candidate;
+        Ok(revision)
+    }
+}
+
+fn to_json_bytes(value: &Value) -> Result<Bytes, EngineError> {
+    serde_json::to_vec(value)
+        .map(Bytes::from)
+        .map_err(|e| EngineError::Invalid(format!("Failed to serialize metadata snapshot: {e}")))
+}
+
+impl Generation {
+    fn build(engine: Engine, options: &GeneratedOptions) -> Result<Self, EngineError> {
+        let mut graph = engine.graph().clone();
+        graph
+            .relationships
+            .extend(options.relationships.iter().cloned());
+        let known: BTreeSet<_> = graph
+            .resources
+            .iter()
+            .map(|r| r.resource_id(&graph.source).key())
+            .collect();
+        graph.resources.retain(|r| (options.exposure.resource)(r));
+        for resource in &mut graph.resources {
+            let original = resource.clone();
+            resource
+                .supported_operations
+                .retain(|op| (options.exposure.operation)(&original, op));
+        }
+        graph.routines.retain(|r| (options.exposure.routine)(r));
+        let exposed: BTreeSet<_> = graph
+            .resources
+            .iter()
+            .map(|r| r.resource_id(&graph.source).key())
+            .collect();
+        graph.relationships.retain(|r| {
+            let target = r.target.key();
+            exposed.contains(&r.source.key())
+                && (!known.contains(&target) || exposed.contains(&target))
+                && r.backing_resource
+                    .as_ref()
+                    .is_none_or(|id| exposed.contains(&id.key()))
+        });
+        graph.triggers.retain(|t| {
+            graph
+                .resources
+                .iter()
+                .any(|r| r.schema == t.schema && r.name == t.resource)
+        });
+        let engine = engine.with_graph(graph)?;
+        let graph = engine.graph();
+        let routes = compile_routes(graph, options)?;
+        let router = RouteTable::build(&routes);
+        let resource_index: HashMap<ResourceId, usize> = graph
+            .resources
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.resource_id(&graph.source), i))
+            .collect();
+
+        let openapi_bytes = if options.docs.needs_openapi() {
+            to_json_bytes(&docs::openapi::document(&routes, graph, options))?
+        } else {
+            Bytes::new()
+        };
+        let revision = graph.revision();
+        let (graph_bytes, schemas_bytes, metadata_bytes) = if options.enable_metadata {
+            let graph_bytes = to_json_bytes(&graph.to_wire())?;
+            let mut schema_list = Vec::with_capacity(graph.namespaces.len());
+            let mut metadata_bytes =
+                HashMap::with_capacity(graph.namespaces.len() * META_LABELS.len());
+            for ns in &graph.namespaces {
+                let meta = metadata(graph, ns);
+                for &label in &META_LABELS {
+                    metadata_bytes.insert((ns.clone(), label), to_json_bytes(&meta[label])?);
+                }
+                schema_list.push(meta);
+            }
+            let schemas_bytes = to_json_bytes(&Value::Array(schema_list))?;
+            (graph_bytes, schemas_bytes, metadata_bytes)
+        } else {
+            (Bytes::new(), Bytes::new(), HashMap::new())
+        };
+
+        Ok(Self {
+            engine,
+            routes,
+            router,
+            resource_index,
+            openapi_bytes,
+            graph_bytes,
+            schemas_bytes,
+            metadata_bytes,
+            revision,
+        })
+    }
+}

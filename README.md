@@ -27,7 +27,7 @@ The name axion not only hints at its foundation on [Axum](https://axum.rs/) but 
 🔒 Memory Safety: Rust's ownership model guarantees thread safety.  
 ⚡ Async Everything: Fully asynchronous I/O operations without blocking.  
 🔄 Automatic Route Generation: Create CRUD endpoints for database objects.  
-🌐 Database Independence: Support for PostgreSQL, MySQL, and SQLite.  
+🌐 Database Independence: Generated API support for PostgreSQL and SQLite.  
 🧩 Schema-Based Organization: Routes organized by database schemas for clean API structure.  
 📊 Enhanced Filtering: Sorting, pagination, and complex query support.  
 🔍 Metadata API: Explore your database structure programmatically.  
@@ -43,52 +43,64 @@ cargo add axion
 
 # Quick Start
 
-Here's a minimal example to get you started with axion:
+### Run an example right away
+
+```sh
+# Zero-setup embedded databases
+cargo run --example sqlite
+cargo run --example turso --features turso
+cargo run --example surrealql --features surrealql-mem
+
+# PostgreSQL (minimal)
+DATABASE_URL=postgresql://user:pass@localhost:5432/app cargo run --example postgres
+
+# PostgreSQL (full CLI with .env file, --scalar-only, --schemas, --listen, --summary-only)
+cargo run --example full /path/to/.env
+```
+
+### Embed in your Rust app
 
 ```rust
-use axion::prelude::*;
+use axion::api::{GeneratedApi, GeneratedOptions};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Initialize tracing for logs
-    tracing_subscriber::fmt::init();
+    let options = GeneratedOptions::new()
+        .title("My API")
+        .scalar_only()
+        .with_cors(true);
 
-    // Configure database connection
-    let db_config = DbConfig::new()
-        .database_type(DatabaseType::Postgres) // Example
-        .host("localhost")
-        .port(5432)
-        .database("yourdb")
-        .username("username")
-        .password("password")
-        .build()?;
-
-    // Create database client
-    let db_client = Arc::new(DbClient::new(db_config).await?);
-    db_client.test_connection().await?;
-
-    // Create model manager with selected schemas
-    let model_manager = Arc::new(ModelManager::new(
-        db_client.clone(),
-        vec!["public".to_string(), "app".to_string()]
-    ).await?);
-
-    // Initialize API generator
-    let axion_api = AxionApi::new(model_manager.clone());
-    
-    // Build router with all generated routes
-    let app = axion_api.build_router();
-    
-    // Serve the application
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8000));
-    println!("Listening on http://{}", addr);
-    
-    axum::Server::bind(&addr)
-        .serve(app.into_make_service())
+    GeneratedApi::connect_postgres_with_options("postgresql://localhost/app", vec![], options)
+        .await?
+        .serve("127.0.0.1:3000")
         .await?;
-
     Ok(())
 }
+```
+
+### Feature Flags
+
+| Feature | Default | Description |
+| --- | :---: | --- |
+| `postgres` | Yes | PostgreSQL driver (`axion_db::driver::postgresql`) |
+| `sqlite` | Yes | SQLite driver (`axion_db::driver::sqlite`) |
+| `display` | Yes | Terminal SQL → Rust schema/type tables (`owo-colors`, `comfy-table`) |
+| `turso` | No | Turso Database v0.7.2 driver (`STRICT` tables, `F32_BLOB` vectors, MVCC) |
+| `surrealql` | No | SurrealDB 4.0.1 remote client (`ws://`, `http://`, graph `TYPE RELATION` edges, `UNSET`) |
+| `surrealql-mem` | No | Adds embedded in-memory SurrealDB (`kv-mem`) on top of `surrealql` |
+
+With `--no-default-features`, `axion-db` compiles with **zero `sqlx` dependencies** — only the portable Prism 1.1 contract and `BackendAdapter` trait for custom drivers.
+
+- `/scalar`, `/docs` (Swagger UI), `/redoc`, and `/openapi.json` are modular via `DocsConfig`.
+- `/dt/graph` and `/dt/schemas` publish pre-serialized zero-copy `Bytes` snapshots (contract 1.1).
+- `GeneratedApi::engine()` exposes `exec_raw`, `pg_pool()`, `sqlite_pool()`, `turso_db()`, `surreal_client()`, and native transactions.
+
+Run the test suite with:
+
+```sh
+cargo test --workspace
+# Or include Turso + embedded SurrealDB end-to-end tests:
+cargo test --workspace --all-features
 ```
 
 # Plans for the Future

@@ -1,48 +1,24 @@
-# axion-core/axion-server/Cargo.toml
+# axion-core/axion-server/Cargo.toml (Driver-agnostic Axum HTTP server & modular docs)
+
 [package]
-name = "axion-server" # <-- CHANGE THIS
-version = "0.0.1"
+name = "axion-server"
+version = { workspace = true }
 edition = "2024"
-description = "Server component for the axion framework" # Adjusted description
+description = "Driver-agnostic Axum HTTP runtime, matchit router, and OpenAPI/Scalar/Swagger/ReDoc docs for Axion"
 authors = ["Yrrrrrf"]
 repository = "https://github.com/Yrrrrrf/axion"
 license = "MIT"
-keywords = ["api", "rest", "axum", "web-server", "http", "axion", "server"]
-categories = ["web-programming", "http-server"]
 
-# # FEATURES -----------------------------------------------------------------------------------
-# [features]
-# default = ["axum-support"]
-# axum-support = []
+[features]
+default = ["display"]
+display = ["axion-db/display"]
 
 [dependencies]
-axion-db = { path = "../axion-db", version = "0.0.1" }
-
-# Web framework and HTTP utilities
+axion-db = { path = "../axion-db", version = "0.0.5", default-features = false }
 axum = { workspace = true }
-tower = { workspace = true }
+bytes = { workspace = true }
+matchit = { workspace = true }
 tower-http = { workspace = true }
-
-# Async utilities
 tokio = { workspace = true }
-async-trait = { workspace = true }
-futures = { workspace = true }
-
-# Serialization and data handling
-serde = { workspace = true }
 serde_json = { workspace = true }
-uuid = { workspace = true }
-
-# Error handling
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-
-# Date/time utilities
-chrono = { workspace = true }
-
-# Logging and tracing
 tracing = { workspace = true }
-
-[dev-dependencies]
-tokio-test = { workspace = true }
-pretty_assertions = { workspace = true }

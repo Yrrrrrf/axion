@@ -1,47 +1,38 @@
-# axion/axion-core/axion-db/Cargo.toml (DB crate manifest)
+# axion-core/axion-db/Cargo.toml (Pure, driver-agnostic database contract & execution engine)
 
 [package]
 name = "axion-db"
 version = { workspace = true }
 edition = "2024"
-description = "Database functionality for the axion framework"
+description = "Driver-agnostic schema graph, validation, plugin traits, and execution engine for Axion"
 authors = ["Yrrrrrf"]
 repository = "https://github.com/Yrrrrrf/axion"
-# repository = "https://github.com/Yrrrrrf/axion/tree/main/axion-core/axion-db"
 license = "MIT"
-keywords = ["database", "sqlx", "postgres", "mysql", "sqlite"]
+keywords = ["database", "schema", "prism", "api", "axion"]
 categories = ["database"]
 
-# # FEATURES -----------------------------------------------------------------------------------
-# [features]
-# default = []
-# postgres = ["sqlx/postgres"]
-# mysql = ["sqlx/mysql"]
-# sqlite = ["sqlx/sqlite"]
+[features]
+default = ["display"]
+display = ["dep:owo-colors", "dep:comfy-table"]
 
-# DEPENDENCIES ------------------------------------------------------------------------------
 [dependencies]
-# Internal crates
-
-# Database connectivity
-sqlx = { workspace = true }
-
-# terminal
-owo-colors = { version = "4.2.1" }
-comfy-table = { version = "7.1.4" }
+# Terminal display (optional, enabled by default)
+owo-colors = { version = "4.2.1", optional = true }
+comfy-table = { version = "7.1.4", optional = true }
 
 # Async utilities
-tokio = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 
 # Serialization and data handling
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
+base64 = "0.22"
+regex = "1"
 uuid = { workspace = true }
 
 # Error handling
-anyhow = { workspace = true }
 thiserror = { workspace = true }
 
 # Date/time utilities

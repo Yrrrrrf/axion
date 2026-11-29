@@ -6,56 +6,60 @@ description = "Automatic API generator that creates a REST API mirror of a datab
 authors = ["Yrrrrrf"]
 repository = "https://github.com/Yrrrrrf/axion"
 license = "MIT"
-readme = "../README.md"
+readme = "../../README.md"
 keywords = ["api", "rest", "database", "axum", "sqlx"]
 categories = ["web-programming", "database", "development-tools"]
 
-# exclude = [
-#     "resources/",  # some svg, logs and other resources
-# ]
+[features]
+default = ["display", "postgres", "sqlite"]
+display = ["axion-db/display", "axion-server/display"]
+postgres = ["dep:axion-postgres", "dep:sqlx", "sqlx/postgres"]
+sqlite = ["dep:axion-sqlite", "dep:sqlx", "sqlx/sqlite"]
+turso = ["dep:axion-turso", "dep:turso"]
+surrealql = ["dep:axion-surrealql", "dep:surrealdb"]
+surrealql-mem = ["surrealql", "axion-surrealql/mem", "surrealdb/kv-mem"]
 
-# # FEATURES -----------------------------------------------------------------------------------
-# [features]
-# default = ["postgres", "axum-server"]
-# postgres = ["axion-db/postgres"]
-# mysql = ["axion-db/mysql"]
-# sqlite = ["axion-db/sqlite"]
-# axum-server = []
-# full = ["postgres", "mysql", "sqlite"]
+[[example]]
+name = "full"
+required-features = ["postgres", "display"]
 
-# DEPENDENCIES ------------------------------------------------------------------------------
+[[example]]
+name = "postgres"
+required-features = ["postgres"]
+
+[[example]]
+name = "sqlite"
+required-features = ["sqlite"]
+
+[[example]]
+name = "turso"
+required-features = ["turso"]
+
+[[example]]
+name = "surrealql"
+required-features = ["surrealql"]
+
 [dependencies]
-# Internal crates
-axion-db = { path = "../axion-core/axion-db", version = "0.0.4" }
-# axion-server = { path = "../axion-core/axion-server", version = "0.0.1" }
-# axion-macros = { path = "../axion-macros", version = "0.0.1", optional = true }
+axion-db = { path = "../axion-core/axion-db", version = "0.0.5", default-features = false }
+axion-server = { path = "../axion-core/axion-server", version = "0.0.5", default-features = false }
+axion-postgres = { path = "../axion-drivers/axion-postgres", version = "0.0.5", optional = true }
+axion-sqlite = { path = "../axion-drivers/axion-sqlite", version = "0.0.5", optional = true }
+axion-turso = { path = "../axion-drivers/axion-turso", version = "0.0.5", optional = true }
+axion-surrealql = { path = "../axion-drivers/axion-surrealql", version = "0.0.5", optional = true }
 
-# External dependencies from workspace (Add the new ones)
-dev_utils = { workspace = true }
-axum = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true } # Inherits features from workspace definition now
-bytes = { workspace = true }
-tower = { workspace = true }
-tower-http = { workspace = true }
-tokio = { workspace = true }
 async-trait = { workspace = true }
-futures = { workspace = true }
-sqlx = { workspace = true }
-serde = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
 serde_json = { workspace = true }
-uuid = { workspace = true }
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-chrono = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-reqwest = { workspace = true }
-http-body-util = { workspace = true }
-hyper-rustls = { workspace = true }
-dotenvy = { workspace = true }
-# rustls = { workspace = true }
+sqlx = { workspace = true, optional = true }
+turso = { workspace = true, optional = true }
+surrealdb = { workspace = true, optional = true }
 
 [dev-dependencies]
+anyhow = { workspace = true }
+dotenvy = { workspace = true }
+tower = { workspace = true }
+tracing-subscriber = { workspace = true }
 pretty_assertions = { workspace = true }
 tokio-test = { workspace = true }
