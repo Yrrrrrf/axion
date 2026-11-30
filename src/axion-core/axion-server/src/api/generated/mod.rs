@@ -5,8 +5,8 @@ mod router;
 mod transport;
 
 pub use options::{
-    Authorizer, ExposurePolicy, GeneratedOptions, OpenApiContact, OpenApiLicense,
-    OperationPredicate, ResourcePredicate, RoutinePredicate,
+    Authorizer, ContextExtractor, ExposurePolicy, GeneratedOptions, OpenApiContact, OpenApiLicense,
+    OpenApiSecurityScheme, OperationPredicate, ResourcePredicate, RoutinePredicate,
 };
 pub(crate) use router::{Action, Route, key_path_name, scalar_key};
 
@@ -110,7 +110,7 @@ impl GeneratedApi {
         self.serve_listener(listener).await
     }
 
-    /// Serve on an already-bound [`TcpListener`] with summary output, HTTP tracing, and graceful Ctrl+C shutdown.
+    /// Serve on an already-bound [`TcpListener`] with summary output, HTTP tracing, and graceful `SIGINT`/`SIGTERM` shutdown.
     pub async fn serve_listener(&self, listener: TcpListener) -> std::io::Result<()> {
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
@@ -121,9 +121,7 @@ impl GeneratedApi {
             .on_response(DefaultOnResponse::new().level(Level::INFO));
         let app = self.router().layer(trace);
         axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            .with_graceful_shutdown(shutdown_signal())
             .await
     }
 
@@ -211,6 +209,32 @@ impl Published {
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = candidate;
         Ok(revision)
     }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+    tracing::info!("Shutdown signal received; draining in-flight requests");
 }
 
 fn to_json_bytes(value: &Value) -> Result<Bytes, EngineError> {

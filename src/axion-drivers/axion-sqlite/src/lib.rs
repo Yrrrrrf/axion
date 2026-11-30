@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use axion_db::{
     contract::{
         Capabilities, Column, ColumnReference, Constraint, FieldBehavior, Filter, LogicalType,
@@ -8,7 +9,6 @@ use axion_db::{
         BackendAdapter, BackendResult, BackendTransaction, Engine, EngineError, ExecutionContext,
     },
 };
-use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use futures::future::BoxFuture;
 use serde_json::{Map, Value, json};
@@ -230,7 +230,8 @@ async fn read_rows(
     Ok(BackendResult::Rows(
         q.build()
             .fetch_all(conn)
-            .await.map_err(sqlx_err)?
+            .await
+            .map_err(sqlx_err)?
             .iter()
             .map(|row| decode(r, row, None))
             .collect::<Result<_, _>>()?,
@@ -302,7 +303,11 @@ impl BackendTransaction for Unit {
         }
         if op.kind == "delete" {
             return Ok(BackendResult::Count(
-                q.build().execute(&mut *self.0).await.map_err(sqlx_err)?.rows_affected(),
+                q.build()
+                    .execute(&mut *self.0)
+                    .await
+                    .map_err(sqlx_err)?
+                    .rows_affected(),
             ));
         }
         if op.kind == "create" || !op.values.is_empty() {
@@ -311,7 +316,8 @@ impl BackendTransaction for Unit {
         Ok(BackendResult::Record(
             q.build()
                 .fetch_optional(&mut *self.0)
-                .await.map_err(sqlx_err)?
+                .await
+                .map_err(sqlx_err)?
                 .map(|row| decode(r, &row, None))
                 .transpose()?,
         ))
@@ -404,7 +410,8 @@ impl BackendTransaction for Unit {
         page(&mut q, &op.query)?;
         q.build()
             .fetch_all(&mut *self.0)
-            .await.map_err(sqlx_err)?
+            .await
+            .map_err(sqlx_err)?
             .iter()
             .map(|row| {
                 let record = decode(target, row, Some("b"))?;
@@ -580,7 +587,8 @@ fn bind(
         }
         ("binary", Value::String(v)) => {
             q.push_bind(
-                axion_db::validation::decode_binary(v).ok_or_else(|| bad("Invalid binary value"))?,
+                axion_db::validation::decode_binary(v)
+                    .ok_or_else(|| bad("Invalid binary value"))?,
             );
         }
         (_, Value::String(v)) => {
@@ -664,10 +672,12 @@ async fn discover(
     let mut tx = pool.begin().await.map_err(sqlx_err)?;
     let available: Vec<String> = sqlx::query("PRAGMA database_list")
         .fetch_all(&mut *tx)
-        .await.map_err(sqlx_err)?
+        .await
+        .map_err(sqlx_err)?
         .iter()
         .map(|row| row.try_get("name"))
-        .collect::<Result<_, _>>().map_err(sqlx_err)?;
+        .collect::<Result<_, _>>()
+        .map_err(sqlx_err)?;
     let mut ns = if namespaces.is_empty() {
         available
             .iter()
@@ -794,7 +804,8 @@ async fn discover(
                         .bind(&name)
                         .bind(schema)
                         .fetch_all(&mut *tx)
-                        .await.map_err(sqlx_err)?;
+                        .await
+                        .map_err(sqlx_err)?;
                 let Some(fields) = fields.into_iter().collect::<Option<Vec<_>>>() else {
                     continue;
                 };
@@ -805,7 +816,8 @@ async fn discover(
                     ))
                     .bind(&name)
                     .fetch_optional(&mut *tx)
-                    .await.map_err(sqlx_err)?
+                    .await
+                    .map_err(sqlx_err)?
                     .flatten();
                     ddl.and_then(|ddl| {
                         regex::Regex::new(r"(?i)\bwhere\b")
@@ -843,7 +855,10 @@ async fn discover(
             let fks=sqlx::query("SELECT id,seq,\"table\",\"from\",\"to\",on_update,on_delete FROM pragma_foreign_key_list(?,?) ORDER BY id,seq").bind(&r.name).bind(schema).fetch_all(&mut *tx).await.map_err(sqlx_err)?;
             let mut groups: BTreeMap<i64, Vec<SqliteRow>> = BTreeMap::new();
             for fk in fks {
-                groups.entry(fk.try_get("id").map_err(sqlx_err)?).or_default().push(fk);
+                groups
+                    .entry(fk.try_get("id").map_err(sqlx_err)?)
+                    .or_default()
+                    .push(fk);
             }
             let mut relationships = Vec::new();
             for group in groups.values() {
@@ -851,12 +866,14 @@ async fn discover(
                 let fields: Vec<String> = group
                     .iter()
                     .map(|f| f.try_get("from"))
-                    .collect::<Result<_, _>>().map_err(sqlx_err)?;
+                    .collect::<Result<_, _>>()
+                    .map_err(sqlx_err)?;
                 let constraint = fk_constraint_name(&ddl, &fields).unwrap_or_default();
                 let mut targets: Vec<Option<String>> = group
                     .iter()
                     .map(|f| f.try_get("to"))
-                    .collect::<Result<_, _>>().map_err(sqlx_err)?;
+                    .collect::<Result<_, _>>()
+                    .map_err(sqlx_err)?;
                 if targets.iter().any(Option::is_none) {
                     let keys: Vec<String> = sqlx::query_scalar(
                         "SELECT name FROM pragma_table_xinfo(?,?) WHERE pk>0 ORDER BY pk",
@@ -864,7 +881,8 @@ async fn discover(
                     .bind(&name)
                     .bind(schema)
                     .fetch_all(&mut *tx)
-                    .await.map_err(sqlx_err)?;
+                    .await
+                    .map_err(sqlx_err)?;
                     for (i, col) in targets.iter_mut().enumerate() {
                         if col.is_none() {
                             *col = keys.get(i).cloned();
@@ -1142,7 +1160,10 @@ mod tests {
             .await
             .expect("create table");
         adapter
-            .exec_raw("INSERT INTO items (id, name) VALUES (1, 'alpha')", Value::Null)
+            .exec_raw(
+                "INSERT INTO items (id, name) VALUES (1, 'alpha')",
+                Value::Null,
+            )
             .await
             .expect("insert row");
         let graph = adapter
@@ -1150,7 +1171,7 @@ mod tests {
             .await
             .expect("discover schema");
         assert!(
-            graph.resources.iter().any(|r| r.id.name == "items"),
+            graph.resources.iter().any(|r| r.name == "items"),
             "in-memory table must persist across pool acquisitions"
         );
     }

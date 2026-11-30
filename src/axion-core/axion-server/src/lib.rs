@@ -3,6 +3,6 @@
 pub mod api;
 
 pub use api::{
-    Authorizer, DocsConfig, ExposurePolicy, GeneratedApi, GeneratedOptions, OpenApiContact,
-    OpenApiLicense,
+    Authorizer, ContextExtractor, DocsConfig, ExposurePolicy, GeneratedApi, GeneratedOptions,
+    OpenApiContact, OpenApiLicense, OpenApiSecurityScheme,
 };

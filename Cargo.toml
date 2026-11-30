@@ -4,6 +4,7 @@
 package.version = "0.0.5"
 members = [
   "src/axion",
+  "src/axion-macros",
   "src/axion-core/axion-db",
   "src/axion-core/axion-server",
   "src/axion-drivers/axion-postgres",
@@ -58,6 +59,12 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 # Environment management
 dotenvy = "0.15.7"
 
+# Proc-macro dependencies
+proc-macro2 = "1.0"
+quote = "1.0"
+syn = { version = "3", features = ["full"] }
+
 # Testing utilities
 pretty_assertions = "1.4.1"
 tokio-test = "0.4.4"
+trybuild = "1"

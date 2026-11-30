@@ -7,7 +7,7 @@ use super::{
 use crate::api::docs;
 use axion_db::{
     contract::{Operation, QuerySpec, RecordRef, ResultSpec},
-    engine::EngineError,
+    engine::{EngineError, ExecutionContext, HttpResult},
 };
 use axum::{
     Json,
@@ -17,7 +17,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use bytes::Bytes;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Arc;
 
 fn json_bytes(body: Bytes) -> Response {
@@ -149,6 +149,13 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
             ));
         }
         Action::Routine(i) => {
+            let ctx = match &state.options.context_extractor {
+                Some(extract) => match extract(&parts).await {
+                    Ok(ctx) => ctx,
+                    Err(response) => return Ok(response),
+                },
+                None => ExecutionContext::default(),
+            };
             let r = &graph.routines[*i];
             let params = Pairs::parse(&parts.uri)?;
             let value =
@@ -157,7 +164,7 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
             let args = transport::routine_args(r, params, value)?;
             let result = snapshot
                 .engine
-                .invoke_http(r, args)
+                .invoke_http_with(r, args, &ctx)
                 .await
                 .map_err(|error| {
                     if matches!(error, EngineError::InvalidRecord(_)) {
@@ -172,6 +179,13 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
             Json(result).into_response()
         }
         action => {
+            let ctx = match &state.options.context_extractor {
+                Some(extract) => match extract(&parts).await {
+                    Ok(ctx) => ctx,
+                    Err(response) => return Ok(response),
+                },
+                None => ExecutionContext::default(),
+            };
             let (id, kind) = match action {
                 Action::Collection(id)
                 | Action::ItemRead(id)
@@ -224,6 +238,13 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
                         &state.options,
                         &ignored,
                     )?;
+                    if single {
+                        op.query.limit = 2;
+                        op.query.result = ResultSpec {
+                            cardinality: "one".into(),
+                            field: Vec::new(),
+                        };
+                    }
                 }
                 Action::ItemRead(_) | Action::Update(_) | Action::Delete(_) => {
                     let params = Pairs::parse(&parts.uri)?;
@@ -235,6 +256,13 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
                         true,
                     )?;
                     single = matches!(action, Action::ItemRead(_));
+                    if single {
+                        op.query.limit = 2;
+                        op.query.result = ResultSpec {
+                            cardinality: "one".into(),
+                            field: Vec::new(),
+                        };
+                    }
                     if matches!(action, Action::Update(_)) {
                         let value = transport::read_body(
                             &parts.headers,
@@ -298,22 +326,18 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
                 }
                 _ => unreachable!(),
             }
-            let mut result = snapshot.engine.execute_http(op).await?;
-            if single {
-                if !matches!(action, Action::Lookup(_)) {
-                    result = result
-                        .as_array_mut()
-                        .and_then(|rows| (!rows.is_empty()).then(|| rows.swap_remove(0)))
-                        .unwrap_or(Value::Null);
+            match snapshot.engine.execute_http_raw_with(op, &ctx).await? {
+                HttpResult::RawJson(raw) => json_bytes(Bytes::from(raw)),
+                HttpResult::Json(result) => {
+                    if single && result.is_null() {
+                        return Err(ApiError::missing());
+                    }
+                    match kind {
+                        "create" => (StatusCode::CREATED, Json(result)).into_response(),
+                        "delete" => StatusCode::NO_CONTENT.into_response(),
+                        _ => Json(result).into_response(),
+                    }
                 }
-                if result.is_null() {
-                    return Err(ApiError::missing());
-                }
-            }
-            match kind {
-                "create" => (StatusCode::CREATED, Json(result)).into_response(),
-                "delete" => StatusCode::NO_CONTENT.into_response(),
-                _ => Json(result).into_response(),
             }
         }
     };

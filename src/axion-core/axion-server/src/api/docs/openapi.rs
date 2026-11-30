@@ -1,5 +1,7 @@
 //! OpenAPI 3.1 specification builder (`/openapi.json`).
-use crate::api::generated::{Action, GeneratedOptions, Route, key_path_name, scalar_key};
+use crate::api::generated::{
+    Action, GeneratedOptions, OpenApiSecurityScheme, Route, key_path_name, scalar_key,
+};
 use axion_db::contract::{LogicalType, Resource, Routine, SchemaGraph};
 use serde_json::{Map, Value, json};
 
@@ -335,5 +337,40 @@ pub(crate) fn document(routes: &[Route], graph: &SchemaGraph, options: &Generate
         op["responses"] = responses;
         paths[&route.path][method] = op;
     }
-    json!({"openapi":"3.1.0","info":info,"paths":paths,"components":{"schemas":schemas}})
+    let mut components = json!({"schemas": schemas});
+    let mut doc = json!({
+        "openapi": "3.1.0",
+        "info": info,
+        "paths": paths,
+    });
+    if !options.security_schemes.is_empty() {
+        let mut scheme_map = Map::new();
+        let mut security = Vec::with_capacity(options.security_schemes.len());
+        for scheme in &options.security_schemes {
+            match scheme {
+                OpenApiSecurityScheme::Bearer {
+                    name,
+                    bearer_format,
+                } => {
+                    let mut entry = json!({"type": "http", "scheme": "bearer"});
+                    if let Some(fmt) = bearer_format {
+                        entry["bearerFormat"] = json!(fmt);
+                    }
+                    scheme_map.insert(name.clone(), entry);
+                    security.push(json!({ name: [] }));
+                }
+                OpenApiSecurityScheme::ApiKeyHeader { name, header } => {
+                    scheme_map.insert(
+                        name.clone(),
+                        json!({"type": "apiKey", "in": "header", "name": header}),
+                    );
+                    security.push(json!({ name: [] }));
+                }
+            }
+        }
+        components["securitySchemes"] = Value::Object(scheme_map);
+        doc["security"] = Value::Array(security);
+    }
+    doc["components"] = components;
+    doc
 }

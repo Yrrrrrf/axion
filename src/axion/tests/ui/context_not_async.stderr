@@ -1,0 +1,5 @@
+error: expected an `async fn`
+ --> tests/ui/context_not_async.rs:4:1
+  |
+4 | fn not_async(parts: &Parts) -> Result<ExecutionContext, Response> {
+  | ^^

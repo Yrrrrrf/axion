@@ -5,6 +5,7 @@ pub mod contract;
 mod display;
 pub mod driver;
 pub mod engine;
+pub mod resource;
 #[doc(hidden)]
 pub mod validation;
 
@@ -22,4 +23,5 @@ pub mod prelude {
     pub use crate::engine::{
         BackendAdapter, BackendResult, BackendTransaction, Engine, EngineError, ExecutionContext,
     };
+    pub use crate::resource::AxionResource;
 }

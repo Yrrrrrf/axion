@@ -828,18 +828,43 @@ fn make_column(
 
 /// Discover a committed PostgreSQL catalog generation. Empty selectors include all
 /// non-system schemas, per Prism's default discovery.
-pub async fn discover(
+pub(crate) type BulkCasts = HashMap<(String, String), HashMap<String, (String, char)>>;
+
+const BULK_CASTS_SQL: &str = r#"
+    SELECT n.nspname::text, c.relname::text, a.attname::text,
+           pn.nspname::text, pt.typname::text, pt.typdelim::text
+    FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_catalog.pg_type pt ON pt.oid = a.atttypid
+    JOIN pg_catalog.pg_namespace pn ON pn.oid = pt.typnamespace
+    WHERE n.nspname = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped
+"#;
+
+#[cfg(test)]
+pub(crate) async fn discover(
     pool: &PgPool,
     namespaces: &[String],
     source: &str,
 ) -> Result<SchemaGraph, EngineError> {
+    discover_with_casts(pool, namespaces, source)
+        .await
+        .map(|(graph, _)| graph)
+}
+
+pub(crate) async fn discover_with_casts(
+    pool: &PgPool,
+    namespaces: &[String],
+    source: &str,
+) -> Result<(SchemaGraph, BulkCasts), EngineError> {
     if source.is_empty() || namespaces.iter().any(|n| n.is_empty() || n.contains('\0')) {
         return Err(invalid("Invalid PostgreSQL discovery source or namespace"));
     }
     let mut tx = pool.begin().await.map_err(sqlx_err)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
-        .await.map_err(sqlx_err)?;
+        .await
+        .map_err(sqlx_err)?;
     let mut selected = if namespaces.is_empty() {
         sqlx::query_scalar::<_, String>(
             r#"
@@ -848,7 +873,8 @@ pub async fn discover(
         "#,
         )
         .fetch_all(&mut *tx)
-        .await.map_err(sqlx_err)?
+        .await
+        .map_err(sqlx_err)?
     } else {
         namespaces.to_vec()
     };
@@ -860,7 +886,8 @@ pub async fn discover(
     let mut types = Types::default();
     for row in sqlx::query_as::<_, TypeRow>(TYPE_SQL)
         .fetch_all(&mut *tx)
-        .await.map_err(sqlx_err)?
+        .await
+        .map_err(sqlx_err)?
     {
         types.rows.insert(row.oid, row);
     }
@@ -874,7 +901,8 @@ pub async fn discover(
     "#,
     )
     .fetch_all(&mut *tx)
-    .await.map_err(sqlx_err)?;
+    .await
+    .map_err(sqlx_err)?;
     for (relation, name, oid) in fields {
         types.fields.entry(relation).or_default().push((name, oid));
     }
@@ -888,13 +916,15 @@ pub async fn discover(
     let tables: Vec<TableRow> = sqlx::query_as(TABLE_SQL)
         .bind(&selected)
         .fetch_all(&mut *tx)
-        .await.map_err(sqlx_err)?;
+        .await
+        .map_err(sqlx_err)?;
     let oids: Vec<i64> = tables.iter().map(|t| t.oid).collect();
     let mut attributes: HashMap<i64, Vec<AttributeRow>> = HashMap::new();
     for row in sqlx::query_as::<_, AttributeRow>(ATTRIBUTE_SQL)
         .bind(&oids)
         .fetch_all(&mut *tx)
-        .await.map_err(sqlx_err)?
+        .await
+        .map_err(sqlx_err)?
     {
         attributes.entry(row.relation).or_default().push(row);
     }
@@ -902,7 +932,8 @@ pub async fn discover(
     for row in sqlx::query_as::<_, ConstraintRow>(CONSTRAINT_SQL)
         .bind(&oids)
         .fetch_all(&mut *tx)
-        .await.map_err(sqlx_err)?
+        .await
+        .map_err(sqlx_err)?
     {
         constraints.entry(row.relation).or_default().push(row);
     }
@@ -910,7 +941,8 @@ pub async fn discover(
     for row in sqlx::query_as::<_, IndexRow>(INDEX_SQL)
         .bind(&oids)
         .fetch_all(&mut *tx)
-        .await.map_err(sqlx_err)?
+        .await
+        .map_err(sqlx_err)?
     {
         indexes.entry(row.relation).or_default().push(row);
     }
@@ -1048,7 +1080,8 @@ pub async fn discover(
     for row in sqlx::query_as::<_, RoutineRow>(ROUTINE_SQL)
         .bind(&graph.namespaces)
         .fetch_all(&mut *tx)
-        .await.map_err(sqlx_err)?
+        .await
+        .map_err(sqlx_err)?
     {
         graph
             .routines
@@ -1057,7 +1090,8 @@ pub async fn discover(
     for row in sqlx::query_as::<_, TriggerRow>(TRIGGER_SQL)
         .bind(&graph.namespaces)
         .fetch_all(&mut *tx)
-        .await.map_err(sqlx_err)?
+        .await
+        .map_err(sqlx_err)?
     {
         graph.triggers.push(Trigger {
             schema: row.schema,
@@ -1068,9 +1102,25 @@ pub async fn discover(
             enabled: row.enabled,
         });
     }
+    let cast_rows: Vec<(String, String, String, String, String, String)> =
+        sqlx::query_as(BULK_CASTS_SQL)
+            .bind(&graph.namespaces)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(sqlx_err)?;
+    let mut casts: BulkCasts = HashMap::new();
+    for (schema, rel, field, type_ns, type_name, delim) in cast_rows {
+        casts.entry((schema, rel)).or_default().insert(
+            field,
+            (
+                qualified(&type_ns, &type_name),
+                delim.chars().next().unwrap_or(','),
+            ),
+        );
+    }
     graph.validate().map_err(|e| invalid(e.to_string()))?;
     tx.commit().await.map_err(sqlx_err)?;
-    Ok(graph)
+    Ok((graph, casts))
 }
 
 #[cfg(test)]

@@ -96,8 +96,17 @@ pub enum BackendResult {
     Rows(Vec<Value>),
     Record(Option<Value>),
     Count(u64),
+    /// Pre-encoded JSON payload emitted directly by the backend (skips `Value` parse/re-serialize on HTTP reads).
+    RawJson(String),
     /// Supports bridging a dynamically typed adapter.
     DeleteValue(Value),
+}
+
+/// HTTP execution result allowing zero-parse JSON passthrough when supported by the backend.
+#[derive(Debug)]
+pub enum HttpResult {
+    Json(Value),
+    RawJson(String),
 }
 
 #[async_trait]
@@ -344,12 +353,33 @@ impl Engine {
     ) -> Result<Value, EngineError> {
         self.run(operation, true, ctx).await
     }
+    /// Execute an HTTP operation with zero-parse [`HttpResult::RawJson`] passthrough when eligible.
+    pub async fn execute_http_raw_with(
+        &self,
+        operation: Operation,
+        ctx: &ExecutionContext,
+    ) -> Result<HttpResult, EngineError> {
+        self.run_raw(operation, true, ctx, true).await
+    }
     async fn run(
+        &self,
+        operation: Operation,
+        http: bool,
+        ctx: &ExecutionContext,
+    ) -> Result<Value, EngineError> {
+        match self.run_raw(operation, http, ctx, false).await? {
+            HttpResult::Json(value) => Ok(value),
+            HttpResult::RawJson(raw) => serde_json::from_str(&raw)
+                .map_err(|e| bad_record(format!("Invalid raw JSON from adapter: {e}"))),
+        }
+    }
+    async fn run_raw(
         &self,
         mut operation: Operation,
         http: bool,
         ctx: &ExecutionContext,
-    ) -> Result<Value, EngineError> {
+        allow_raw: bool,
+    ) -> Result<HttpResult, EngineError> {
         operation.validate().map_err(|e| invalid(e.to_string()))?;
         let resource = self.resource(&operation.resource)?;
         if !self.supports(resource, &operation.kind) {
@@ -385,20 +415,45 @@ impl Engine {
         if operation.kind == "read" {
             self.validate_query(resource, &mut operation.query, 0)?;
             if operation.query.expand.is_empty() {
+                let can_passthrough = allow_raw
+                    && operation.query.projection.is_empty()
+                    && operation.query.result.field.is_empty()
+                    && matches!(operation.query.result.cardinality.as_str(), "one" | "many")
+                    && operation.query.limit <= self.limits.max_nodes as u64;
+                let direct_query = if can_passthrough {
+                    operation.query.clone()
+                } else {
+                    raw_query(&operation.query)
+                };
                 let raw = read_operation(
                     operation.resource.clone(),
-                    raw_query(&operation.query),
+                    direct_query,
                     operation.identity.clone(),
                 );
                 if let Some(direct) = self.adapter.execute_direct(resource, &raw, ctx).await {
-                    let rows = match direct? {
-                        BackendResult::Rows(rows) => rows,
-                        _ => return Err(bad_record("Adapter did not return rows")),
+                    return match direct? {
+                        BackendResult::RawJson(payload) if can_passthrough => {
+                            Ok(HttpResult::RawJson(payload))
+                        }
+                        BackendResult::RawJson(payload) => {
+                            let parsed: Value = serde_json::from_str(&payload).map_err(|e| {
+                                bad_record(format!("Invalid raw JSON from adapter: {e}"))
+                            })?;
+                            Ok(HttpResult::Json(parsed))
+                        }
+                        BackendResult::Record(None)
+                            if operation.query.result.cardinality == "one" =>
+                        {
+                            Ok(HttpResult::Json(Value::Null))
+                        }
+                        BackendResult::Rows(rows) => {
+                            if rows.len() > self.limits.max_nodes {
+                                return Err(invalid("Read record limit exceeded"));
+                            }
+                            shape_flat_rows(resource, rows, &operation.query).map(HttpResult::Json)
+                        }
+                        _ => Err(bad_record("Adapter did not return rows")),
                     };
-                    if rows.len() > self.limits.max_nodes {
-                        return Err(invalid("Read record limit exceeded"));
-                    }
-                    return shape_flat_rows(resource, rows, &operation.query);
                 }
             }
         }
@@ -440,7 +495,7 @@ impl Engine {
             }
             .await
         };
-        finish(tx, result).await
+        finish(tx, result).await.map(HttpResult::Json)
     }
     pub async fn traverse(&self, mut op: Traverse) -> Result<Value, EngineError> {
         op.validate().map_err(|e| invalid(e.to_string()))?;
@@ -460,9 +515,27 @@ impl Engine {
         routine: &Routine,
         arguments: Value,
     ) -> Result<Value, EngineError> {
-        self.invoke(routine, arguments).await
+        self.invoke_http_with(routine, arguments, &ExecutionContext::default())
+            .await
+    }
+    pub async fn invoke_http_with(
+        &self,
+        routine: &Routine,
+        arguments: Value,
+        ctx: &ExecutionContext,
+    ) -> Result<Value, EngineError> {
+        self.invoke_with(routine, arguments, ctx).await
     }
     pub async fn invoke(&self, routine: &Routine, arguments: Value) -> Result<Value, EngineError> {
+        self.invoke_with(routine, arguments, &ExecutionContext::default())
+            .await
+    }
+    pub async fn invoke_with(
+        &self,
+        routine: &Routine,
+        arguments: Value,
+        ctx: &ExecutionContext,
+    ) -> Result<Value, EngineError> {
         let routine = self
             .graph
             .routines
@@ -480,7 +553,7 @@ impl Engine {
             return Err(unsupported("Routine invocation unsupported"));
         }
         let args = validation::normalize_routine_args(routine, arguments)?;
-        let mut tx = self.adapter.begin().await?;
+        let mut tx = self.adapter.begin_with(ctx).await?;
         let result = async {
             let result = tx.invoke(routine, args).await?;
             validation::normalize_routine_output(routine, result)

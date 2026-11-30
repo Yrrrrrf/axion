@@ -2,6 +2,7 @@
 
 mod discover;
 
+use async_trait::async_trait;
 use axion_db::{
     contract::{Filter, Operation, QuerySpec, Relationship, Resource, SchemaGraph, Traverse},
     driver::Driver,
@@ -9,7 +10,6 @@ use axion_db::{
         BackendAdapter, BackendResult, BackendTransaction, Engine, EngineError, ExecutionContext,
     },
 };
-use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use serde_json::{Map, Value, json};
 use std::{any::Any, borrow::Cow, fmt::Write, sync::Arc, time::Duration};

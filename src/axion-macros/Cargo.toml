@@ -1,0 +1,18 @@
+[package]
+name = "axion-macros"
+version = { workspace = true }
+edition = "2024"
+description = "Procedural macros for Axion (#[axion_authorizer], #[axion_context], #[derive(AxionResource)])"
+authors = ["Yrrrrrf"]
+repository = "https://github.com/Yrrrrrf/axion"
+license = "MIT"
+keywords = ["axion", "macros", "proc-macro", "api", "database"]
+categories = ["web-programming", "database", "development-tools::procedural-macro-helpers"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true }

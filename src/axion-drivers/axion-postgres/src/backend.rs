@@ -8,13 +8,14 @@ use sqlx::{PgConnection, Postgres, QueryBuilder, Row, ValueRef, postgres::PgRow,
 use std::collections::HashMap;
 
 use super::catalog::{qualified, quote_ident, routine_arg_casts};
-use crate::sqlx_err;
+use crate::{MetaCache, ResourceMeta, sqlx_err};
 use axion_db::{
     contract::{
         Filter, LogicalType, Operation, QuerySpec, Relationship, Resource, Routine, Traverse,
     },
     engine::{BackendResult, EngineError},
 };
+use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, EngineError>;
 type Fields<'a> = &'a [(String, Value)];
@@ -32,8 +33,52 @@ fn bad_row(message: impl Into<String>) -> EngineError {
 fn unsupported(message: impl Into<String>) -> EngineError {
     EngineError::Unsupported(message.into())
 }
-fn table(resource: &Resource) -> String {
-    qualified(&resource.schema, &resource.name)
+
+fn type_needs_post_decode(tp: &LogicalType) -> bool {
+    match tp.kind.as_str() {
+        "decimal" | "binary" | "duration" => true,
+        "array" | "set" => tp.element.as_deref().is_some_and(type_needs_post_decode),
+        "object" => {
+            tp.fields.iter().any(|(_, t)| type_needs_post_decode(t))
+                || tp
+                    .additional_type
+                    .as_deref()
+                    .is_some_and(type_needs_post_decode)
+        }
+        "tuple" => tp.items.iter().any(type_needs_post_decode),
+        "union" => tp.variants.iter().any(type_needs_post_decode),
+        _ => false,
+    }
+}
+
+pub(crate) fn resource_needs_post_decode(resource: &Resource) -> bool {
+    resource
+        .columns
+        .iter()
+        .any(|c| type_needs_post_decode(&c.logical_type))
+}
+
+async fn resolve_meta(
+    conn: &mut PgConnection,
+    resource: &Resource,
+    cache: &MetaCache,
+) -> Result<Arc<ResourceMeta>> {
+    let key = (resource.schema.clone(), resource.name.clone());
+    if let Some(meta) = cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(meta);
+    }
+    let fresh_casts = casts(conn, resource).await?;
+    let meta = Arc::new(ResourceMeta::build(resource, fresh_casts));
+    cache
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, meta.clone());
+    Ok(meta)
 }
 
 async fn casts(conn: &mut PgConnection, resource: &Resource) -> Result<Casts> {
@@ -49,7 +94,8 @@ async fn casts(conn: &mut PgConnection, resource: &Resource) -> Result<Casts> {
     .bind(&resource.schema)
     .bind(&resource.name)
     .fetch_all(conn)
-    .await.map_err(sqlx_err)?;
+    .await
+    .map_err(sqlx_err)?;
     Ok(rows
         .into_iter()
         .map(|(field, namespace, name, delimiter)| {
@@ -324,7 +370,8 @@ async fn fetch_json(
     Ok(q.build_query_scalar::<Json<Value>>()
         .persistent(false)
         .fetch_all(conn)
-        .await.map_err(sqlx_err)?
+        .await
+        .map_err(sqlx_err)?
         .into_iter()
         .map(|Json(v)| v)
         .collect())
@@ -336,15 +383,17 @@ async fn fetch_one(
     Ok(q.build_query_scalar::<Json<Value>>()
         .persistent(false)
         .fetch_optional(conn)
-        .await.map_err(sqlx_err)?
+        .await
+        .map_err(sqlx_err)?
         .map(|Json(v)| v))
 }
 
-#[tracing::instrument(skip_all, fields(resource = %resource.name, operation = %op.kind))]
-pub async fn execute(
+pub(crate) async fn execute_with_cache(
     conn: &mut PgConnection,
     resource: &Resource,
     op: &Operation,
+    cache: &MetaCache,
+    allow_raw: bool,
 ) -> Result<BackendResult> {
     let identity = &op.identity;
     let values = &op.values;
@@ -364,68 +413,201 @@ pub async fn execute(
     if !resource.supported_operations.contains(&op.kind) {
         return Err(unsupported("Operation unsupported on resource"));
     }
+    let meta = resolve_meta(conn, resource, cache).await?;
     for (name, _) in values {
-        let field = resource
-            .column(name)
+        let field = meta
+            .column_index
+            .get(name)
+            .and_then(|&idx| resource.columns.get(idx))
+            .or_else(|| resource.column(name))
             .ok_or_else(|| invalid("Unknown write field"))?;
         if field.read_only || (op.kind == "update" && resource.primary_key_columns.contains(name)) {
             return Err(invalid("Field cannot be written"));
         }
     }
-    let casts = casts(conn, resource).await?;
+    let casts = &meta.casts;
+    let quoted_table: &str = &meta.quoted_table;
     let alias = quote_ident(ROW);
+    let can_raw = allow_raw
+        && !meta.needs_post_decode
+        && op.query.projection.is_empty()
+        && op.query.result.field.is_empty()
+        && matches!(op.query.result.cardinality.as_str(), "one" | "many");
+
+    // Canonical `.persistent(true)` single-PK raw-JSON lookup
+    if can_raw
+        && op.kind == "read"
+        && op.query.result.cardinality == "one"
+        && op.query.filters.is_empty()
+        && identity.len() == 1
+        && let Some(sql) = &meta.pk_lookup_raw_sql
+        && resource
+            .primary_key_columns
+            .first()
+            .is_some_and(|pk| pk == &identity[0].0)
+        && let Some(col) = meta
+            .column_index
+            .get(&identity[0].0)
+            .and_then(|&idx| resource.columns.get(idx))
+        && let Some((_, delim)) = casts.get(&identity[0].0)
+        && let Some(bound) = sql_value(&identity[0].1, &col.logical_type, false, *delim)?
+    {
+        let raw: Option<String> = sqlx::query_scalar(sql.as_ref())
+            .persistent(true)
+            .bind(bound)
+            .fetch_optional(conn)
+            .await
+            .map_err(sqlx_err)?;
+        return Ok(match raw {
+            Some(json_text) => BackendResult::RawJson(json_text),
+            None => BackendResult::Record(None),
+        });
+    }
+
+    // Canonical `.persistent(true)` default paginated raw-JSON collection read
+    if can_raw
+        && op.kind == "read"
+        && op.query.result.cardinality == "many"
+        && identity.is_empty()
+        && op.query.filters.is_empty()
+        && op.query.sort.is_empty()
+        && let Some(sql) = &meta.default_list_raw_sql
+    {
+        let limit = i64::try_from(op.query.limit).map_err(|_| invalid("Limit too large"))?;
+        let offset = i64::try_from(op.query.offset).map_err(|_| invalid("Offset too large"))?;
+        let raw: String = sqlx::query_scalar(sql.as_ref())
+            .persistent(true)
+            .bind(limit)
+            .bind(offset)
+            .fetch_one(conn)
+            .await
+            .map_err(sqlx_err)?;
+        return Ok(BackendResult::RawJson(raw));
+    }
+
+    // Canonical `.persistent(true)` single-PK delete
+    if op.kind == "delete"
+        && identity.len() == 1
+        && let Some(sql) = &meta.pk_delete_sql
+        && resource
+            .primary_key_columns
+            .first()
+            .is_some_and(|pk| pk == &identity[0].0)
+        && let Some(col) = meta
+            .column_index
+            .get(&identity[0].0)
+            .and_then(|&idx| resource.columns.get(idx))
+        && let Some((_, delim)) = casts.get(&identity[0].0)
+        && let Some(bound) = sql_value(&identity[0].1, &col.logical_type, false, *delim)?
+    {
+        let affected = sqlx::query(sql.as_ref())
+            .persistent(true)
+            .bind(bound)
+            .execute(conn)
+            .await
+            .map_err(sqlx_err)?
+            .rows_affected();
+        return Ok(BackendResult::Count(affected));
+    }
+
     let mut q = QueryBuilder::new("");
     match op.kind.as_str() {
+        "read" if can_raw => {
+            if op.query.result.cardinality == "one" {
+                q.push("SELECT pg_catalog.row_to_json(")
+                    .push(&alias)
+                    .push(")::text FROM ")
+                    .push(quoted_table)
+                    .push(" AS ")
+                    .push(&alias)
+                    .push(" WHERE TRUE");
+                identities(&mut q, resource, casts, ROW, identity)?;
+                filters(&mut q, resource, casts, ROW, &op.query.filters)?;
+                q.push(" LIMIT 1");
+                let raw: Option<String> = q
+                    .build_query_scalar()
+                    .persistent(false)
+                    .fetch_optional(conn)
+                    .await
+                    .map_err(sqlx_err)?;
+                Ok(match raw {
+                    Some(json_text) => BackendResult::RawJson(json_text),
+                    None => BackendResult::Record(None),
+                })
+            } else {
+                q.push("SELECT coalesce(pg_catalog.json_agg(")
+                    .push(&alias)
+                    .push("), '[]'::json)::text FROM (SELECT * FROM ")
+                    .push(quoted_table)
+                    .push(" AS ")
+                    .push(&alias)
+                    .push(" WHERE TRUE");
+                identities(&mut q, resource, casts, ROW, identity)?;
+                filters(&mut q, resource, casts, ROW, &op.query.filters)?;
+                sort_page(&mut q, resource, &op.query, vec![])?;
+                q.push(") AS ").push(&alias);
+                let raw: String = q
+                    .build_query_scalar()
+                    .persistent(false)
+                    .fetch_one(conn)
+                    .await
+                    .map_err(sqlx_err)?;
+                Ok(BackendResult::RawJson(raw))
+            }
+        }
         "read" | "update" if op.kind == "read" || values.is_empty() => {
             q.push("SELECT pg_catalog.to_jsonb(")
                 .push(&alias)
                 .push(".*) FROM ")
-                .push(table(resource))
+                .push(quoted_table)
                 .push(" AS ")
                 .push(&alias)
                 .push(" WHERE TRUE");
-            identities(&mut q, resource, &casts, ROW, identity)?;
+            identities(&mut q, resource, casts, ROW, identity)?;
             if op.kind == "update" {
                 q.push(" LIMIT 1");
                 return Ok(BackendResult::Record(
                     fetch_one(&mut q, conn)
                         .await?
-                        .map(|row| decode_record(row, resource))
+                        .map(|row| decode_record_if_needed(row, resource, meta.needs_post_decode))
                         .transpose()?,
                 ));
             }
-            filters(&mut q, resource, &casts, ROW, &op.query.filters)?;
+            filters(&mut q, resource, casts, ROW, &op.query.filters)?;
             sort_page(&mut q, resource, &op.query, vec![])?;
             Ok(BackendResult::Rows(
                 fetch_json(&mut q, conn)
                     .await?
                     .into_iter()
-                    .map(|row| decode_record(row, resource))
+                    .map(|row| decode_record_if_needed(row, resource, meta.needs_post_decode))
                     .collect::<Result<_>>()?,
             ))
         }
         "create" => {
             q.push("INSERT INTO ")
-                .push(table(resource))
+                .push(quoted_table)
                 .push(" AS ")
                 .push(&alias);
             if values.is_empty() {
                 q.push(" DEFAULT VALUES");
             } else {
-                q.push(" (")
-                    .push(
-                        values
-                            .iter()
-                            .map(|(name, _)| quote_ident(name))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    )
-                    .push(") VALUES (");
+                q.push(" (");
+                for (i, (name, _)) in values.iter().enumerate() {
+                    if i != 0 {
+                        q.push(", ");
+                    }
+                    if let Some(qcol) = meta.quoted_columns.get(name) {
+                        q.push(qcol.as_ref());
+                    } else {
+                        q.push(quote_ident(name));
+                    }
+                }
+                q.push(") VALUES (");
                 for (i, (field, value)) in values.iter().enumerate() {
                     if i != 0 {
                         q.push(", ");
                     }
-                    bind_col(&mut q, resource, &casts, field, value, true)?;
+                    bind_col(&mut q, resource, casts, field, value, true)?;
                 }
                 q.push(")");
             }
@@ -435,13 +617,13 @@ pub async fn execute(
             Ok(BackendResult::Record(
                 fetch_one(&mut q, conn)
                     .await?
-                    .map(|row| decode_record(row, resource))
+                    .map(|row| decode_record_if_needed(row, resource, meta.needs_post_decode))
                     .transpose()?,
             ))
         }
         "update" => {
             q.push("UPDATE ")
-                .push(table(resource))
+                .push(quoted_table)
                 .push(" AS ")
                 .push(&alias)
                 .push(" SET ");
@@ -449,38 +631,55 @@ pub async fn execute(
                 if i != 0 {
                     q.push(", ");
                 }
-                q.push(quote_ident(field)).push(" = ");
-                bind_col(&mut q, resource, &casts, field, value, true)?;
+                if let Some(qcol) = meta.quoted_columns.get(field) {
+                    q.push(qcol.as_ref());
+                } else {
+                    q.push(quote_ident(field));
+                }
+                q.push(" = ");
+                bind_col(&mut q, resource, casts, field, value, true)?;
             }
             q.push(" WHERE TRUE");
-            identities(&mut q, resource, &casts, ROW, identity)?;
+            identities(&mut q, resource, casts, ROW, identity)?;
             q.push(" RETURNING pg_catalog.to_jsonb(")
                 .push(&alias)
                 .push(".*)");
             Ok(BackendResult::Record(
                 fetch_one(&mut q, conn)
                     .await?
-                    .map(|row| decode_record(row, resource))
+                    .map(|row| decode_record_if_needed(row, resource, meta.needs_post_decode))
                     .transpose()?,
             ))
         }
         "delete" => {
             q.push("DELETE FROM ")
-                .push(table(resource))
+                .push(quoted_table)
                 .push(" AS ")
                 .push(&alias)
                 .push(" WHERE TRUE");
-            identities(&mut q, resource, &casts, ROW, identity)?;
+            identities(&mut q, resource, casts, ROW, identity)?;
             Ok(BackendResult::Count(
                 q.build()
                     .persistent(false)
                     .execute(conn)
-                    .await.map_err(sqlx_err)?
+                    .await
+                    .map_err(sqlx_err)?
                     .rows_affected(),
             ))
         }
         _ => Err(unsupported("Unsupported relational operation")),
     }
+}
+
+fn decode_record_if_needed(
+    value: Value,
+    resource: &Resource,
+    needs_post_decode: bool,
+) -> Result<Value> {
+    if !needs_post_decode {
+        return Ok(value);
+    }
+    decode_record(value, resource)
 }
 
 fn decode_record(value: Value, resource: &Resource) -> Result<Value> {
@@ -661,7 +860,12 @@ pub async fn invoke(conn: &mut PgConnection, routine: &Routine, arguments: Value
     q.push(")");
 
     if proc {
-        let row = q.build().persistent(false).fetch_optional(conn).await.map_err(sqlx_err)?;
+        let row = q
+            .build()
+            .persistent(false)
+            .fetch_optional(conn)
+            .await
+            .map_err(sqlx_err)?;
         if routine.output_fields.is_empty() {
             return Ok(Value::Null);
         }
@@ -669,7 +873,11 @@ pub async fn invoke(conn: &mut PgConnection, routine: &Routine, arguments: Value
         return proc_result(&row, result);
     }
     if void {
-        q.build().persistent(false).execute(conn).await.map_err(sqlx_err)?;
+        q.build()
+            .persistent(false)
+            .execute(conn)
+            .await
+            .map_err(sqlx_err)?;
         return Ok(Value::Null);
     }
     if object {
@@ -771,7 +979,8 @@ fn proc_array(row: &PgRow, index: usize, tp: &LogicalType) -> Result<Vec<Value>>
     let native = element.native.as_deref().unwrap_or_default();
     macro_rules! get {
         ($t:ty, $f:expr) => {
-            row.try_get_unchecked::<Vec<Option<$t>>, _>(index).map_err(sqlx_err)?
+            row.try_get_unchecked::<Vec<Option<$t>>, _>(index)
+                .map_err(sqlx_err)?
                 .into_iter()
                 .map(|v| v.map($f).unwrap_or(Value::Null))
                 .collect()
@@ -942,21 +1151,24 @@ fn join_predicate(
 /// Keep relationship equality and pagination on the database. A join preserves
 /// multiple edges that refer to the same pair of records.
 #[tracing::instrument(skip_all, fields(relationship = %relation.id))]
-pub async fn traverse(
+pub(crate) async fn traverse_with_cache(
     conn: &mut PgConnection,
     source: &Resource,
     target: &Resource,
     backing: Option<&Resource>,
     relation: &Relationship,
     request: &Traverse,
+    cache: &MetaCache,
 ) -> Result<Vec<Value>> {
     complete_identity(source, &request.identity)?;
     check_bind_count(
         request.identity.len().saturating_add(2),
         &[&request.query.filters, &request.edge_filters],
     )?;
-    let source_casts = casts(conn, source).await?;
-    let target_casts = casts(conn, target).await?;
+    let source_meta = resolve_meta(conn, source, cache).await?;
+    let target_meta = resolve_meta(conn, target, cache).await?;
+    let source_casts = &source_meta.casts;
+    let target_casts = &target_meta.casts;
     let (from, to, edge_from, edge_to) = match request.direction.as_str() {
         "out" => (
             &relation.source_fields,
@@ -986,17 +1198,18 @@ pub async fn traverse(
         q.push("pg_catalog.to_jsonb(").push(&row_alias).push(".*)");
     }
     q.push(" FROM ")
-        .push(table(source))
+        .push(source_meta.quoted_table.as_ref())
         .push(" AS ")
         .push(&source_alias);
 
+    let mut edge_needs_decode = false;
     let edge_keys = match (relation.kind.as_str(), backing) {
         ("foreign_key", None) => {
             if request.with_edge || !request.edge_filters.is_empty() {
                 return Err(invalid("Relationship has no edge resource"));
             }
             q.push(" JOIN ")
-                .push(table(target))
+                .push(target_meta.quoted_table.as_ref())
                 .push(" AS ")
                 .push(&row_alias)
                 .push(" ON ")
@@ -1005,10 +1218,12 @@ pub async fn traverse(
             Vec::new()
         }
         ("edge", Some(edge)) => {
+            let edge_meta = resolve_meta(conn, edge, cache).await?;
+            edge_needs_decode = edge_meta.needs_post_decode;
             let fwd_source = join_predicate(SOURCE, source, from, EDGE, edge, edge_from)?;
             let fwd_target = join_predicate(ROW, target, to, EDGE, edge, edge_to)?;
             q.push(" JOIN ")
-                .push(table(edge))
+                .push(edge_meta.quoted_table.as_ref())
                 .push(" AS ")
                 .push(&edge_alias)
                 .push(" ON ");
@@ -1017,7 +1232,7 @@ pub async fn traverse(
                 let rev_target = join_predicate(ROW, target, from, EDGE, edge, edge_from)?;
                 q.push(format!("({fwd_source}) OR ({rev_source})"))
                     .push(" JOIN ")
-                    .push(table(target))
+                    .push(target_meta.quoted_table.as_ref())
                     .push(" AS ")
                     .push(&row_alias)
                     .push(" ON ")
@@ -1027,15 +1242,14 @@ pub async fn traverse(
             } else {
                 q.push(fwd_source)
                     .push(" JOIN ")
-                    .push(table(target))
+                    .push(target_meta.quoted_table.as_ref())
                     .push(" AS ")
                     .push(&row_alias)
                     .push(" ON ")
                     .push(fwd_target);
             }
             q.push(" WHERE TRUE");
-            let edge_casts = casts(conn, edge).await?;
-            filters(&mut q, edge, &edge_casts, EDGE, &request.edge_filters)?;
+            filters(&mut q, edge, &edge_meta.casts, EDGE, &request.edge_filters)?;
             edge.primary_key_columns
                 .iter()
                 .map(|name| qualified(EDGE, name))
@@ -1043,8 +1257,8 @@ pub async fn traverse(
         }
         _ => return Err(unsupported("Relationship traversal unsupported")),
     };
-    identities(&mut q, source, &source_casts, SOURCE, &request.identity)?;
-    filters(&mut q, target, &target_casts, ROW, &request.query.filters)?;
+    identities(&mut q, source, source_casts, SOURCE, &request.identity)?;
+    filters(&mut q, target, target_casts, ROW, &request.query.filters)?;
     sort_page(&mut q, target, &request.query, edge_keys)?;
 
     fetch_json(&mut q, conn)
@@ -1055,18 +1269,44 @@ pub async fn traverse(
                 let Value::Object(mut row) = row else {
                     return Err(bad_row("Expected traversal record"));
                 };
-                for (name, resource) in [("record", target), ("edge", edge)] {
+                for (name, resource, needs) in [
+                    ("record", target, target_meta.needs_post_decode),
+                    ("edge", edge, edge_needs_decode),
+                ] {
                     let value = row
                         .get_mut(name)
                         .ok_or_else(|| bad_row("Missing traversal record"))?;
-                    *value = decode_record(std::mem::take(value), resource)?;
+                    *value = decode_record_if_needed(std::mem::take(value), resource, needs)?;
                 }
                 Ok(Value::Object(row))
             } else {
-                decode_record(row, target)
+                decode_record_if_needed(row, target, target_meta.needs_post_decode)
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+async fn execute(
+    conn: &mut PgConnection,
+    resource: &Resource,
+    op: &Operation,
+) -> Result<BackendResult> {
+    let cache = MetaCache::default();
+    execute_with_cache(conn, resource, op, &cache, false).await
+}
+
+#[cfg(test)]
+async fn traverse(
+    conn: &mut PgConnection,
+    source: &Resource,
+    target: &Resource,
+    backing: Option<&Resource>,
+    relation: &Relationship,
+    request: &Traverse,
+) -> Result<Vec<Value>> {
+    let cache = MetaCache::default();
+    traverse_with_cache(conn, source, target, backing, relation, request, &cache).await
 }
 
 #[cfg(test)]

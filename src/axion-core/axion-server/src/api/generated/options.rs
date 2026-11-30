@@ -1,6 +1,9 @@
 //! Configuration, exposure policies, and builder helpers for [`super::GeneratedApi`].
 use crate::api::docs::DocsConfig;
-use axion_db::contract::{Relationship, Resource, Routine};
+use axion_db::{
+    contract::{Relationship, Resource, Routine},
+    engine::ExecutionContext,
+};
 use axum::{
     http::{Method, request::Parts},
     response::Response,
@@ -36,6 +39,17 @@ pub type Authorizer = Arc<
         + Sync,
 >;
 
+/// An asynchronous request-parts extractor that builds an [`ExecutionContext`] (e.g. Postgres RLS
+/// session variables or SurrealDB `$auth` tokens) for each HTTP request.
+pub type ContextExtractor = Arc<
+    dyn for<'a> Fn(
+            &'a Parts,
+        )
+            -> Pin<Box<dyn Future<Output = Result<ExecutionContext, Response>> + Send + 'a>>
+        + Send
+        + Sync,
+>;
+
 /// OpenAPI contact metadata (populated from `Cargo.toml` by default).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenApiContact {
@@ -49,6 +63,18 @@ pub struct OpenApiContact {
 pub struct OpenApiLicense {
     pub name: String,
     pub url: Option<String>,
+}
+
+/// OpenAPI 3.1 security scheme emitted into `components.securitySchemes` and top-level `security`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenApiSecurityScheme {
+    /// HTTP Bearer authentication (`Authorization: Bearer <token>`).
+    Bearer {
+        name: String,
+        bearer_format: Option<String>,
+    },
+    /// API key sent in an HTTP header (e.g. `x-api-key`).
+    ApiKeyHeader { name: String, header: String },
 }
 
 fn default_contact() -> Option<OpenApiContact> {
@@ -103,6 +129,7 @@ pub struct GeneratedOptions {
     pub exposure: ExposurePolicy,
     pub authorize: Option<Authorizer>,
     pub authorize_admin: Option<Authorizer>,
+    pub context_extractor: Option<ContextExtractor>,
     pub relationships: Vec<Relationship>,
     /// The unmounted method/path pairs of host routes which must not be shadowed.
     pub reserved_routes: Vec<(Method, String)>,
@@ -116,6 +143,8 @@ pub struct GeneratedOptions {
     pub enable_prism_routes: bool,
     /// Attach permissive CORS headers to `GeneratedApi::router()`.
     pub enable_cors: bool,
+    /// OpenAPI 3.1 `components.securitySchemes` entries (enables the Authorize UI in Scalar/Swagger).
+    pub security_schemes: Vec<OpenApiSecurityScheme>,
 }
 
 impl Default for GeneratedOptions {
@@ -133,6 +162,7 @@ impl Default for GeneratedOptions {
             exposure: ExposurePolicy::default(),
             authorize: None,
             authorize_admin: None,
+            context_extractor: None,
             relationships: Vec::new(),
             reserved_routes: Vec::new(),
             docs: DocsConfig::all(),
@@ -140,6 +170,7 @@ impl Default for GeneratedOptions {
             enable_health: true,
             enable_prism_routes: true,
             enable_cors: false,
+            security_schemes: Vec::new(),
         }
     }
 }
@@ -246,6 +277,32 @@ impl GeneratedOptions {
     }
     pub fn authorize_admin(mut self, hook: Authorizer) -> Self {
         self.authorize_admin = Some(hook);
+        self
+    }
+    pub fn context_extractor(mut self, extractor: ContextExtractor) -> Self {
+        self.context_extractor = Some(extractor);
+        self
+    }
+    /// Advertise HTTP Bearer (`Authorization: Bearer <token>`) in OpenAPI `components.securitySchemes`.
+    pub fn with_bearer_auth(mut self) -> Self {
+        self.security_schemes.push(OpenApiSecurityScheme::Bearer {
+            name: "bearerAuth".into(),
+            bearer_format: Some("JWT".into()),
+        });
+        self
+    }
+    /// Advertise an API-key header (e.g. `"x-api-key"`) in OpenAPI `components.securitySchemes`.
+    pub fn with_api_key_header(mut self, header: impl Into<String>) -> Self {
+        self.security_schemes
+            .push(OpenApiSecurityScheme::ApiKeyHeader {
+                name: "apiKeyAuth".into(),
+                header: header.into(),
+            });
+        self
+    }
+    /// Register a custom [`OpenApiSecurityScheme`] in OpenAPI `components.securitySchemes`.
+    pub fn with_security_scheme(mut self, scheme: OpenApiSecurityScheme) -> Self {
+        self.security_schemes.push(scheme);
         self
     }
 }

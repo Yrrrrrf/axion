@@ -99,7 +99,14 @@ async fn sqlite_openapi_native_sql_and_modular_docs_work() {
     )
     .unwrap()
     .router();
-    for path in ["/scalar", "/docs", "/redoc", "/openapi.json", "/dt/schemas", "/health/ping"] {
+    for path in [
+        "/scalar",
+        "/docs",
+        "/redoc",
+        "/openapi.json",
+        "/dt/schemas",
+        "/health/ping",
+    ] {
         let (code, _) = send(&minimal, Method::GET, path, None).await;
         assert_eq!(code, StatusCode::NOT_FOUND, "expected 404 for {path}");
     }
@@ -109,12 +116,23 @@ async fn sqlite_openapi_native_sql_and_modular_docs_work() {
         .router();
     let scalar_resp = scalar_only
         .clone()
-        .oneshot(Request::builder().uri("/scalar").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/scalar")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(scalar_resp.status(), StatusCode::OK);
-    assert_eq!(send(&scalar_only, Method::GET, "/docs", None).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(send(&scalar_only, Method::GET, "/redoc", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        send(&scalar_only, Method::GET, "/docs", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&scalar_only, Method::GET, "/redoc", None).await.0,
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[cfg(feature = "turso")]

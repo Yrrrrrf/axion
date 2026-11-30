@@ -3,6 +3,7 @@
 pub(crate) mod backend;
 pub(crate) mod catalog;
 
+use async_trait::async_trait;
 use axion_db::{
     contract::{Operation, Relationship, Resource, Routine, SchemaGraph, Traverse},
     driver::Driver,
@@ -10,11 +11,99 @@ use axion_db::{
         BackendAdapter, BackendResult, BackendTransaction, Engine, EngineError, ExecutionContext,
     },
 };
-use async_trait::async_trait;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
-use std::{any::Any, sync::Arc, time::Duration};
+use std::{
+    any::Any,
+    collections::HashMap,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+pub(crate) type CastMap = HashMap<String, (String, char)>;
+pub(crate) type MetaCache = Arc<RwLock<HashMap<(String, String), Arc<ResourceMeta>>>>;
+
+/// Cached per-resource PostgreSQL execution metadata built once at discovery time.
+pub(crate) struct ResourceMeta {
+    pub(crate) casts: CastMap,
+    pub(crate) quoted_table: Box<str>,
+    pub(crate) quoted_columns: HashMap<String, Box<str>>,
+    pub(crate) column_index: HashMap<String, usize>,
+    pub(crate) needs_post_decode: bool,
+    pub(crate) pk_lookup_raw_sql: Option<Arc<str>>,
+    pub(crate) pk_delete_sql: Option<Arc<str>>,
+    pub(crate) default_list_raw_sql: Option<Arc<str>>,
+}
+
+impl ResourceMeta {
+    pub(crate) fn build(resource: &Resource, casts: CastMap) -> Self {
+        let quoted_table: Box<str> =
+            catalog::qualified(&resource.schema, &resource.name).into_boxed_str();
+        let mut quoted_columns = HashMap::with_capacity(resource.columns.len());
+        let mut column_index = HashMap::with_capacity(resource.columns.len());
+        for (idx, col) in resource.columns.iter().enumerate() {
+            quoted_columns.insert(
+                col.name.clone(),
+                catalog::quote_ident(&col.name).into_boxed_str(),
+            );
+            column_index.insert(col.name.clone(), idx);
+        }
+        let needs_post_decode = backend::resource_needs_post_decode(resource);
+
+        let (pk_lookup_raw_sql, pk_delete_sql) = if resource.primary_key_columns.len() == 1 {
+            let pk_name = &resource.primary_key_columns[0];
+            if let (Some((pk_cast, _)), Some(qpk)) =
+                (casts.get(pk_name), quoted_columns.get(pk_name))
+            {
+                let delete_sql: Arc<str> =
+                    format!("DELETE FROM {quoted_table} WHERE {qpk} = $1::{pk_cast}").into();
+                let lookup_sql = (!needs_post_decode).then(|| {
+                    Arc::<str>::from(format!(
+                        "SELECT pg_catalog.row_to_json(t)::text FROM {quoted_table} AS t WHERE t.{qpk} = $1::{pk_cast} LIMIT 1"
+                    ))
+                });
+                (lookup_sql, Some(delete_sql))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let default_list_raw_sql = (!needs_post_decode).then(|| {
+            let order_by = if resource.primary_key_columns.is_empty() {
+                String::new()
+            } else {
+                let cols: Vec<String> = resource
+                    .primary_key_columns
+                    .iter()
+                    .map(|c| {
+                        quoted_columns
+                            .get(c)
+                            .map(|q| format!("{q} ASC"))
+                            .unwrap_or_else(|| format!("{} ASC", catalog::quote_ident(c)))
+                    })
+                    .collect();
+                format!(" ORDER BY {}", cols.join(", "))
+            };
+            Arc::<str>::from(format!(
+                "SELECT coalesce(pg_catalog.json_agg(t), '[]'::json)::text FROM (SELECT * FROM {quoted_table}{order_by} LIMIT $1 OFFSET $2) AS t"
+            ))
+        });
+
+        Self {
+            casts,
+            quoted_table,
+            quoted_columns,
+            column_index,
+            needs_post_decode,
+            pk_lookup_raw_sql,
+            pk_delete_sql,
+            default_list_raw_sql,
+        }
+    }
+}
 
 /// Map a [`sqlx::Error`] into [`EngineError`] (detecting SQLSTATE constraint violations and
 /// retryable concurrency/pool failures).
@@ -42,7 +131,25 @@ pub(crate) fn sqlx_err(error: sqlx::Error) -> EngineError {
 
 /// PostgreSQL implementation of [`BackendAdapter`].
 #[derive(Clone)]
-pub struct PostgresAdapter(pub PgPool);
+pub struct PostgresAdapter {
+    pool: PgPool,
+    meta: MetaCache,
+}
+
+impl PostgresAdapter {
+    /// Construct a new adapter with an empty per-resource metadata cache.
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            meta: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Borrow the underlying [`PgPool`].
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
 
 /// Pluggable [`Driver`] factory for PostgreSQL (`postgresql://` and `postgres://`).
 #[derive(Debug, Clone, Default)]
@@ -106,7 +213,7 @@ impl Driver for PostgresDriver {
             opts = opts.max_lifetime(lifetime);
         }
         let pool = opts.connect(url).await.map_err(sqlx_err)?;
-        Ok(Arc::new(PostgresAdapter(pool)))
+        Ok(Arc::new(PostgresAdapter::new(pool)))
     }
 }
 
@@ -127,10 +234,10 @@ pub trait PostgresEngineExt {
 #[async_trait]
 impl PostgresEngineExt for Engine {
     async fn postgres(pool: PgPool, namespaces: Vec<String>) -> Result<Engine, EngineError> {
-        Engine::discover(Arc::new(PostgresAdapter(pool)), namespaces, "default").await
+        Engine::discover(Arc::new(PostgresAdapter::new(pool)), namespaces, "default").await
     }
     fn pg_pool(&self) -> Option<&PgPool> {
-        self.adapter::<PostgresAdapter>().map(|a| &a.0)
+        self.adapter::<PostgresAdapter>().map(PostgresAdapter::pool)
     }
     async fn begin_pg_tx(&self) -> Result<Transaction<'_, Postgres>, EngineError> {
         let pool = self
@@ -159,7 +266,18 @@ impl PostgresEngineExt for Engine {
     }
 }
 
-struct PgUnit(Transaction<'static, Postgres>);
+struct PgUnit {
+    tx: Transaction<'static, Postgres>,
+    meta: MetaCache,
+}
+
+fn render_session_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
 
 #[async_trait]
 impl BackendAdapter for PostgresAdapter {
@@ -168,30 +286,61 @@ impl BackendAdapter for PostgresAdapter {
         namespaces: &[String],
         source: &str,
     ) -> Result<SchemaGraph, EngineError> {
-        catalog::discover(&self.0, namespaces, source).await
+        let (graph, mut bulk_casts) =
+            catalog::discover_with_casts(&self.pool, namespaces, source).await?;
+        let mut entries = HashMap::with_capacity(graph.resources.len());
+        for resource in &graph.resources {
+            let key = (resource.schema.clone(), resource.name.clone());
+            let casts = bulk_casts.remove(&key).unwrap_or_default();
+            entries.insert(key, Arc::new(ResourceMeta::build(resource, casts)));
+        }
+        *self.meta.write().unwrap_or_else(|e| e.into_inner()) = entries;
+        Ok(graph)
     }
     async fn begin(&self) -> Result<Box<dyn BackendTransaction>, EngineError> {
-        Ok(Box::new(PgUnit(self.0.begin().await.map_err(sqlx_err)?)))
+        Ok(Box::new(PgUnit {
+            tx: self.pool.begin().await.map_err(sqlx_err)?,
+            meta: self.meta.clone(),
+        }))
     }
     async fn begin_with(
         &self,
         ctx: &ExecutionContext,
     ) -> Result<Box<dyn BackendTransaction>, EngineError> {
-        let mut tx = self.0.begin().await.map_err(sqlx_err)?;
-        for (key, value) in &ctx.session {
-            let rendered = match value {
-                Value::String(s) => s.clone(),
-                Value::Null => String::new(),
-                other => other.to_string(),
-            };
-            sqlx::query("SELECT set_config($1, $2, true)")
-                .bind(key)
-                .bind(rendered)
+        let mut tx = self.pool.begin().await.map_err(sqlx_err)?;
+        match ctx.session.len() {
+            0 => {}
+            1 => {
+                if let Some((key, value)) = ctx.session.iter().next() {
+                    sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+                        .bind(key)
+                        .bind(render_session_value(value))
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(sqlx_err)?;
+                }
+            }
+            _ => {
+                let mut keys = Vec::with_capacity(ctx.session.len());
+                let mut vals = Vec::with_capacity(ctx.session.len());
+                for (key, value) in &ctx.session {
+                    keys.push(key.as_str());
+                    vals.push(render_session_value(value));
+                }
+                sqlx::query(
+                    "SELECT pg_catalog.set_config(k, v, true) FROM unnest($1::text[], $2::text[]) AS t(k, v)",
+                )
+                .bind(&keys)
+                .bind(&vals)
                 .execute(&mut *tx)
                 .await
                 .map_err(sqlx_err)?;
+            }
         }
-        Ok(Box::new(PgUnit(tx)))
+        Ok(Box::new(PgUnit {
+            tx,
+            meta: self.meta.clone(),
+        }))
     }
     async fn execute_direct(
         &self,
@@ -202,25 +351,25 @@ impl BackendAdapter for PostgresAdapter {
         if operation.kind != "read" || !ctx.session.is_empty() {
             return None;
         }
-        let mut conn = match self.0.acquire().await {
+        let mut conn = match self.pool.acquire().await {
             Ok(conn) => conn,
             Err(err) => return Some(Err(sqlx_err(err))),
         };
-        Some(backend::execute(&mut conn, resource, operation).await)
+        Some(backend::execute_with_cache(&mut conn, resource, operation, &self.meta, true).await)
     }
     async fn exec_raw(&self, query: &str, _params: Value) -> Result<Value, EngineError> {
         let rows_affected = sqlx::query(query)
-            .execute(&self.0)
+            .execute(&self.pool)
             .await
             .map_err(sqlx_err)?
             .rows_affected();
         Ok(json!({ "rows_affected": rows_affected }))
     }
     async fn ping(&self) -> bool {
-        sqlx::query("SELECT 1").execute(&self.0).await.is_ok()
+        sqlx::query("SELECT 1").execute(&self.pool).await.is_ok()
     }
     fn fork(&self) -> Result<Arc<dyn BackendAdapter>, EngineError> {
-        Ok(Arc::new(self.clone()))
+        Ok(Arc::new(PostgresAdapter::new(self.pool.clone())))
     }
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
@@ -234,7 +383,7 @@ impl BackendTransaction for PgUnit {
         r: &Resource,
         op: &Operation,
     ) -> Result<BackendResult, EngineError> {
-        backend::execute(&mut self.0, r, op).await
+        backend::execute_with_cache(&mut self.tx, r, op, &self.meta, false).await
     }
     async fn traverse(
         &mut self,
@@ -244,22 +393,23 @@ impl BackendTransaction for PgUnit {
         rel: &Relationship,
         op: &Traverse,
     ) -> Result<Vec<Value>, EngineError> {
-        backend::traverse(&mut self.0, source, target, b, rel, op).await
+        backend::traverse_with_cache(&mut self.tx, source, target, b, rel, op, &self.meta).await
     }
     async fn invoke(&mut self, r: &Routine, args: Value) -> Result<Value, EngineError> {
-        backend::invoke(&mut self.0, r, args).await
+        backend::invoke(&mut self.tx, r, args).await
     }
     async fn commit(self: Box<Self>) -> Result<(), EngineError> {
-        self.0.commit().await.map_err(sqlx_err)
+        self.tx.commit().await.map_err(sqlx_err)
     }
     async fn rollback(self: Box<Self>) -> Result<(), EngineError> {
-        self.0.rollback().await.map_err(sqlx_err)
+        self.tx.rollback().await.map_err(sqlx_err)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axion_db::contract::{Column, LogicalType};
 
     #[test]
     fn pool_timeout_maps_to_transient() {
@@ -280,5 +430,75 @@ mod tests {
         assert_eq!(driver.acquire_timeout, Some(Duration::from_secs(5)));
         assert_eq!(driver.idle_timeout, Some(Duration::from_secs(60)));
         assert_eq!(driver.max_lifetime, Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn resource_meta_builds_canonical_sql_and_detects_post_decode() {
+        let simple = Resource {
+            name: "users".into(),
+            schema: "public".into(),
+            columns: vec![
+                Column {
+                    name: "id".into(),
+                    logical_type: LogicalType {
+                        kind: "integer".into(),
+                        nullable: false,
+                        ..LogicalType::default()
+                    },
+                    is_pk: true,
+                    ..Column::default()
+                },
+                Column {
+                    name: "email".into(),
+                    logical_type: LogicalType {
+                        kind: "string".into(),
+                        nullable: false,
+                        ..LogicalType::default()
+                    },
+                    ..Column::default()
+                },
+            ],
+            primary_key_columns: vec!["id".into()],
+            ..Resource::default()
+        };
+        let mut casts = CastMap::new();
+        casts.insert("id".into(), ("\"pg_catalog\".\"int4\"".into(), ','));
+        let meta = ResourceMeta::build(&simple, casts.clone());
+        assert!(!meta.needs_post_decode);
+        assert_eq!(&*meta.quoted_table, "\"public\".\"users\"");
+        assert!(
+            meta.pk_lookup_raw_sql
+                .as_deref()
+                .unwrap()
+                .contains("row_to_json(t)::text")
+        );
+        assert!(
+            meta.pk_delete_sql
+                .as_deref()
+                .unwrap()
+                .contains("DELETE FROM \"public\".\"users\"")
+        );
+        assert!(
+            meta.default_list_raw_sql
+                .as_deref()
+                .unwrap()
+                .contains("json_agg(t)")
+        );
+
+        // Resource with a decimal column must disable RawJson passthrough
+        let mut with_decimal = simple;
+        with_decimal.columns.push(Column {
+            name: "balance".into(),
+            logical_type: LogicalType {
+                kind: "decimal".into(),
+                ..LogicalType::default()
+            },
+            ..Column::default()
+        });
+        let dec_meta = ResourceMeta::build(&with_decimal, casts);
+        assert!(dec_meta.needs_post_decode);
+        assert!(dec_meta.pk_lookup_raw_sql.is_none());
+        assert!(dec_meta.default_list_raw_sql.is_none());
+        assert!(dec_meta.pk_delete_sql.is_some());
     }
 }

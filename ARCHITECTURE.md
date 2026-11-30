@@ -1,32 +1,23 @@
-# Axion (v0.0.5-dev) — Dense Technical Architecture & System Reference
+# Axion v0.0.5 — Dense Technical Architecture & System Reference
 
-> **One-liner:** High-performance, driver-agnostic Rust engine that introspects live database schemas into a portable Prism 1.1 `SchemaGraph` and compiles an Axum REST + Graph + OpenAPI 3.1 API at runtime with zero ORM boilerplate, zero-copy metadata snapshots, and pluggable database driver crates.
-
-## 0. Ecosystem Identity & Security Boundary
-
-- **Ecosystem role:** Axion is the high-performance Rust engine of a cross-language schema-first ecosystem (`prism-py`, `prism-ts`, `aether` client, `axion` Rust engine) unified around the **Prism 1.1 `SchemaGraph` contract** — treating the live database schema as the single source of truth across relational, embedded, and graph/document stores.
-- **Explicit non-goals & security invariants:**
-  - No ORM entity classes and no build-time codegen step.
-  - **No raw-SQL/SurrealQL-over-HTTP endpoint** (`exec_raw` / `exec_raw_sql` are Rust-only escape hatches).
-  - Never leak internal driver/SQL error strings to HTTP clients (`EngineError::Backend` → opaque `500`).
-  - Never guess unknown semantics (`LogicalType::unknown`, explicit `Capabilities` negotiation, validated writes before `COMMIT`).
-  - All query values are bound as parameters; all dynamic identifiers come from validated schema metadata and are dialect-escaped.
+> **One-liner:** High-performance, driver-agnostic Rust engine that introspects live database schemas into a portable Prism 1.1 `SchemaGraph` and compiles an Axum REST + Graph + OpenAPI 3.1 API at runtime with zero ORM boilerplate, zero-copy metadata snapshots, procedural ergonomics macros, and pluggable database driver crates.
 
 ---
 
-## 1. Workspace Topology & Dependency DAG (7 Crates, Rust 2024 Edition)
+## 1. Workspace Topology & Dependency DAG (8 Crates, Rust 2024 Edition)
 
 ```text
 axion/
 ├── Cargo.toml                            # Workspace root (v0.0.5, resolver = "2")
 └── src/
-    ├── axion/                            # Thin public facade (re-exports, prelude, GeneratedApiConnectExt, examples/, tests/)
+    ├── axion/                            # Thin public facade (re-exports, prelude, __private, macro_rules! GeneratedApiConnectExt, examples/, tests/)
+    ├── axion-macros/                     # Proc-macro crate (#[axion_authorizer], #[axion_context], #[derive(AxionResource)] — ZERO runtime deps)
     ├── axion-core/
-    │   ├── axion-db/                     # Pure core: Prism 1.1 contract, validation, Engine, Driver/BackendAdapter traits (ZERO sqlx/tokio/axum)
-    │   └── axion-server/                 # Driver-agnostic HTTP runtime: Axum, matchit radix router, Bytes cache, modular docs/*
+    │   ├── axion-db/                     # Pure core: Prism 1.1 contract, validation, AxionResource, Engine, Driver/BackendAdapter traits (ZERO sqlx/tokio/axum/proc-macros)
+    │   └── axion-server/                 # Driver-agnostic HTTP runtime: Axum, matchit radix router, Bytes cache, ContextExtractor, modular docs/*
     └── axion-drivers/
-        ├── axion-postgres/               # PostgreSQL driver (sqlx/postgres, catalog introspection, array/interval/routine codecs)
-        ├── axion-sqlite/                 # SQLite driver (sqlx/sqlite, PRAGMA introspection, DDL constraint parsing)
+        ├── axion-postgres/               # PostgreSQL driver (sqlx/postgres, catalog introspection, pool builder, RLS set_config, array/interval/routine codecs)
+        ├── axion-sqlite/                 # SQLite driver (sqlx/sqlite, PRAGMA introspection, pool builder, :memory: safety, DDL constraint parsing)
         ├── axion-turso/                  # Turso v0.7.2 driver (STRICT tables, F32_BLOB(N) vectors, MVCC BusySnapshot -> Transient)
         └── axion-surrealql/              # SurrealDB 4.0.1 driver (INFO FOR DB/TABLE, record<T> IDs, TYPE RELATION edges, UNSET, $auth)
 ```
@@ -34,6 +25,7 @@ axion/
 ```mermaid
 flowchart TD
     axion["axion (facade)"]
+    macros["axion-macros (proc-macro = true)\nsyn + quote + proc-macro2 ONLY"]
     server["axion-server (Axum + matchit + docs/*)"]
     pg["axion-postgres"]
     sq["axion-sqlite"]
@@ -42,14 +34,16 @@ flowchart TD
     db["axion-db (pure contract + Engine + traits)"]
 
     axion --> server & pg & sq & tu & su
+    axion -. "feature `macros` (default-on)" .-> macros
     server --> db
     pg & sq & tu & su --> db
 ```
 
 **Invariants:**
-- `axion-db` has **zero** driver, HTTP, or runtime-executor (`tokio`) dependencies.
+- `axion-db` has **zero** driver, HTTP, runtime-executor (`tokio`), or proc-macro dependencies.
+- `axion-macros` depends **only** on `syn` (`full`), `quote`, and `proc-macro2` — zero dependency on `axion-db`, `axion-server`, `tokio`, `axum`, or any driver.
 - `axion-server` has **zero** driver dependencies — connects to any backend through `axion_db::driver::Driver` / `Engine`.
-- Driver crates depend **only** on `axion-db` + their own SDK; editing one driver never recompiles any other driver or `axion-server`.
+- Driver crates depend **only** on `axion-db` + their own SDK; editing one driver never recompiles any other driver, `axion-server`, or `axion-macros`.
 
 ---
 
@@ -63,7 +57,8 @@ flowchart TD
 | `IdentitySpec` / `RecordRef` | `contract.rs` | Separates resource identity from typed record keys (`strategy`: `"columns"` \| `"native"` \| `"none"`). Supports scalar, composite, and native (`record<T>`) keys losslessly. |
 | `FieldBehavior` | `contract.rs` | Explicit per-column lifecycle: `create_allowed`, `update_allowed`, `required_on_create`, `immutable`, `default_on`, `read_only` (`GENERATED ALWAYS` / `READONLY`). |
 | `Relationship` / `Traverse` | `contract.rs` | Directed/undirected `foreign_key` links and property-bearing `edge` resources (`backing_resource`, `source_fields`, `target_fields`, `with_edge`). |
-| `QuerySpec` / `Operation` | `contract.rs` | Portable CRUD + structured query AST: `filters` (`eq`, `ne`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `in`, `notin`, `isnull`), `sort`, `limit`, `offset`, `projection`, bounded `expand`, `result` (`many` \| `one` \| `scalar`), `unset`. |
+| `QuerySpec` / `Operation` | `contract.rs` | Portable CRUD + structured query AST with fluent builders (`QuerySpec::new().filter(...).sort(...).limit(...).offset(...)`), projection, bounded `expand`, `result` (`many` \| `one` \| `scalar`), `unset`. |
+| `AxionResource` | `resource.rs` | Typed struct ↔ contract metadata trait (`SCHEMA`, `TABLE`, `PRIMARY_KEY`, `READONLY_FIELDS`, `record_ref`, `to_write_values`, `to_update_values`, `from_record`) paired with typed `Engine` CRUD (`list_typed`, `get_typed`, `create_typed`, `update_typed`, `delete_typed` + `*_with_context`). |
 | `validation` | `validation.rs` | Strict/coercing input & output normalization (`normalize_record`, `normalize_filters`, `normalize_routine_args`, `validate_unset`, `decode_binary`, `duration_to_micros`). |
 | `display` *(feat `display`)* | `display.rs` | `SchemaGraph::display_summary()` (`comfy-table`), `display_enums()`, `display_resources()` (SQL → Rust type mapping + PK/FK/NOT NULL/enum flags), `display_routines()`. |
 
@@ -75,13 +70,13 @@ flowchart TD
 - **`Driver`** (`driver/mod.rs`): `name() -> &'static str`, `schemes() -> &'static [&'static str]`, `async connect(url) -> Result<Arc<dyn BackendAdapter>, EngineError>`.
 - **`BackendAdapter`**: `discover(namespaces, source)`, `begin()`, `begin_with(ctx)`, `execute_direct(resource, op, ctx)` (optional single-round-trip fast path), `exec_raw(query, params)`, `ping()`, `fork()`, `as_any() -> Option<&dyn Any>`.
 - **`BackendTransaction`**: `execute(resource, op) -> BackendResult`, `traverse(source, target, backing, rel, op)`, `invoke(routine, args)`, `commit()`, `rollback()`.
-- **`ExecutionContext`**: Per-request `token` (e.g. SurrealDB `$auth`), `claims`, `namespace`, `database`, `session: BTreeMap<String, Value>` (e.g. Postgres `SET LOCAL` / SurrealQL `LET`).
+- **`ExecutionContext`**: Per-request `token` (e.g. SurrealDB `$auth`), `claims`, `namespace`, `database`, `session: BTreeMap<String, Value>` (e.g. Postgres `SET LOCAL` via `set_config($1, $2, true)` / SurrealQL `LET`).
 
 ### `Engine` Execution Model
 - Holds `Arc<dyn BackendAdapter>`, `Arc<SchemaGraph>`, **`Arc<HashMap<ResourceId, usize>>`** (`O(1)` resource lookup), `ReadLimits` (`max_depth: 3`, `max_nodes: 1000`, `max_queries: 100`).
-- **Fast-path direct reads:** Simple `read` operations (`expand.is_empty()`) call `adapter.execute_direct(...)` directly on an acquired connection — **skipping `BEGIN`/`COMMIT`** (1 DB round-trip instead of 3) and normalizing via zero-clone `shape_flat_rows`.
-- **Transactional writes & expansions:** Mutations and multi-hop `expand` traversals open a `BackendTransaction`, validate output records *before* `commit()`, and roll back on any failure.
-- **Error taxonomy (`EngineError`):** `Invalid` (422), `Missing` (404), `Conflict` (409), `Transient` (503 retryable MVCC/OCC conflict), `Unsupported` (501), `InvalidRecord` (500), `Backend(Box<dyn Error + Send + Sync>)` (500, opaque to HTTP clients).
+- **Fast-path direct reads:** Simple `read` operations (`expand.is_empty()`) call `adapter.execute_direct(...)` directly on an acquired connection — **skipping `BEGIN`/`COMMIT`** (1 DB round-trip instead of 3) and normalizing via zero-clone `shape_flat_rows`. Automatically bypassed when `PostgresAdapter` sees non-empty `ExecutionContext::session` so transaction-scoped RLS applies.
+- **Transactional writes, routines & expansions:** Mutations, routine invocations (`invoke_with`), and multi-hop `expand` traversals open a `BackendTransaction` via `begin_with(ctx)`, validate output records *before* `commit()`, and roll back on any failure.
+- **Error taxonomy (`EngineError`):** `Invalid` (422), `Missing` (404), `Conflict` (409), `Transient` (503 retryable pool timeout / MVCC / OCC / lock conflict), `Unsupported` (501), `InvalidRecord` (500), `Backend(Box<dyn Error + Send + Sync>)` (500, opaque to HTTP clients).
 - **Driver escape hatch:** `engine.adapter::<T>()` downcasts to concrete adapters; each driver crate exposes its own `*EngineExt` trait (`PostgresEngineExt`, `SqliteEngineExt`, `TursoEngineExt`, `SurrealEngineExt`) re-exported in `axion::prelude`.
 
 ---
@@ -90,8 +85,8 @@ flowchart TD
 
 | Crate | SDK | Introspection | Special Capabilities | Error Mapping |
 | --- | --- | --- | --- | --- |
-| `axion-postgres` | `sqlx` (`postgres`) | Repeatable-read `pg_catalog` snapshot (tables, views, matviews, enums, domains, arrays, composite types, routines, triggers) | Overloaded `/fn/*` & `/proc/*`, native array/interval/decimal/JSONB codecs, `pg_pool()`, `pg_transaction()` | SQLSTATE `23*` → `Conflict` |
-| `axion-sqlite` | `sqlx` (`sqlite`) | `PRAGMA database_list`, `sqlite_master`, `table_xinfo`, `index_list`, `foreign_key_list` + DDL constraint parser | Zero-setup `:memory:` or file DB, `sqlite_pool()`, `sqlite_transaction()` | SQLite constraint (`1299`/`23*`) → `Conflict` |
+| `axion-postgres` | `sqlx` (`postgres`) | Repeatable-read `pg_catalog` snapshot (tables, views, matviews, enums, domains, arrays, composite types, routines, triggers) | Configurable pool builder (`PostgresDriver`), transaction-scoped RLS (`begin_with` → `SELECT set_config($1, $2, true)`), overloaded `/fn/*` & `/proc/*`, native array/interval/decimal/JSONB codecs, `pg_pool()`, `pg_transaction()` | SQLSTATE `23*` → `Conflict`; `40001`/`40P01`/`55P03`/`PoolTimedOut` → `Transient` |
+| `axion-sqlite` | `sqlx` (`sqlite`) | `PRAGMA database_list`, `sqlite_master`, `table_xinfo`, `index_list`, `foreign_key_list` + DDL constraint parser | Configurable pool builder (`SqliteDriver`), automatic `max_connections(1)` + disabled idle/lifetime eviction for `sqlite::memory:`, `sqlite_pool()`, `sqlite_transaction()` | Constraint (`1299`/`23*`) → `Conflict`; busy/locked (`5`/`6`/`517`/`PoolTimedOut`) → `Transient` |
 | `axion-turso` | `turso` `0.7.2` | `PRAGMA` + `list_types` + DDL vector enrichment | `STRICT` tables, `F32_BLOB(N)` / `F64_BLOB(N)` vector columns, `RETURNING *`, guaranteed `Rows` drain/drop before commit, `turso_db()` | `Busy` / `BusySnapshot` / MVCC write-write → `Transient`; constraints → `Conflict` |
 | `axion-surrealql` | `surrealdb` `=4.0.1` | `INFO FOR DB` + `INFO FOR TABLE` DDL parser | `SCHEMAFULL`/`SCHEMALESS`, `record<T>` native IDs, `TYPE RELATION` graph edges (`->rel->` / `<-rel<-` + `with_edge`), `UNSET` (`unset_fields: true`), `ExecutionContext` (`namespace`/`database`/`token`/`session`), `.check()?` on every query, `surreal_client()` | `AlreadyExists` / unique → `Conflict`; `TransactionConflict` → `Transient` |
 
@@ -104,15 +99,15 @@ axion-server/src/api/
 ├── mod.rs
 ├── docs/
 │   ├── mod.rs          # DocsConfig { openapi, scalar, swagger, redoc } (all / none / scalar_only / swagger_only)
-│   ├── openapi.rs      # OpenAPI 3.1.0 JSON builder (auto-populated from Cargo.toml: title, version, description, contact, license)
+│   ├── openapi.rs      # OpenAPI 3.1.0 JSON builder (Cargo.toml metadata + components.securitySchemes)
 │   ├── scalar.rs       # /scalar (@scalar/api-reference)
 │   ├── swagger.rs      # /docs + /docs/oauth2-redirect
 │   └── redoc.rs        # /redoc
 └── generated/
-    ├── mod.rs          # GeneratedApi, Published (atomic RwLock<Arc<Generation>>), Generation, serve() / connect_driver()
-    ├── options.rs      # GeneratedOptions fluent builders (.title, .limits, .docs, .with_cors, .read_only, .exclude_resources, .exclude_schemas, .authorize)
+    ├── mod.rs          # GeneratedApi, Published (atomic RwLock<Arc<Generation>>), Generation, serve() with SIGINT/SIGTERM graceful shutdown
+    ├── options.rs      # GeneratedOptions (.title, .limits, .docs, .with_cors, .read_only, .exclude_*, .authorize, .context_extractor, .with_bearer_auth, .with_api_key_header)
     ├── router.rs       # compile_routes, RouteTable (per-method matchit::Router<usize> radix tree + collision detection)
-    ├── dispatch.rs     # O(path_len) matchit lookup, O(1) resource_index, zero-copy Bytes responses, auth hooks
+    ├── dispatch.rs     # O(path_len) matchit lookup, O(1) resource_index, zero-copy Bytes responses, Authorizer + ContextExtractor -> Engine::*_with
     └── transport.rs    # Query/filter/sort/body parser, FastAPI-compatible 422 validation arrays, trailing-slash redirects
 ```
 
@@ -122,31 +117,45 @@ axion-server/src/api/
 - **Routines (Postgres):** `POST /{ns}/fn/{name}`, `POST /{ns}/proc/{name}`, `POST /{ns}/{fn|proc}/{name}/{signature_id}` (ambiguous base returns `409` with choices)
 - **Metadata (`enable_metadata`, zero-copy `Bytes`):** `GET /dt/graph`, `GET /dt/schemas`, `GET /dt/{ns}/{tables|views|enums|functions|procedures|triggers}`
 - **Health (`enable_health`):** `GET /health/` (`503` when DB down), `GET /health/ping`, `GET /health/cache`, `POST /health/clear-cache` (atomic staged generation reload; failed reload retains previous snapshot)
-- **Docs (`DocsConfig`):** `GET /openapi.json` (zero-copy `Bytes`), `GET /scalar`, `GET /docs`, `GET /redoc`
+- **Docs (`DocsConfig`):** `GET /openapi.json` (zero-copy `Bytes`, with optional `components.securitySchemes`), `GET /scalar`, `GET /docs`, `GET /redoc`
 
 ### Hot-Path Engineering
 1. **`O(path_len)` Radix Routing:** Per-method `matchit::Router<usize>` built once per generation; `405 Allow` check only runs on miss.
 2. **Zero-Copy Static Snapshots:** `/openapi.json`, `/dt/graph`, `/dt/schemas`, and every `/dt/{ns}/{label}` are pre-serialized to `bytes::Bytes` at `Generation::build()` time → `O(1)` refcounted clone per request.
 3. **Atomic Generation Swap:** `POST /health/clear-cache` stages a full new `Generation` (graph + routes + `matchit` + `Bytes`) and swaps `Arc<Generation>` atomically under a mutex gate; in-flight requests finish on the previous snapshot.
+4. **Graceful Shutdown:** `serve()` / `serve_listener()` drains in-flight requests and database transactions cleanly on `SIGINT` (`Ctrl+C`) and Unix `SIGTERM`.
 
 ---
 
-## 6. Feature Flags (`axion` Facade)
+## 6. Procedural Macros (`src/axion-macros`, feature `macros`)
+
+| Macro | Kind | Responsibility |
+| --- | --- | --- |
+| `#[axion_authorizer]` | Attribute | Turns `async fn([state...,] parts: &Parts) -> Result<(), Response>` into an `Authorizer`-returning constructor (supports stateless & stateful capture, optional `crate = "..."`). |
+| `#[axion_context]` | Attribute | Turns `async fn([state...,] parts: &Parts) -> Result<ExecutionContext, Response>` into a `ContextExtractor`-returning constructor for HTTP → Postgres RLS / SurrealDB `$auth`. |
+| `#[derive(AxionResource)]` | Derive | Implements `axion_db::resource::AxionResource` with `#[axion(schema = "...", table = "...", crate = "...")]` and field attributes `#[axion(pk, readonly, rename = "...")]`. |
+
+All macros expand through `axion::__private` (overridable via `crate = "..."`), accumulate diagnostics via `syn::Error::combine`, enforce `syn 3` `Modifiers::require_empty()`, never panic, and emit zero `#[allow(...)]` attributes.
+
+---
+
+## 7. Feature Flags (`axion` Facade)
 
 | Feature | Default | Pulls In |
 | --- | :---: | --- |
 | `postgres` | Yes | `axion-postgres`, `sqlx/postgres` |
 | `sqlite` | Yes | `axion-sqlite`, `sqlx/sqlite` |
 | `display` | Yes | `owo-colors`, `comfy-table` |
+| `macros` | Yes | `axion-macros` (`syn 3`, `quote`, `proc-macro2`) |
 | `turso` | No | `axion-turso`, `turso 0.7.2` |
 | `surrealql` | No | `axion-surrealql`, `surrealdb =4.0.1` (`protocol-http`, `protocol-ws` — remote client only, fast build) |
 | `surrealql-mem` | No | `surrealql` + `surrealdb/kv-mem` (embedded in-memory SurrealDB engine) |
 
-`--no-default-features` compiles `axion` + `axion-server` + `axion-db` with **zero `sqlx` / `turso` / `surrealdb` dependencies**.
+`--no-default-features` compiles `axion` + `axion-server` + `axion-db` with **zero `sqlx` / `turso` / `surrealdb` / `axion-macros` dependencies**.
 
 ---
 
-## 7. Measured Benchmark (`axion` `--release` vs `prism-py` 0.1.0)
+## 8. Measured Benchmark (`axion` `--release` vs `prism-py` 0.1.0)
 
 Sequential, apples-to-apples against the same live PostgreSQL 16 database (10 schemas, 174 objects, `C = 16` keep-alive workers, access logs off):
 
@@ -162,17 +171,39 @@ Sequential, apples-to-apples against the same live PostgreSQL 16 database (10 sc
 
 ---
 
-## 8. Minimal Usage & Examples
+## 9. Minimal Usage & Examples
 
 ```rust
 use axion::prelude::*;
+use serde_json::json;
+
+#[axion_authorizer]
+async fn require_bearer(parts: &Parts) -> Result<(), Response> {
+    if parts.headers.contains_key("authorization") {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED.into_response())
+    }
+}
+
+#[axion_context]
+async fn tenant_context(parts: &Parts) -> Result<ExecutionContext, Response> {
+    let mut ctx = ExecutionContext::new();
+    if let Some(tenant) = parts.headers.get("x-tenant-id").and_then(|v| v.to_str().ok()) {
+        ctx = ctx.with_var("app.tenant_id", json!(tenant));
+    }
+    Ok(ctx)
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let options = GeneratedOptions::new()
         .title("My API")
         .scalar_only()
-        .with_cors(true);
+        .with_cors(true)
+        .with_bearer_auth()
+        .authorize(require_bearer())
+        .context_extractor(tenant_context());
 
     GeneratedApi::connect_postgres_with_options("postgresql://localhost/app", vec![], options)
         .await?
@@ -190,6 +221,6 @@ async fn main() -> anyhow::Result<()> {
 
 ---
 
-## 9. Planned Next Layer
-- **`src/axion-macros`** (proc-macro crate using `syn`/`quote`/`proc-macro2`): `#[axion_authorizer]`, `#[derive(AxionResource)]`, and declarative API/driver boilerplate reduction.
-- **HTTP → `ExecutionContext` extractor hook** on `GeneratedOptions` to forward per-request bearer tokens / tenant headers into SurrealDB `$auth` and PostgreSQL RLS.
+## 10. Post-v0.0.5 Roadmap
+- **`axion-sql-common` internal crate:** Deduplicate shared SQLite/Turso SQL query building and DDL constraint parsing behind a `SqlWriter` trait.
+- **Typed contract enums:** Replace stringly-typed `LogicalType::kind`, `Operation::kind`, and `Filter::operator` with serde enums (`#[serde(rename_all = "lowercase")]`).

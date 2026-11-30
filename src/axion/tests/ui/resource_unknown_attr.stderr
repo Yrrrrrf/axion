@@ -1,0 +1,5 @@
+error: unknown `#[axion(...)]` struct attribute; expected `schema`, `table`, or `crate`
+ --> tests/ui/resource_unknown_attr.rs:4:26
+  |
+4 | #[axion(table = "users", bogus = "nope")]
+  |                          ^^^^^

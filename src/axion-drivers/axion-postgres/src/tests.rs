@@ -73,13 +73,9 @@ async fn postgres_native_values_routines_and_edges() {
         CREATE PROCEDURE {s}.bump(INOUT n integer) LANGUAGE plpgsql AS $$ BEGIN n := n+1; END $$;
         CREATE PROCEDURE {s}.outputs(IN n integer, OUT doubled integer) LANGUAGE plpgsql AS $$ BEGIN doubled:=n*2; END $$;
     "#)).execute(&pool).await.unwrap();
-    let graph = crate::catalog::discover(
-        &pool,
-        std::slice::from_ref(&schema),
-        "default",
-    )
-    .await
-    .unwrap();
+    let graph = crate::catalog::discover(&pool, std::slice::from_ref(&schema), "default")
+        .await
+        .unwrap();
     let get = |name: &str| graph.resources.iter().find(|r| r.name == name).unwrap();
     let (items, child, links) = (get("items"), get("child"), get("links"));
     let mut tx = pool.begin().await.unwrap();
