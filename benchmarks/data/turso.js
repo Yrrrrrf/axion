@@ -1,0 +1,27 @@
+window.AXION_BENCH.register({
+  id: "turso",
+  name: "Turso 0.8.4",
+  shortName: "Turso",
+  driver: "axion-turso",
+  color: "#f472b6",
+  isRef: false,
+  bootMs: 87,
+  rssWarmupMib: 73.0,
+  rssPeakMib: 76.6,
+  staticRps: {
+    ping: { rps: 255872, p50: 0.05, p99: 0.19 },
+    openapi: { rps: 49787, p50: 0.28, p99: 0.86 },
+    schemas: { rps: 43702, p50: 0.29, p99: 1.46 },
+  },
+  workloads: {
+    pk_lookup: { rps: 49566, p50: 0.31, p99: 0.77 },
+    room_full: { rps: 21515, p50: 0.65, p99: 1.87, kb: 21.7 },
+    room_proj: { rps: 20570, p50: 0.68, p99: 1.94, kb: 10.8 },
+    course_decimal: { rps: 18637, p50: 0.75, p99: 2.15 },
+    expand_d1: { rps: 9044, p50: 1.62, p99: 3.67 },
+    expand_d2: null,
+    view_current: { rps: 38689, p50: 0.37, p99: 1.06 },
+    routine_credits: null,
+    refresh_load: { rps: 21283, p50: 0.66, p99: 1.89, errs: 0 },
+  },
+});

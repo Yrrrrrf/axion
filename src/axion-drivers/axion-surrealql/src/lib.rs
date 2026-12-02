@@ -3,7 +3,13 @@
 mod query;
 mod schema;
 
-use std::{any::Any, sync::Arc};
+use std::{
+    any::Any,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
@@ -23,14 +29,17 @@ use axion_db::{
 };
 
 use self::query::{
-    QueryRunner, execute_operation, execute_traverse, json_to_surreal_untyped, parse_record_id,
-    surreal_value_to_json,
+    QueryRunner, execute_operation, execute_traverse, execute_traverse_batch,
+    json_to_surreal_untyped, parse_record_id, surreal_value_to_json,
 };
+
+const DEFAULT_POOL_SIZE: usize = 8;
 
 /// SurrealDB 4.0.1 implementation of [`BackendAdapter`].
 #[derive(Clone)]
 pub struct SurrealAdapter {
-    db: Surreal<SurrealAny>,
+    pool: Arc<Vec<Surreal<SurrealAny>>>,
+    next: Arc<AtomicUsize>,
     namespace: String,
     database: String,
 }
@@ -61,20 +70,32 @@ impl Driver for SurrealDriver {
     }
     async fn connect(&self, url: &str) -> Result<Arc<dyn BackendAdapter>, EngineError> {
         let (endpoint, credentials) = split_endpoint_credentials(url);
-        let db = surrealdb::engine::any::connect(&endpoint)
-            .await
-            .map_err(map_surreal_error)?;
-        if let Some((username, password)) = credentials {
-            db.signin(surrealdb::opt::auth::Root { username, password })
+        let pool_size = if endpoint.starts_with("mem://") {
+            1
+        } else {
+            DEFAULT_POOL_SIZE
+        };
+        let mut clients = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            let db = surrealdb::engine::any::connect(&endpoint)
                 .await
                 .map_err(map_surreal_error)?;
+            if let Some((ref username, ref password)) = credentials {
+                db.signin(surrealdb::opt::auth::Root {
+                    username: username.clone(),
+                    password: password.clone(),
+                })
+                .await
+                .map_err(map_surreal_error)?;
+            }
+            db.use_ns(&self.namespace)
+                .use_db(&self.database)
+                .await
+                .map_err(map_surreal_error)?;
+            clients.push(db);
         }
-        db.use_ns(&self.namespace)
-            .use_db(&self.database)
-            .await
-            .map_err(map_surreal_error)?;
-        Ok(Arc::new(SurrealAdapter::new(
-            db,
+        Ok(Arc::new(SurrealAdapter::with_pool(
+            clients,
             self.namespace.clone(),
             self.database.clone(),
         )))
@@ -167,11 +188,27 @@ impl SurrealAdapter {
         namespace: impl Into<String>,
         database: impl Into<String>,
     ) -> Self {
+        Self::with_pool(vec![db], namespace, database)
+    }
+
+    /// Wrap a pool of connected [`Surreal<Any>`] clients distributed round-robin across requests.
+    pub fn with_pool(
+        clients: Vec<Surreal<SurrealAny>>,
+        namespace: impl Into<String>,
+        database: impl Into<String>,
+    ) -> Self {
+        assert!(!clients.is_empty(), "SurrealAdapter pool must be non-empty");
         Self {
-            db,
+            pool: Arc::new(clients),
+            next: Arc::new(AtomicUsize::new(0)),
             namespace: namespace.into(),
             database: database.into(),
         }
+    }
+
+    fn next_client(&self) -> &Surreal<SurrealAny> {
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.pool.len();
+        &self.pool[idx]
     }
 
     /// Connect to an embedded in-memory SurrealDB 4.0.1 instance (`mem://`, requires `mem` feature).
@@ -189,16 +226,12 @@ impl SurrealAdapter {
             .use_db(&database)
             .await
             .map_err(map_surreal_error)?;
-        Ok(Self {
-            db,
-            namespace,
-            database,
-        })
+        Ok(Self::new(db, namespace, database))
     }
 
-    /// Borrow the underlying [`Surreal<Any>`] handle.
+    /// Borrow the primary underlying [`Surreal<Any>`] handle.
     pub fn client(&self) -> &Surreal<SurrealAny> {
-        &self.db
+        &self.pool[0]
     }
 
     /// Configured SurrealDB namespace.
@@ -213,7 +246,27 @@ impl SurrealAdapter {
 }
 
 struct SurrealTransaction {
-    tx: SurrealTx<SurrealAny>,
+    client: Surreal<SurrealAny>,
+    tx: Option<SurrealTx<SurrealAny>>,
+}
+
+impl SurrealTransaction {
+    fn new(client: Surreal<SurrealAny>) -> Self {
+        Self { client, tx: None }
+    }
+
+    async fn ensure_tx(&mut self) -> Result<&SurrealTx<SurrealAny>, EngineError> {
+        if self.tx.is_none() {
+            let tx = self
+                .client
+                .clone()
+                .begin()
+                .await
+                .map_err(map_surreal_error)?;
+            self.tx = Some(tx);
+        }
+        Ok(self.tx.as_ref().expect("transaction initialized"))
+    }
 }
 
 #[async_trait]
@@ -223,12 +276,13 @@ impl BackendAdapter for SurrealAdapter {
         namespaces: &[String],
         source: &str,
     ) -> Result<SchemaGraph, EngineError> {
-        schema::discover(&self.db, &self.database, namespaces, source).await
+        schema::discover(self.client(), &self.database, namespaces, source).await
     }
 
     async fn begin(&self) -> Result<Box<dyn BackendTransaction>, EngineError> {
-        let tx = self.db.clone().begin().await.map_err(map_surreal_error)?;
-        Ok(Box::new(SurrealTransaction { tx }))
+        Ok(Box::new(SurrealTransaction::new(
+            self.next_client().clone(),
+        )))
     }
 
     async fn begin_with(
@@ -242,7 +296,7 @@ impl BackendAdapter for SurrealAdapter {
         {
             return self.begin().await;
         }
-        let scoped = self.db.clone();
+        let scoped = self.next_client().clone();
         if let Some(ns) = &ctx.namespace {
             scoped.use_ns(ns).await.map_err(map_surreal_error)?;
         }
@@ -261,8 +315,7 @@ impl BackendAdapter for SurrealAdapter {
                 .await
                 .map_err(map_surreal_error)?;
         }
-        let tx = scoped.begin().await.map_err(map_surreal_error)?;
-        Ok(Box::new(SurrealTransaction { tx }))
+        Ok(Box::new(SurrealTransaction::new(scoped)))
     }
 
     async fn execute_direct(
@@ -279,7 +332,7 @@ impl BackendAdapter for SurrealAdapter {
         {
             return None;
         }
-        let runner = QueryRunner::Client(&self.db);
+        let runner = QueryRunner::Client(self.next_client());
         Some(execute_operation(&runner, resource, operation).await)
     }
 
@@ -300,7 +353,7 @@ impl BackendAdapter for SurrealAdapter {
             }
         };
 
-        let runner = QueryRunner::Client(&self.db);
+        let runner = QueryRunner::Client(self.next_client());
         let mut response = runner.query_checked(query, bindings).await?;
         let count = response.num_statements();
         if count == 0 {
@@ -319,7 +372,7 @@ impl BackendAdapter for SurrealAdapter {
     }
 
     async fn ping(&self) -> bool {
-        self.db
+        self.next_client()
             .query("RETURN true;")
             .await
             .and_then(|res| res.check())
@@ -368,7 +421,12 @@ impl BackendTransaction for SurrealTransaction {
         resource: &Resource,
         operation: &Operation,
     ) -> Result<BackendResult, EngineError> {
-        let runner = QueryRunner::Tx(&self.tx);
+        if operation.kind == "read" && self.tx.is_none() {
+            let runner = QueryRunner::Client(&self.client);
+            return execute_operation(&runner, resource, operation).await;
+        }
+        let tx = self.ensure_tx().await?;
+        let runner = QueryRunner::Tx(tx);
         execute_operation(&runner, resource, operation).await
     }
 
@@ -380,17 +438,49 @@ impl BackendTransaction for SurrealTransaction {
         relationship: &Relationship,
         operation: &Traverse,
     ) -> Result<Vec<JsonValue>, EngineError> {
-        let runner = QueryRunner::Tx(&self.tx);
+        let runner = match &self.tx {
+            Some(tx) => QueryRunner::Tx(tx),
+            None => QueryRunner::Client(&self.client),
+        };
         execute_traverse(&runner, source, target, backing, relationship, operation).await
     }
 
+    async fn traverse_batch(
+        &mut self,
+        source: &Resource,
+        target: &Resource,
+        backing: Option<&Resource>,
+        relationship: &Relationship,
+        parent_keys: &[Vec<(String, JsonValue)>],
+        operation: &Traverse,
+    ) -> Result<Option<Vec<Vec<JsonValue>>>, EngineError> {
+        let runner = match &self.tx {
+            Some(tx) => QueryRunner::Tx(tx),
+            None => QueryRunner::Client(&self.client),
+        };
+        execute_traverse_batch(
+            &runner,
+            source,
+            target,
+            backing,
+            relationship,
+            parent_keys,
+            operation,
+        )
+        .await
+    }
+
     async fn commit(self: Box<Self>) -> Result<(), EngineError> {
-        self.tx.commit().await.map_err(map_surreal_error)?;
+        if let Some(tx) = self.tx {
+            tx.commit().await.map_err(map_surreal_error)?;
+        }
         Ok(())
     }
 
     async fn rollback(self: Box<Self>) -> Result<(), EngineError> {
-        self.tx.cancel().await.map_err(map_surreal_error)?;
+        if let Some(tx) = self.tx {
+            tx.cancel().await.map_err(map_surreal_error)?;
+        }
         Ok(())
     }
 }

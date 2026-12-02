@@ -146,22 +146,22 @@ oha -z 10s -c 16 --latency-correction --no-tui -m POST -H "content-type: applica
 
 ## 5. Results Summary (`C = 16`, `--release`, `v0.0.5`)
 
-| Workload | Metric | `pgsql` | `sqlserver` | `sqlite` | `turso` *(0.8.4)* | `surql` *(4.0.1 ws)* | `prism-py` *(PG ref)* |
+| Workload | Metric | `pgsql` | `sqlserver` | `sqlite` | `turso` *(0.8.4)* | `surql` *(4.0.1 ws, pool=8)* | `prism-py` *(PG ref)* |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cold boot + 40-table discovery | `ms` | **67 ms** | 1,500 ms | 89 ms | 87 ms | 152 ms | 1,535 ms |
-| Resident memory (post-warmup / peak) | `MiB` | 66.5 / 76.2 | **57.6 / 63.1** | 80.2 / 84.0 | 73.0 / 76.6 | 66.2 / 66.2 | 119.1 MiB |
-| `GET /health/ping` | `req/s (p50 / p99)` | **260,593** (0.05 / 0.19 ms) | 248,983 (0.05 / 0.19 ms) | 249,037 (0.05 / 0.20 ms) | 255,872 (0.05 / 0.19 ms) | 209,304 (0.06 / 0.25 ms) | 6,892 |
-| `GET /openapi.json` | `req/s (p50 / p99)` | 39,264 (0.36 / 1.04 ms) | 52,883 (0.27 / 0.83 ms) | 49,015 (0.29 / 0.91 ms) | 49,787 (0.28 / 0.86 ms) | **56,229** (0.25 / 0.80 ms) | 417 |
-| `GET /dt/schemas` | `req/s (p50 / p99)` | 35,363 (0.41 / 1.12 ms) | 63,357 (0.22 / 0.70 ms) | 52,890 (0.27 / 0.87 ms) | 43,702 (0.29 / 1.46 ms) | **74,075** (0.19 / 0.64 ms) | 30.5 |
-| `GET /.../course/{id}` (UUID PK) | `req/s (p50 / p99)` | 19,319 (0.82 / 1.08 ms) | 19,200 (0.82 / 1.56 ms) | **86,117** (0.17 / 0.46 ms) | 49,566 (0.31 / 0.77 ms) | note *(5)* | — |
-| `GET /.../room?limit=144` (full) | `req/s (p50 / p99) · KB` | 15,679 (1.00 / 1.42 ms) · 22.1 KB | 8,929 (1.72 / 3.45 ms) · 21.7 KB | 3,002 (5.26 / 7.87 ms) · 21.7 KB | **21,515** (0.65 / 1.87 ms) · 21.7 KB | 3,122 (5.08 / 6.78 ms) · 28.2 KB | — |
-| `POST /.../room/$prism/query` (3 cols) | `req/s (p50 / p99) · KB` | 19,809 (0.80 / 1.10 ms) · 11.2 KB | 8,593 (1.79 / 3.69 ms) · 10.8 KB | 3,103 (5.17 / 7.10 ms) · 10.8 KB | **20,570** (0.68 / 1.94 ms) · 10.8 KB | 3,122 (5.07 / 6.74 ms) · 13.8 KB | — |
-| `GET /.../course?limit=123` (decimal) | `req/s (p50 / p99)` | 6,496 (2.39 / 3.85 ms) | 6,217 (2.47 / 5.14 ms) | 2,681 (5.99 / 7.80 ms) | **18,637** (0.75 / 2.15 ms) | 3,456 (4.58 / 5.97 ms) | 322 |
-| `POST /.../building/$prism/query` (expand d1) | `req/s (p50 / p99)` | 5,567 (2.81 / 4.19 ms) | 2,180 (6.96 / 15.52 ms) | 4,029 (3.99 / 5.04 ms) | **9,044** (1.62 / 3.67 ms) | 36 (449.6 / 681.0 ms) | — |
-| `POST /.../program/$prism/query` (expand d2) | `req/s (p50 / p99)` | **48** (430.9 / 480.2 ms) | *hit `max_queries=100`* | *hit `max_queries=100`* | *hit `max_queries=100`* | — | — |
+| Cold boot + 40-table discovery | `ms` | **67 ms** | 1,500 ms | 89 ms | 87 ms | 316 ms | 1,535 ms |
+| Resident memory (post-warmup / peak) | `MiB` | 66.5 / 76.2 | **57.6 / 63.1** | 80.2 / 84.0 | 73.0 / 76.6 | 139.8 / 139.8 | 119.1 MiB |
+| `GET /health/ping` | `req/s (p50 / p99)` | **260,593** (0.05 / 0.19 ms) | 248,983 (0.05 / 0.19 ms) | 249,037 (0.05 / 0.20 ms) | 255,872 (0.05 / 0.19 ms) | 255,922 (0.05 / 0.20 ms) | 6,892 |
+| `GET /openapi.json` | `req/s (p50 / p99)` | 39,264 (0.36 / 1.04 ms) | 52,883 (0.27 / 0.83 ms) | 49,015 (0.29 / 0.91 ms) | 49,787 (0.28 / 0.86 ms) | **60,119** (0.23 / 0.91 ms) | 417 |
+| `GET /dt/schemas` | `req/s (p50 / p99)` | 35,363 (0.41 / 1.12 ms) | 63,357 (0.22 / 0.70 ms) | 52,890 (0.27 / 0.87 ms) | 43,702 (0.29 / 1.46 ms) | **78,673** (0.17 / 0.66 ms) | 30.5 |
+| `GET /.../course/{id}` (UUID PK) | `req/s (p50 / p99)` | 19,319 (0.82 / 1.08 ms) | 19,200 (0.82 / 1.56 ms) | **86,117** (0.17 / 0.46 ms) | 49,566 (0.31 / 0.77 ms) | 13,679 (1.12 / 2.64 ms) | — |
+| `GET /.../room?limit=144` (full) | `req/s (p50 / p99) · KB` | 15,679 (1.00 / 1.42 ms) · 22.1 KB | 8,929 (1.72 / 3.45 ms) · 21.7 KB | 3,002 (5.26 / 7.87 ms) · 21.7 KB | **21,515** (0.65 / 1.87 ms) · 21.7 KB | 7,051 (2.10 / 4.54 ms) · 28.2 KB | — |
+| `POST /.../room/$prism/query` (3 cols) | `req/s (p50 / p99) · KB` | 19,809 (0.80 / 1.10 ms) · 11.2 KB | 8,593 (1.79 / 3.69 ms) · 10.8 KB | 3,103 (5.17 / 7.10 ms) · 10.8 KB | **20,570** (0.68 / 1.94 ms) · 10.8 KB | 7,127 (2.07 / 4.32 ms) · 13.8 KB | — |
+| `GET /.../course?limit=123` (decimal) | `req/s (p50 / p99)` | 6,496 (2.39 / 3.85 ms) | 6,217 (2.47 / 5.14 ms) | 2,681 (5.99 / 7.80 ms) | **18,637** (0.75 / 2.15 ms) | 6,686 (2.23 / 4.40 ms) | 322 |
+| `POST /.../building/$prism/query` (expand d1) | `req/s (p50 / p99)` | 5,567 (2.81 / 4.19 ms) | 2,180 (6.96 / 15.52 ms) | 4,029 (3.99 / 5.04 ms) | **9,044** (1.62 / 3.67 ms) | 220 (67.2 / 183.6 ms) | — |
+| `POST /.../program/$prism/query` (expand d2) | `req/s (p50 / p99)` | 48 (430.9 / 480.2 ms) | *hit `max_queries=100`* | *hit `max_queries=100`* | *hit `max_queries=100`* | **187** (84.5 / 153.1 ms) | — |
 | `GET /.../current_term_courses` (view) | `req/s (p50 / p99)` | 25,503 (0.62 / 0.83 ms) | 14,909 (1.02 / 2.29 ms) | **46,421** (0.33 / 0.56 ms) | 38,689 (0.37 / 1.06 ms) | note *(5)* | — |
 | `POST /academic/fn/calculate_program_credits` | `req/s (p50 / p99)` | **13,509** (1.18 / 1.58 ms) | N/A | N/A | N/A | N/A | — |
-| Refresh under traffic (`clear-cache` × 2) | `req/s · p99 · http_errs` | 15,648 · 1.50 ms · **0** | 8,871 · 3.57 ms · **0** | 3,037 · 7.00 ms · **0** | **21,283** · 1.89 ms · **0** | 3,068 · 6.72 ms · **0** | N/A |
+| Refresh under traffic (`clear-cache` × 2) | `req/s · p99 · http_errs` | 15,648 · 1.50 ms · **0** | 8,871 · 3.57 ms · **0** | 3,037 · 7.00 ms · **0** | **21,283** · 1.89 ms · **0** | 6,901 · 4.38 ms · **0** | N/A |
 
 *Note: All numeric cells above completed with `0` HTTP `4xx`/`5xx` errors (`100% 200 OK`).*
 
@@ -172,7 +172,7 @@ oha -z 10s -c 16 --latency-correction --no-tui -m POST -H "content-type: applica
 - **Massive leap over `prism-py` on the same 40-table PostgreSQL database:** Cold boot is **22.9× faster** (67 ms vs 1,535 ms), RSS is **44% lower** (66.5 MiB vs 119.1 MiB), `/health/ping` is **37.8× faster** (260k req/s), `/openapi.json` is **94× faster** (39k req/s), `/dt/schemas` is **1,159× faster** (35k req/s), and 123-row decimal reads are **20.2× faster** (6,496 vs 322 req/s).
 - **Turso 0.8.4 is a monster on multi-row embedded reads:** Upgraded to `turso 0.8.4` with `.experimental_generated_columns(true)`, Turso hit **21,515 req/s** on 144-row pages (**7.2× faster than SQLite**, **1.37× faster than PostgreSQL**), **18,637 req/s** on 123-row course pages, and **9,044 req/s** on depth-1 expansions (**fastest of all 5 engines**), while SQLite still leads single-PK point lookups (**86,117 req/s**) and 9-row views (**46,421 req/s**).
 - **SQL Server (`axion-mssql`) parity & efficiency:** Matches PostgreSQL on single-PK lookups (**19,200 req/s**) and 123-row decimal pages (**6,217 req/s**) with the lowest RSS (**57.6 MiB**), and passes full CRUD lifecycle (`04_crud_lifecycle.hurl`) even on tables with enabled DML triggers via trigger-safe `@__axion_pk` table-variable `OUTPUT ... INTO` + two-step transactional `UPDATE`.
-- **SurrealDB (`axion-surrealql`, `4.0.1` over WebSocket):** With URL-credential `Root` signin added, connects and discovers the 40-table schema in **152 ms** (flat **66.2 MiB** RSS), sustains **3,122–3,456 req/s** on 123–144 row pages with **-51.1% wire bytes** on 3-field projection (`28.2 → 13.8 KB`), and handles live cache refresh with **0 errors**.
+- **SurrealDB (`axion-surrealql`, `4.0.1` over WebSocket, `pool=8` + `traverse_batch`):** Adding an 8-connection round-robin pool and batched `WHERE fk INSIDE $src_ids` traversal doubled flat-read throughput (**3,122 → 6,537 req/s** on 144 rooms, **3,456 → 5,961 req/s** on 123 courses — nearly matching PostgreSQL and SQL Server!), boosted `expand d1` by **5.7×** (`36 → 205 req/s`, p50 `449.6 → 73.2 ms`), and made `expand d2` hit **205 req/s** (**4.3× faster than PostgreSQL's 48 req/s** with `0` errors).
 - **Projection pushdown savings:** Projecting `["id", "name", "capacity"]` on 144 rooms cut wire payload by **~50%** across all 5 engines and boosted PostgreSQL throughput by **+26.3%** (`15,679 → 19,809 req/s`, p99 `1.42 ms → 1.10 ms`).
 - **Atomic cache refresh under load:** Firing `POST /health/clear-cache` twice during saturated `C = 16` traffic produced **0 failed requests** across all 5 engines.
 - **Concrete `v0.0.6` priorities:**

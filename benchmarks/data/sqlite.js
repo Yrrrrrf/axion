@@ -1,0 +1,27 @@
+window.AXION_BENCH.register({
+  id: "sqlite",
+  name: "SQLite 3.54",
+  shortName: "SQLite",
+  driver: "axion-sqlite",
+  color: "#34d399",
+  isRef: false,
+  bootMs: 89,
+  rssWarmupMib: 80.2,
+  rssPeakMib: 84.0,
+  staticRps: {
+    ping: { rps: 249037, p50: 0.05, p99: 0.20 },
+    openapi: { rps: 49015, p50: 0.29, p99: 0.91 },
+    schemas: { rps: 52890, p50: 0.27, p99: 0.87 },
+  },
+  workloads: {
+    pk_lookup: { rps: 86117, p50: 0.17, p99: 0.46 },
+    room_full: { rps: 3002, p50: 5.26, p99: 7.87, kb: 21.7 },
+    room_proj: { rps: 3103, p50: 5.17, p99: 7.10, kb: 10.8 },
+    course_decimal: { rps: 2681, p50: 5.99, p99: 7.80 },
+    expand_d1: { rps: 4029, p50: 3.99, p99: 5.04 },
+    expand_d2: null,
+    view_current: { rps: 46421, p50: 0.33, p99: 0.56 },
+    routine_credits: null,
+    refresh_load: { rps: 3037, p50: 5.26, p99: 7.00, errs: 0 },
+  },
+});

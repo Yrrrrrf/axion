@@ -309,6 +309,189 @@ async fn execute_delete(
     Ok(BackendResult::Count(deleted.len() as u64))
 }
 
+/// Batched `foreign_key` traversal for level-order (BFS) relationship expansion.
+///
+/// Replaces `N` sequential per-parent `SELECT` round-trips with 1 batched `WHERE fk INSIDE $src_ids`
+/// query (`direction == "in"`) or 2 batched queries (`direction == "out"`), grouping and slicing
+/// per-parent `offset`/`limit` in Rust while preserving `ORDER BY` order.
+pub(crate) async fn execute_traverse_batch(
+    runner: &QueryRunner<'_>,
+    source: &Resource,
+    target: &Resource,
+    backing: Option<&Resource>,
+    relationship: &Relationship,
+    parent_keys: &[Vec<(String, JsonValue)>],
+    operation: &Traverse,
+) -> Result<Option<Vec<Vec<JsonValue>>>, EngineError> {
+    if relationship.kind != "foreign_key" || backing.is_some() || operation.with_edge {
+        return Ok(None);
+    }
+    if parent_keys.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(fk_field) = relationship.source_fields.first() else {
+        return Ok(None);
+    };
+
+    let mut parent_rids = Vec::with_capacity(parent_keys.len());
+    let mut parent_sql_keys = Vec::with_capacity(parent_keys.len());
+    for key in parent_keys {
+        let rid = extract_identity_record_id(source, key)?;
+        parent_sql_keys.push(rid.to_sql());
+        parent_rids.push(SurrealValue::RecordId(rid));
+    }
+
+    let offset = usize::try_from(operation.query.offset).unwrap_or(usize::MAX);
+    let limit = usize::try_from(operation.query.limit).unwrap_or(usize::MAX);
+
+    if operation.direction == "in" {
+        // `target.<fk_field>` points to `source.id`.
+        let mut params = SurrealObject::new();
+        let mut next_param = 0usize;
+        params.insert(
+            "src_ids",
+            SurrealValue::Array(SurrealArray::from(parent_rids)),
+        );
+
+        let mut clauses = vec![format!("{} INSIDE $src_ids", escape_ident(fk_field))];
+        append_filters(
+            &mut clauses,
+            &mut params,
+            &mut next_param,
+            target,
+            &operation.query.filters,
+            "",
+        )?;
+
+        let mut sql = format!(
+            "SELECT * FROM {} WHERE {}",
+            escape_ident(&target.name),
+            clauses.join(" AND ")
+        );
+        append_order_by(&mut sql, &operation.query, "");
+        sql.push(';');
+
+        let mut response = runner.query_checked(&sql, params).await?;
+        let rows: Vec<SurrealValue> = response.take(0).map_err(map_surreal_error)?;
+
+        let mut by_parent: std::collections::HashMap<String, Vec<JsonValue>> =
+            std::collections::HashMap::with_capacity(parent_sql_keys.len());
+        for raw in rows {
+            let json = surreal_record_to_json(raw, Some(target))?;
+            if let Some(fk_val) = json.get(fk_field).and_then(JsonValue::as_str) {
+                by_parent.entry(fk_val.to_owned()).or_default().push(json);
+            }
+        }
+
+        let grouped = parent_sql_keys
+            .iter()
+            .map(|pk| match by_parent.get(pk) {
+                Some(list) => list.iter().skip(offset).take(limit).cloned().collect(),
+                None => Vec::new(),
+            })
+            .collect();
+        return Ok(Some(grouped));
+    }
+
+    if operation.direction == "out" {
+        // `source.<fk_field>` points to `target.id`.
+        let mut link_params = SurrealObject::new();
+        link_params.insert(
+            "src_ids",
+            SurrealValue::Array(SurrealArray::from(parent_rids)),
+        );
+        let link_sql = format!(
+            "SELECT id, {} FROM {} WHERE id INSIDE $src_ids;",
+            escape_ident(fk_field),
+            escape_ident(&source.name)
+        );
+        let mut link_resp = runner.query_checked(&link_sql, link_params).await?;
+        let link_rows: Vec<SurrealValue> = link_resp.take(0).map_err(map_surreal_error)?;
+
+        let mut parent_to_target: std::collections::HashMap<String, String> =
+            std::collections::HashMap::with_capacity(link_rows.len());
+        let mut target_rids = Vec::new();
+        let mut seen_targets = std::collections::HashSet::new();
+
+        for raw in link_rows {
+            if let SurrealValue::Object(obj) = raw {
+                let pid = obj.get("id").and_then(|v| match v {
+                    SurrealValue::RecordId(r) => Some(r.to_sql()),
+                    _ => None,
+                });
+                let tid = obj.get(fk_field).and_then(|v| match v {
+                    SurrealValue::RecordId(r) => Some(r.clone()),
+                    _ => None,
+                });
+                if let (Some(pid_str), Some(tid_rid)) = (pid, tid) {
+                    let tid_str = tid_rid.to_sql();
+                    parent_to_target.insert(pid_str, tid_str.clone());
+                    if seen_targets.insert(tid_str) {
+                        target_rids.push(SurrealValue::RecordId(tid_rid));
+                    }
+                }
+            }
+        }
+
+        if target_rids.is_empty() {
+            return Ok(Some(vec![Vec::new(); parent_sql_keys.len()]));
+        }
+
+        let mut params = SurrealObject::new();
+        let mut next_param = 0usize;
+        params.insert(
+            "tgt_ids",
+            SurrealValue::Array(SurrealArray::from(target_rids)),
+        );
+        let mut clauses = vec!["id INSIDE $tgt_ids".to_owned()];
+        append_filters(
+            &mut clauses,
+            &mut params,
+            &mut next_param,
+            target,
+            &operation.query.filters,
+            "",
+        )?;
+
+        let mut sql = format!(
+            "SELECT * FROM {} WHERE {}",
+            escape_ident(&target.name),
+            clauses.join(" AND ")
+        );
+        append_order_by(&mut sql, &operation.query, "");
+        sql.push(';');
+
+        let mut response = runner.query_checked(&sql, params).await?;
+        let rows: Vec<SurrealValue> = response.take(0).map_err(map_surreal_error)?;
+        let mut by_target: std::collections::HashMap<String, JsonValue> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for raw in rows {
+            let json = surreal_record_to_json(raw, Some(target))?;
+            if let Some(id_str) = json.get("id").and_then(JsonValue::as_str) {
+                by_target.insert(id_str.to_owned(), json);
+            }
+        }
+
+        let grouped = parent_sql_keys
+            .iter()
+            .map(|pk| {
+                if offset > 0 || limit == 0 {
+                    return Vec::new();
+                }
+                parent_to_target
+                    .get(pk)
+                    .and_then(|tid| by_target.get(tid))
+                    .cloned()
+                    .into_iter()
+                    .collect()
+            })
+            .collect();
+        return Ok(Some(grouped));
+    }
+
+    Ok(None)
+}
+
 /// Traverse either a `foreign_key` link or a SurrealDB `edge` (`TYPE RELATION`) relationship.
 pub(crate) async fn execute_traverse(
     runner: &QueryRunner<'_>,
@@ -734,7 +917,25 @@ pub(crate) fn parse_record_id(
     }
     if let Some((table_part, key_part)) = split_table_and_key(trimmed) {
         let key_trimmed = key_part.trim();
-        let parsed = if !key_trimmed.starts_with('`')
+        let parsed = if let Some(uuid_str) = key_trimmed
+            .strip_prefix("u'")
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| {
+                key_trimmed
+                    .strip_prefix("u\"")
+                    .and_then(|s| s.strip_suffix('"'))
+            })
+            && let Ok(u) = uuid::Uuid::parse_str(uuid_str)
+        {
+            let table = unescape_table_part(table_part);
+            RecordId::new(table, RecordIdKey::Uuid(surrealdb::types::Uuid::from(u)))
+        } else if !key_trimmed.starts_with('`')
+            && !key_trimmed.starts_with('\'')
+            && let Ok(u) = uuid::Uuid::parse_str(key_trimmed)
+        {
+            let table = unescape_table_part(table_part);
+            RecordId::new(table, RecordIdKey::Uuid(surrealdb::types::Uuid::from(u)))
+        } else if !key_trimmed.starts_with('`')
             && !key_trimmed.starts_with('\'')
             && let Ok(num) = key_trimmed.parse::<i64>()
         {
@@ -759,6 +960,27 @@ pub(crate) fn parse_record_id(
             "Record identifier missing table prefix: {trimmed}"
         )));
     };
+    if let Some(uuid_str) = trimmed
+        .strip_prefix("u'")
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("u\"")
+                .and_then(|s| s.strip_suffix('"'))
+        })
+        && let Ok(u) = uuid::Uuid::parse_str(uuid_str)
+    {
+        return Ok(RecordId::new(
+            table.to_owned(),
+            RecordIdKey::Uuid(surrealdb::types::Uuid::from(u)),
+        ));
+    }
+    if let Ok(u) = uuid::Uuid::parse_str(trimmed) {
+        return Ok(RecordId::new(
+            table.to_owned(),
+            RecordIdKey::Uuid(surrealdb::types::Uuid::from(u)),
+        ));
+    }
     Ok(RecordId::new(table.to_owned(), trimmed.to_owned()))
 }
 

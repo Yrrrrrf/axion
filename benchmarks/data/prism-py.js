@@ -1,0 +1,27 @@
+window.AXION_BENCH.register({
+  id: "prism-py",
+  name: "prism-py 0.1.0 (PG ref)",
+  shortName: "prism-py",
+  driver: "CPython 3.14 / FastAPI",
+  color: "#a855f7",
+  isRef: true,
+  bootMs: 1535,
+  rssWarmupMib: 119.1,
+  rssPeakMib: 119.1,
+  staticRps: {
+    ping: { rps: 6892, p50: 2.25, p99: null },
+    openapi: { rps: 417, p50: 37.5, p99: null },
+    schemas: { rps: 30.5, p50: 519.17, p99: null },
+  },
+  workloads: {
+    pk_lookup: null,
+    room_full: null,
+    room_proj: null,
+    course_decimal: { rps: 322, p50: 46.23, p99: 135.75 },
+    expand_d1: null,
+    expand_d2: null,
+    view_current: null,
+    routine_credits: null,
+    refresh_load: null,
+  },
+});
