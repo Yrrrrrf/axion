@@ -85,7 +85,7 @@ flowchart TD
 
 | Crate | SDK | Introspection | Special Capabilities | Error Mapping |
 | --- | --- | --- | --- | --- |
-| `axion-postgres` | `sqlx` (`postgres`) | Repeatable-read `pg_catalog` snapshot (tables, views, matviews, enums, domains, arrays, composite types, routines, triggers) | Configurable pool builder (`PostgresDriver`), transaction-scoped RLS (`begin_with` → `SELECT set_config($1, $2, true)`), overloaded `/fn/*` & `/proc/*`, native array/interval/decimal/JSONB codecs, `pg_pool()`, `pg_transaction()` | SQLSTATE `23*` → `Conflict`; `40001`/`40P01`/`55P03`/`PoolTimedOut` → `Transient` |
+| `axion-postgres` | `sqlx` (`postgres`) | Repeatable-read `pg_catalog` snapshot (tables, views, matviews, enums, domains, arrays, composite types, routines, triggers) | Configurable pool builder (`PostgresDriver`), cached `ResourceMeta` (`casts`, `O(1)` column index, pre-quoted SQL idents), zero-parse `RawJson` passthrough (`json_agg` / `row_to_json`), canonical `.persistent(true)` prepared statements, batched `unnest` RLS (`begin_with` → `set_config`), overloaded `/fn/*` & `/proc/*`, native array/interval/decimal/JSONB codecs, `pg_pool()`, `pg_transaction()` | SQLSTATE `23*` → `Conflict`; `40001`/`40P01`/`55P03`/`PoolTimedOut` → `Transient` |
 | `axion-sqlite` | `sqlx` (`sqlite`) | `PRAGMA database_list`, `sqlite_master`, `table_xinfo`, `index_list`, `foreign_key_list` + DDL constraint parser | Configurable pool builder (`SqliteDriver`), automatic `max_connections(1)` + disabled idle/lifetime eviction for `sqlite::memory:`, `sqlite_pool()`, `sqlite_transaction()` | Constraint (`1299`/`23*`) → `Conflict`; busy/locked (`5`/`6`/`517`/`PoolTimedOut`) → `Transient` |
 | `axion-turso` | `turso` `0.7.2` | `PRAGMA` + `list_types` + DDL vector enrichment | `STRICT` tables, `F32_BLOB(N)` / `F64_BLOB(N)` vector columns, `RETURNING *`, guaranteed `Rows` drain/drop before commit, `turso_db()` | `Busy` / `BusySnapshot` / MVCC write-write → `Transient`; constraints → `Conflict` |
 | `axion-surrealql` | `surrealdb` `=4.0.1` | `INFO FOR DB` + `INFO FOR TABLE` DDL parser | `SCHEMAFULL`/`SCHEMALESS`, `record<T>` native IDs, `TYPE RELATION` graph edges (`->rel->` / `<-rel<-` + `with_edge`), `UNSET` (`unset_fields: true`), `ExecutionContext` (`namespace`/`database`/`token`/`session`), `.check()?` on every query, `surreal_client()` | `AlreadyExists` / unique → `Conflict`; `TransactionConflict` → `Transient` |
@@ -122,8 +122,9 @@ axion-server/src/api/
 ### Hot-Path Engineering
 1. **`O(path_len)` Radix Routing:** Per-method `matchit::Router<usize>` built once per generation; `405 Allow` check only runs on miss.
 2. **Zero-Copy Static Snapshots:** `/openapi.json`, `/dt/graph`, `/dt/schemas`, and every `/dt/{ns}/{label}` are pre-serialized to `bytes::Bytes` at `Generation::build()` time → `O(1)` refcounted clone per request.
-3. **Atomic Generation Swap:** `POST /health/clear-cache` stages a full new `Generation` (graph + routes + `matchit` + `Bytes`) and swaps `Arc<Generation>` atomically under a mutex gate; in-flight requests finish on the previous snapshot.
-4. **Graceful Shutdown:** `serve()` / `serve_listener()` drains in-flight requests and database transactions cleanly on `SIGINT` (`Ctrl+C`) and Unix `SIGTERM`.
+3. **Zero-Parse `RawJson` Passthrough & Prepared Plans (PostgreSQL):** For tables without `decimal`/`binary`/`duration` post-decoding, `PostgresAdapter` caches `ResourceMeta` (`pg_catalog` casts, `O(1)` column index, pre-quoted identifiers) at discovery time, executes canonical PK lookups/deletes and default paginated lists with `.persistent(true)` prepared statements, and streams `json_agg` / `row_to_json` text directly into `HttpResult::RawJson` → `Bytes` with zero `serde_json::Value` parsing or re-serialization. Multi-key RLS `ExecutionContext::session` bindings batch into a single `unnest($1::text[], $2::text[])` `set_config` round-trip.
+4. **Atomic Generation Swap:** `POST /health/clear-cache` stages a full new `Generation` (graph + routes + `matchit` + `Bytes`) and swaps `Arc<Generation>` atomically under a mutex gate; in-flight requests finish on the previous snapshot.
+5. **Graceful Shutdown:** `serve()` / `serve_listener()` drains in-flight requests and database transactions cleanly on `SIGINT` (`Ctrl+C`) and Unix `SIGTERM`.
 
 ---
 
@@ -155,19 +156,20 @@ All macros expand through `axion::__private` (overridable via `crate = "..."`), 
 
 ---
 
-## 8. Measured Benchmark (`axion` `--release` vs `prism-py` 0.1.0)
+## 8. Measured 3-Way Benchmark (`prism-py 0.1.0` vs `axion v0.0.4` vs `axion v0.0.5`)
 
-Sequential, apples-to-apples against the same live PostgreSQL 16 database (10 schemas, 174 objects, `C = 16` keep-alive workers, access logs off):
+Sequential, apples-to-apples against the same live PostgreSQL 16 database (`a-hub-db`, 10 schemas, 174 objects, `C = 16` keep-alive workers, 10s per endpoint, access logs off, 0 errors):
 
-| Metric | `axion` (Rust `--release`) | `prism-py` (CPython 3.14 / FastAPI / Uvicorn) | Ratio |
-| --- | ---: | ---: | ---: |
-| Cold boot + 10-schema discovery | **69 ms** | 1,535 ms | **22.2x faster** |
-| Resident Memory (RSS) | **31.6 MiB** | 119.1 MiB | **3.8x less RAM** |
-| `GET /health/ping` | **422,092 req/s** (`0.03 ms` p50) | 6,892 req/s (`2.25 ms` p50) | **61.2x faster** |
-| `GET /openapi.json` | **63,530 req/s** (`0.17 ms` p50) | 417 req/s (`37.50 ms` p50) | **152.2x faster** |
-| `GET /dt/schemas` | **79,224 req/s** (`0.16 ms` p50) | 30.5 req/s (`519.17 ms` p50) | **2,597x faster** |
-| `GET /academic/course` (live PG table) | **5,774 req/s** (`2.65 ms` p50 / `4.35 ms` p99) | 322 req/s (`46.23 ms` p50 / `135.75 ms` p99) | **17.9x faster** |
-| `GET /academic/active_programs_with_course_count` (PG view) | **13,514 req/s** (`1.16 ms` p50 / `2.69 ms` p99) | 1,075 req/s (`13.52 ms` p50 / `25.35 ms` p99) | **12.6x faster** |
+| Metric | `prism-py` (0.1.0, CPython 3.14) | `axion v0.0.4` (`--release`) | `axion v0.0.5` (`--release`) | `v0.0.5` vs `v0.0.4` | `v0.0.5` vs `prism-py` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold boot + 10-schema discovery | 1,535 ms | **69 ms** | **102 ms** *(incl. bulk cast cache)* | — | **15.0x faster** |
+| Resident Memory (RSS, post-warmup) | 119.1 MiB | 31.6 MiB | **31.0 MiB** *(38.5 MiB peak)* | **1.02x less** | **3.8x less RAM** |
+| `GET /health/ping` | 6,892 req/s (`2.25 ms` p50) | 422,092 req/s (`0.03 ms` p50) | **310,091 req/s** (`0.04 ms` p50) | ~parity *(client-bound)* | **45.0x faster** |
+| `GET /openapi.json` *(500 KB)* | 417 req/s (`37.50 ms` p50) | 63,530 req/s (`0.17 ms` p50) | **53,616 req/s** (`0.24 ms` p50) | ~parity *(500 KB copy)* | **128.6x faster** |
+| `GET /dt/schemas` *(530 KB)* | 30.5 req/s (`519.17 ms` p50) | 79,224 req/s (`0.16 ms` p50) | **46,255 req/s** (`0.29 ms` p50) | ~parity *(530 KB copy)* | **1,517x faster** |
+| `GET /academic/course` *(PG table, `decimal` col)* | 322 req/s (`46.23 ms` p50 / `135.75 ms` p99) | 5,774 req/s (`2.65 ms` p50 / `4.35 ms` p99) | **6,790 req/s** (`2.31 ms` p50 / `3.67 ms` p99) | **1.18x faster** | **21.1x faster** |
+| `GET /academic/active_programs_with_course_count` *(PG view, `RawJson` + `.persistent(true)`)* | 1,075 req/s (`13.52 ms` p50 / `25.35 ms` p99) | 13,514 req/s (`1.16 ms` p50 / `2.69 ms` p99) | **29,303 req/s** (`0.55 ms` p50 / `0.83 ms` p99) | **2.17x faster** (**3.2x** lower p99) | **27.3x faster** |
+| `GET /academic/course/{id}` *(PG single-PK lookup)* | — | — | **21,557 req/s** (`0.75 ms` p50 / `1.08 ms` p99) | *new baseline* | — |
 
 ---
 
