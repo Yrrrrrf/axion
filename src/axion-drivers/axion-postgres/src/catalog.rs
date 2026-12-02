@@ -829,6 +829,7 @@ fn make_column(
 /// Discover a committed PostgreSQL catalog generation. Empty selectors include all
 /// non-system schemas, per Prism's default discovery.
 pub(crate) type BulkCasts = HashMap<(String, String), HashMap<String, (String, char)>>;
+pub(crate) type BulkRoutineCasts = HashMap<u64, Vec<String>>;
 
 const BULK_CASTS_SQL: &str = r#"
     SELECT n.nspname::text, c.relname::text, a.attname::text,
@@ -841,6 +842,17 @@ const BULK_CASTS_SQL: &str = r#"
     WHERE n.nspname = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped
 "#;
 
+const BULK_ROUTINE_CASTS_SQL: &str = r#"
+    SELECT p.oid::bigint, tn.nspname::text, t.typname::text
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    CROSS JOIN LATERAL unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[])) WITH ORDINALITY AS a(type_oid, pos)
+    JOIN pg_catalog.pg_type t ON t.oid = a.type_oid
+    JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
+    WHERE n.nspname = ANY($1)
+    ORDER BY p.oid, a.pos
+"#;
+
 #[cfg(test)]
 pub(crate) async fn discover(
     pool: &PgPool,
@@ -849,14 +861,14 @@ pub(crate) async fn discover(
 ) -> Result<SchemaGraph, EngineError> {
     discover_with_casts(pool, namespaces, source)
         .await
-        .map(|(graph, _)| graph)
+        .map(|(graph, _, _)| graph)
 }
 
 pub(crate) async fn discover_with_casts(
     pool: &PgPool,
     namespaces: &[String],
     source: &str,
-) -> Result<(SchemaGraph, BulkCasts), EngineError> {
+) -> Result<(SchemaGraph, BulkCasts, BulkRoutineCasts), EngineError> {
     if source.is_empty() || namespaces.iter().any(|n| n.is_empty() || n.contains('\0')) {
         return Err(invalid("Invalid PostgreSQL discovery source or namespace"));
     }
@@ -1118,9 +1130,23 @@ pub(crate) async fn discover_with_casts(
             ),
         );
     }
+    let routine_cast_rows: Vec<(i64, String, String)> = sqlx::query_as(BULK_ROUTINE_CASTS_SQL)
+        .bind(&graph.namespaces)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(sqlx_err)?;
+    let mut routine_casts: BulkRoutineCasts = HashMap::new();
+    for (oid, type_ns, type_name) in routine_cast_rows {
+        if let Ok(id) = u64::try_from(oid) {
+            routine_casts
+                .entry(id)
+                .or_default()
+                .push(qualified(&type_ns, &type_name));
+        }
+    }
     graph.validate().map_err(|e| invalid(e.to_string()))?;
     tx.commit().await.map_err(sqlx_err)?;
-    Ok((graph, casts))
+    Ok((graph, casts, routine_casts))
 }
 
 #[cfg(test)]

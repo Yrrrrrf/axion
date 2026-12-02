@@ -14,6 +14,7 @@ default = ["display"]
 display = ["axion-db/display"]
 
 [dependencies]
+arc-swap = "1"
 axion-db = { path = "../axion-db", version = "0.0.5", default-features = false }
 axum = { workspace = true }
 bytes = { workspace = true }

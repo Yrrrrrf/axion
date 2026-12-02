@@ -116,6 +116,15 @@ pub trait BackendTransaction: Send {
         resource: &Resource,
         operation: &Operation,
     ) -> Result<BackendResult, EngineError>;
+    /// Optional transactional fast path allowing zero-parse [`BackendResult::RawJson`] inside
+    /// tenant-scoped (RLS) transactions. Defaults to [`Self::execute`].
+    async fn execute_raw(
+        &mut self,
+        resource: &Resource,
+        operation: &Operation,
+    ) -> Result<BackendResult, EngineError> {
+        self.execute(resource, operation).await
+    }
     async fn traverse(
         &mut self,
         source: &Resource,
@@ -128,6 +137,21 @@ pub trait BackendTransaction: Send {
             return Err(unsupported("Relationship traversal unsupported"));
         }
         traverse_fk(self, source, target, relationship, operation).await
+    }
+    /// Optional batched relationship traversal for level-order (BFS) expansion.
+    ///
+    /// Returns `Ok(Some(grouped))` with one `Vec<Value>` per entry in `parent_keys`, or
+    /// `Ok(None)` to fall back to per-parent [`Self::traverse`].
+    async fn traverse_batch(
+        &mut self,
+        _source: &Resource,
+        _target: &Resource,
+        _backing: Option<&Resource>,
+        _relationship: &Relationship,
+        _parent_keys: &[Vec<(String, Value)>],
+        _operation: &Traverse,
+    ) -> Result<Option<Vec<Vec<Value>>>, EngineError> {
+        Ok(None)
     }
     async fn invoke(
         &mut self,
@@ -415,47 +439,58 @@ impl Engine {
         if operation.kind == "read" {
             self.validate_query(resource, &mut operation.query, 0)?;
             if operation.query.expand.is_empty() {
+                let top_level_projection = operation.query.projection.iter().all(|p| p.len() == 1);
                 let can_passthrough = allow_raw
-                    && operation.query.projection.is_empty()
+                    && top_level_projection
                     && operation.query.result.field.is_empty()
                     && matches!(operation.query.result.cardinality.as_str(), "one" | "many")
                     && operation.query.limit <= self.limits.max_nodes as u64;
-                let direct_query = if can_passthrough {
-                    operation.query.clone()
+
+                // Track D: pass `&operation` directly without cloning `Operation` or `identity`
+                // on the hot passthrough path; only swap `query` for non-passthrough direct reads.
+                let direct_res = if can_passthrough {
+                    self.adapter.execute_direct(resource, &operation, ctx).await
                 } else {
-                    raw_query(&operation.query)
+                    let stripped = raw_query(&operation.query);
+                    let saved = std::mem::replace(&mut operation.query, stripped);
+                    let res = self.adapter.execute_direct(resource, &operation, ctx).await;
+                    operation.query = saved;
+                    res
                 };
-                let raw = read_operation(
-                    operation.resource.clone(),
-                    direct_query,
-                    operation.identity.clone(),
-                );
-                if let Some(direct) = self.adapter.execute_direct(resource, &raw, ctx).await {
-                    return match direct? {
-                        BackendResult::RawJson(payload) if can_passthrough => {
-                            Ok(HttpResult::RawJson(payload))
+
+                if let Some(direct) = direct_res {
+                    return self.finish_flat_read(
+                        resource,
+                        direct?,
+                        &operation.query,
+                        can_passthrough,
+                    );
+                }
+
+                // Track B: preserve RawJson passthrough inside tenant-scoped (RLS) transactions.
+                if can_passthrough {
+                    let mut tx = self.adapter.begin_with(ctx).await?;
+                    let res = match tx.execute_raw(resource, &operation).await {
+                        Ok(backend_res) => {
+                            self.finish_flat_read(resource, backend_res, &operation.query, true)
                         }
-                        BackendResult::RawJson(payload) => {
-                            let parsed: Value = serde_json::from_str(&payload).map_err(|e| {
-                                bad_record(format!("Invalid raw JSON from adapter: {e}"))
-                            })?;
-                            Ok(HttpResult::Json(parsed))
+                        Err(err) => Err(err),
+                    };
+                    return match res {
+                        Ok(val) => {
+                            tx.commit().await?;
+                            Ok(val)
                         }
-                        BackendResult::Record(None)
-                            if operation.query.result.cardinality == "one" =>
-                        {
-                            Ok(HttpResult::Json(Value::Null))
+                        Err(err) => {
+                            let _ = tx.rollback().await;
+                            Err(err)
                         }
-                        BackendResult::Rows(rows) => {
-                            if rows.len() > self.limits.max_nodes {
-                                return Err(invalid("Read record limit exceeded"));
-                            }
-                            shape_flat_rows(resource, rows, &operation.query).map(HttpResult::Json)
-                        }
-                        _ => Err(bad_record("Adapter did not return rows")),
                     };
                 }
             }
+        } else if let Some(direct) = self.adapter.execute_direct(resource, &operation, ctx).await {
+            return shape_mutation_result(resource, &operation.kind, direct?, http)
+                .map(HttpResult::Json);
         }
         let mut tx = self.adapter.begin_with(ctx).await?;
         let result = if operation.kind == "read" {
@@ -465,37 +500,37 @@ impl Engine {
         } else {
             async {
                 let result = tx.execute(resource, &operation).await?;
-                match (operation.kind.as_str(), result) {
-                    ("create" | "update", BackendResult::Record(Some(row))) => {
-                        validation::normalize_record(resource, Purpose::Read, row)
-                    }
-                    ("create", BackendResult::Record(None)) => {
-                        Err(bad_record("Adapter did not return the created record"))
-                    }
-                    ("update", BackendResult::Record(None)) if http => Err(EngineError::Missing),
-                    ("update", BackendResult::Record(None)) => Ok(Value::Null),
-                    ("delete", BackendResult::Count(0)) if http => Err(EngineError::Missing),
-                    ("delete", BackendResult::Count(count)) => Ok(json!(count)),
-                    ("delete", BackendResult::DeleteValue(value)) if http => {
-                        if truthy(&value) {
-                            Ok(Value::Null)
-                        } else {
-                            Err(EngineError::Missing)
-                        }
-                    }
-                    ("delete", BackendResult::DeleteValue(value)) => {
-                        if value.as_u64().is_some() {
-                            Ok(value)
-                        } else {
-                            Err(bad_record("Adapter did not return a deletion count"))
-                        }
-                    }
-                    _ => Err(bad_record("Adapter returned the wrong operation result")),
-                }
+                shape_mutation_result(resource, &operation.kind, result, http)
             }
             .await
         };
         finish(tx, result).await.map(HttpResult::Json)
+    }
+    fn finish_flat_read(
+        &self,
+        resource: &Resource,
+        result: BackendResult,
+        query: &QuerySpec,
+        can_passthrough: bool,
+    ) -> Result<HttpResult, EngineError> {
+        match result {
+            BackendResult::RawJson(payload) if can_passthrough => Ok(HttpResult::RawJson(payload)),
+            BackendResult::RawJson(payload) => {
+                let parsed: Value = serde_json::from_str(&payload)
+                    .map_err(|e| bad_record(format!("Invalid raw JSON from adapter: {e}")))?;
+                Ok(HttpResult::Json(parsed))
+            }
+            BackendResult::Record(None) if query.result.cardinality == "one" => {
+                Ok(HttpResult::Json(Value::Null))
+            }
+            BackendResult::Rows(rows) => {
+                if rows.len() > self.limits.max_nodes {
+                    return Err(invalid("Read record limit exceeded"));
+                }
+                shape_flat_rows(resource, rows, query).map(HttpResult::Json)
+            }
+            _ => Err(bad_record("Adapter did not return rows")),
+        }
     }
     pub async fn traverse(&self, mut op: Traverse) -> Result<Value, EngineError> {
         op.validate().map_err(|e| invalid(e.to_string()))?;
@@ -795,48 +830,162 @@ impl<'a> Reader<'a> {
             .normalize_identity(resource, values)
             .map_err(|_| bad_record("Invalid adapter identity"))
     }
-    async fn shape(
-        &mut self,
-        resource: &Resource,
+    fn shape_with_edge<'b>(
+        &'b mut self,
+        target: &'b Resource,
+        backing: &'b Resource,
         rows: Vec<Value>,
-        q: &QuerySpec,
-    ) -> Result<Value, EngineError> {
-        let many = q.result.cardinality == "many";
-        if !many && rows.len() > 1 {
-            return Err(invalid("Result cardinality exceeded"));
-        }
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
+        query: &'b QuerySpec,
+    ) -> BoxFuture<'b, Result<Value, EngineError>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(rows.len());
+            for pair in rows {
+                let mut pair = object(pair).map_err(|_| bad_record("Invalid edge result"))?;
+                if pair.len() != 2 {
+                    return Err(bad_record("Invalid edge result"));
+                }
+                let record = pair
+                    .remove("record")
+                    .ok_or_else(|| bad_record("Invalid edge result"))?;
+                let edge = pair
+                    .remove("edge")
+                    .ok_or_else(|| bad_record("Invalid edge result"))?;
+                let identity = self.row_identity(backing, &edge)?;
+                let reference = self
+                    .engine
+                    .adapter
+                    .encode_reference(
+                        backing,
+                        backing.resource_id(&self.engine.graph.source),
+                        identity,
+                    )
+                    .map_err(|_| bad_record("Invalid edge identity"))?;
+                let edge = validation::normalize_record(backing, Purpose::Read, edge)?;
+                let record = self.shape(target, vec![record], query).await?;
+                out.push(json!({"record": record[0], "edge": edge, "ref": reference}));
+            }
+            Ok(Value::Array(out))
+        })
+    }
+    fn shape<'b>(
+        &'b mut self,
+        resource: &'b Resource,
+        rows: Vec<Value>,
+        q: &'b QuerySpec,
+    ) -> BoxFuture<'b, Result<Value, EngineError>> {
+        Box::pin(async move {
+            let many = q.result.cardinality == "many";
+            if !many && rows.len() > 1 {
+                return Err(invalid("Result cardinality exceeded"));
+            }
             let needs_expand = q.result.cardinality != "scalar" && !q.expand.is_empty();
-            let identity = if needs_expand {
-                Some(self.row_identity(resource, &row)?)
+            let mut out = Vec::with_capacity(rows.len());
+            let mut identities = if needs_expand {
+                Vec::with_capacity(rows.len())
             } else {
-                None
+                Vec::new()
             };
-            let mut data = shape_row(resource, row, q)?;
-            if let Some(identity) = identity {
+            for row in rows {
+                if needs_expand {
+                    identities.push(self.row_identity(resource, &row)?);
+                }
+                out.push(shape_row(resource, row, q)?);
+            }
+
+            if needs_expand && !out.is_empty() {
+                // Deduplicate parent identities across the page so shared keys are queried once.
+                let mut unique_keys: Vec<Vec<(String, Value)>> = Vec::new();
+                let mut key_lookup: HashMap<String, usize> = HashMap::new();
+                let mut parent_to_unique: Vec<usize> = Vec::with_capacity(identities.len());
+                for id in &identities {
+                    let sig = serde_json::to_string(id)
+                        .map_err(|_| bad_record("Invalid parent identity"))?;
+                    let idx = match key_lookup.get(&sig).copied() {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = unique_keys.len();
+                            key_lookup.insert(sig, idx);
+                            unique_keys.push(id.clone());
+                            idx
+                        }
+                    };
+                    parent_to_unique.push(idx);
+                }
+
                 for e in &q.expand {
-                    let nested = self
-                        .related(Traverse {
-                            relationship: e.relationship.clone(),
-                            query: e.query.clone(),
-                            identity: identity.clone(),
-                            direction: e.direction.clone(),
-                            edge_filters: e.edge_filters.clone(),
-                            with_edge: e.with_edge,
-                        })
-                        .await?;
-                    data.as_object_mut()
-                        .ok_or_else(|| bad_record("Invalid adapter record"))?
-                        .insert(e.alias.clone(), nested);
+                    let ep = self.engine.traversal(&e.relationship, &e.direction)?;
+                    let batch_op = Traverse {
+                        relationship: e.relationship.clone(),
+                        query: raw_query(&e.query),
+                        identity: Vec::new(),
+                        direction: e.direction.clone(),
+                        edge_filters: e.edge_filters.clone(),
+                        with_edge: e.with_edge,
+                    };
+
+                    if let Some(grouped) = self
+                        .tx
+                        .traverse_batch(
+                            ep.source,
+                            ep.target,
+                            ep.backing,
+                            ep.relation,
+                            &unique_keys,
+                            &batch_op,
+                        )
+                        .await?
+                    {
+                        self.query()?;
+                        if grouped.len() != unique_keys.len() {
+                            return Err(bad_record(
+                                "Adapter returned mismatched batch traversal groups",
+                            ));
+                        }
+                        let mut shaped_groups = Vec::with_capacity(grouped.len());
+                        for child_rows in grouped {
+                            self.account(&child_rows, e.query.limit, e.with_edge)?;
+                            let shaped = if e.with_edge {
+                                let backing = ep
+                                    .backing
+                                    .ok_or_else(|| invalid("Relationship has no edge resource"))?;
+                                self.shape_with_edge(ep.target, backing, child_rows, &e.query)
+                                    .await?
+                            } else {
+                                self.shape(ep.target, child_rows, &e.query).await?
+                            };
+                            shaped_groups.push(shaped);
+                        }
+                        for (parent_idx, data) in out.iter_mut().enumerate() {
+                            let group_idx = parent_to_unique[parent_idx];
+                            data.as_object_mut()
+                                .ok_or_else(|| bad_record("Invalid adapter record"))?
+                                .insert(e.alias.clone(), shaped_groups[group_idx].clone());
+                        }
+                    } else {
+                        for (parent_idx, data) in out.iter_mut().enumerate() {
+                            let nested = self
+                                .related(Traverse {
+                                    relationship: e.relationship.clone(),
+                                    query: e.query.clone(),
+                                    identity: identities[parent_idx].clone(),
+                                    direction: e.direction.clone(),
+                                    edge_filters: e.edge_filters.clone(),
+                                    with_edge: e.with_edge,
+                                })
+                                .await?;
+                            data.as_object_mut()
+                                .ok_or_else(|| bad_record("Invalid adapter record"))?
+                                .insert(e.alias.clone(), nested);
+                        }
+                    }
                 }
             }
-            out.push(data);
-        }
-        Ok(if many {
-            Value::Array(out)
-        } else {
-            out.pop().unwrap_or(Value::Null)
+
+            Ok(if many {
+                Value::Array(out)
+            } else {
+                out.pop().unwrap_or(Value::Null)
+            })
         })
     }
 }
@@ -860,6 +1009,41 @@ fn shape_row(resource: &Resource, row: Value, q: &QuerySpec) -> Result<Value, En
     }
     Ok(data)
 }
+fn shape_mutation_result(
+    resource: &Resource,
+    kind: &str,
+    result: BackendResult,
+    http: bool,
+) -> Result<Value, EngineError> {
+    match (kind, result) {
+        ("create" | "update", BackendResult::Record(Some(row))) => {
+            validation::normalize_record(resource, Purpose::Read, row)
+        }
+        ("create", BackendResult::Record(None)) => {
+            Err(bad_record("Adapter did not return the created record"))
+        }
+        ("update", BackendResult::Record(None)) if http => Err(EngineError::Missing),
+        ("update", BackendResult::Record(None)) => Ok(Value::Null),
+        ("delete", BackendResult::Count(0)) if http => Err(EngineError::Missing),
+        ("delete", BackendResult::Count(count)) => Ok(json!(count)),
+        ("delete", BackendResult::DeleteValue(value)) if http => {
+            if truthy(&value) {
+                Ok(Value::Null)
+            } else {
+                Err(EngineError::Missing)
+            }
+        }
+        ("delete", BackendResult::DeleteValue(value)) => {
+            if value.as_u64().is_some() {
+                Ok(value)
+            } else {
+                Err(bad_record("Adapter did not return a deletion count"))
+            }
+        }
+        _ => Err(bad_record("Adapter returned the wrong operation result")),
+    }
+}
+
 fn shape_flat_rows(
     resource: &Resource,
     rows: Vec<Value>,
@@ -1061,4 +1245,251 @@ fn unsupported(message: impl Into<String>) -> EngineError {
 }
 fn bad_record(message: impl Into<String>) -> EngineError {
     EngineError::InvalidRecord(message.into())
+}
+
+#[cfg(test)]
+mod wave2_tests {
+    use super::*;
+    use crate::contract::{
+        Capabilities, Column, Expand, IdentityComponent, IdentitySpec, LogicalType,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BatchMockAdapter {
+        batch_calls: Arc<AtomicUsize>,
+        raw_tx_calls: Arc<AtomicUsize>,
+    }
+
+    struct BatchMockTx {
+        batch_calls: Arc<AtomicUsize>,
+        raw_tx_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BackendTransaction for BatchMockTx {
+        async fn execute(
+            &mut self,
+            _resource: &Resource,
+            _operation: &Operation,
+        ) -> Result<BackendResult, EngineError> {
+            let rows: Vec<Value> = (1..=50)
+                .map(|i| json!({"id": i, "name": format!("p{i}")}))
+                .collect();
+            Ok(BackendResult::Rows(rows))
+        }
+
+        async fn execute_raw(
+            &mut self,
+            _resource: &Resource,
+            _operation: &Operation,
+        ) -> Result<BackendResult, EngineError> {
+            self.raw_tx_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(BackendResult::RawJson(r#"[{"id":1,"name":"p1"}]"#.into()))
+        }
+
+        async fn traverse_batch(
+            &mut self,
+            _source: &Resource,
+            _target: &Resource,
+            _backing: Option<&Resource>,
+            _relationship: &Relationship,
+            parent_keys: &[Vec<(String, Value)>],
+            _operation: &Traverse,
+        ) -> Result<Option<Vec<Vec<Value>>>, EngineError> {
+            self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            let grouped = parent_keys
+                .iter()
+                .map(|key| {
+                    let pid = key[0].1.as_i64().unwrap();
+                    vec![json!({"id": pid * 10, "parent_id": pid})]
+                })
+                .collect();
+            Ok(Some(grouped))
+        }
+
+        async fn commit(self: Box<Self>) -> Result<(), EngineError> {
+            Ok(())
+        }
+        async fn rollback(self: Box<Self>) -> Result<(), EngineError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl BackendAdapter for BatchMockAdapter {
+        async fn discover(
+            &self,
+            _namespaces: &[String],
+            source: &str,
+        ) -> Result<SchemaGraph, EngineError> {
+            let int_col = |name: &str, is_pk: bool| Column {
+                name: name.into(),
+                sql_type: "integer".into(),
+                is_nullable: false,
+                is_pk,
+                logical_type: LogicalType {
+                    kind: "integer".into(),
+                    nullable: false,
+                    ..LogicalType::default()
+                },
+                ..Column::default()
+            };
+            let str_col = |name: &str| Column {
+                name: name.into(),
+                sql_type: "text".into(),
+                is_nullable: false,
+                is_pk: false,
+                logical_type: LogicalType {
+                    kind: "string".into(),
+                    nullable: false,
+                    ..LogicalType::default()
+                },
+                ..Column::default()
+            };
+            let pk_spec = IdentitySpec {
+                strategy: "columns".into(),
+                components: vec![IdentityComponent {
+                    name: "id".into(),
+                    r#type: LogicalType {
+                        kind: "integer".into(),
+                        nullable: false,
+                        ..LogicalType::default()
+                    },
+                    generated: false,
+                    native: None,
+                }],
+                equality: "canonical".into(),
+            };
+            let parent = Resource {
+                name: "parents".into(),
+                schema: "public".into(),
+                columns: vec![int_col("id", true), str_col("name")],
+                primary_key_columns: vec!["id".into()],
+                identity_spec: pk_spec.clone(),
+                supported_operations: vec!["read".into()],
+                ..Resource::default()
+            };
+            let child = Resource {
+                name: "children".into(),
+                schema: "public".into(),
+                columns: vec![int_col("id", true), int_col("parent_id", false)],
+                primary_key_columns: vec!["id".into()],
+                identity_spec: pk_spec,
+                supported_operations: vec!["read".into()],
+                ..Resource::default()
+            };
+            let rel1 = Relationship {
+                id: "rel_a".into(),
+                kind: "foreign_key".into(),
+                source: parent.resource_id(source),
+                target: child.resource_id(source),
+                source_fields: vec!["id".into()],
+                target_fields: vec!["parent_id".into()],
+                ..Relationship::default()
+            };
+            let rel2 = Relationship {
+                id: "rel_b".into(),
+                kind: "foreign_key".into(),
+                source: parent.resource_id(source),
+                target: child.resource_id(source),
+                source_fields: vec!["id".into()],
+                target_fields: vec!["parent_id".into()],
+                ..Relationship::default()
+            };
+            Ok(SchemaGraph {
+                source: source.into(),
+                namespaces: vec!["public".into()],
+                resources: vec![parent, child],
+                relationships: vec![rel1, rel2],
+                capabilities: Capabilities {
+                    operations: vec!["read".into()],
+                    relationships: vec!["foreign_key".into()],
+                    expansion: true,
+                    projection: true,
+                    ..Capabilities::default()
+                },
+                ..SchemaGraph::default()
+            })
+        }
+
+        async fn begin(&self) -> Result<Box<dyn BackendTransaction>, EngineError> {
+            Ok(Box::new(BatchMockTx {
+                batch_calls: self.batch_calls.clone(),
+                raw_tx_calls: self.raw_tx_calls.clone(),
+            }))
+        }
+
+        async fn ping(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn batch_expansion_runs_50_parents_x_2_expands_in_2_batch_calls_and_rls_uses_execute_raw() {
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let raw_tx_calls = Arc::new(AtomicUsize::new(0));
+        let adapter = Arc::new(BatchMockAdapter {
+            batch_calls: batch_calls.clone(),
+            raw_tx_calls: raw_tx_calls.clone(),
+        });
+
+        tokio_test::block_on(async {
+            let engine = Engine::discover(adapter, vec!["public".into()], "default")
+                .await
+                .unwrap();
+            let parent_id = ResourceId {
+                source: "default".into(),
+                namespace: "public".into(),
+                name: "parents".into(),
+                kind: "table".into(),
+            };
+
+            // Track A: 50 parents x 2 expansions -> 1 parent read + 2 batch calls = 3 queries!
+            let op = Operation {
+                kind: "read".into(),
+                resource: parent_id.clone(),
+                query: QuerySpec {
+                    limit: 50,
+                    expand: vec![
+                        Expand {
+                            alias: "a".into(),
+                            relationship: "rel_a".into(),
+                            direction: "out".into(),
+                            query: QuerySpec::new().limit(5),
+                            ..Expand::default()
+                        },
+                        Expand {
+                            alias: "b".into(),
+                            relationship: "rel_b".into(),
+                            direction: "out".into(),
+                            query: QuerySpec::new().limit(5),
+                            ..Expand::default()
+                        },
+                    ],
+                    ..QuerySpec::default()
+                },
+                ..Operation::default()
+            };
+            let result = engine.execute(op).await.unwrap();
+            assert_eq!(result.as_array().unwrap().len(), 50);
+            assert_eq!(batch_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(result[0]["a"][0]["id"], json!(10));
+            assert_eq!(result[49]["b"][0]["id"], json!(500));
+
+            // Track B: RLS transaction preserves HttpResult::RawJson via execute_raw
+            let rls_ctx = ExecutionContext::new().with_var("app.tenant_id", json!("acme"));
+            let flat_op = Operation {
+                kind: "read".into(),
+                resource: parent_id,
+                query: QuerySpec::new().limit(10),
+                ..Operation::default()
+            };
+            let res = engine
+                .execute_http_raw_with(flat_op, &rls_ctx)
+                .await
+                .unwrap();
+            assert!(matches!(res, HttpResult::RawJson(_)));
+            assert_eq!(raw_tx_calls.load(Ordering::SeqCst), 1);
+        });
+    }
 }

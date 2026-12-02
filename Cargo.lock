@@ -437,6 +437,7 @@ dependencies = [
 name = "axion-server"
 version = "0.0.5"
 dependencies = [
+ "arc-swap",
  "axion-db",
  "axum",
  "bytes",

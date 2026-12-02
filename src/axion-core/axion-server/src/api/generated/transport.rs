@@ -76,7 +76,10 @@ impl From<EngineError> for ApiError {
         }
     }
 }
-pub(super) fn decode_path(path: &str) -> String {
+pub(super) fn decode_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.as_bytes().contains(&b'%') {
+        return std::borrow::Cow::Borrowed(path);
+    }
     fn digit(b: u8) -> Option<u8> {
         match b {
             b'0'..=b'9' => Some(b - b'0'),
@@ -99,7 +102,7 @@ pub(super) fn decode_path(path: &str) -> String {
         }
         dst.push(b);
     }
-    String::from_utf8_lossy(&dst).into_owned()
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&dst).into_owned())
 }
 
 pub(super) fn redirect_or_missing(routes: &[Route], parts: &Parts, decoded: &str) -> Response {

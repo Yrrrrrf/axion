@@ -76,3 +76,6 @@ syn = { version = "3", features = ["full"] }
 pretty_assertions = "1.4.1"
 tokio-test = "0.4.4"
 trybuild = "1"
+
+[profile.release]
+lto = "thin"

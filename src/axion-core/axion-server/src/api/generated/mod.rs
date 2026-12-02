@@ -11,6 +11,7 @@ pub use options::{
 pub(crate) use router::{Action, Route, key_path_name, scalar_key};
 
 use crate::api::docs;
+use arc_swap::ArcSwap;
 use axion_db::{
     contract::ResourceId,
     engine::{Engine, EngineError},
@@ -21,7 +22,7 @@ use router::{META_LABELS, RouteTable, compile_routes, metadata};
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Arc, RwLock},
+    sync::Arc,
     time::Instant,
 };
 use tokio::{net::TcpListener, sync::Mutex};
@@ -37,7 +38,7 @@ pub struct GeneratedApi {
 }
 
 struct Published {
-    current: RwLock<Arc<Generation>>,
+    current: ArcSwap<Generation>,
     refresh: Mutex<()>,
     started: Instant,
     options: GeneratedOptions,
@@ -72,7 +73,7 @@ impl GeneratedApi {
         let generation = Generation::build(engine, &options)?;
         Ok(Self {
             state: Arc::new(Published {
-                current: RwLock::new(Arc::new(generation)),
+                current: ArcSwap::from_pointee(generation),
                 refresh: Mutex::new(()),
                 started: Instant::now(),
                 options,
@@ -195,10 +196,7 @@ impl GeneratedApi {
 
 impl Published {
     fn snapshot(&self) -> Arc<Generation> {
-        self.current
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.current.load_full()
     }
 
     async fn reload(&self) -> Result<String, EngineError> {
@@ -206,7 +204,7 @@ impl Published {
         let engine = self.snapshot().engine.rediscover().await?;
         let candidate = Arc::new(Generation::build(engine, &self.options)?);
         let revision = candidate.revision.clone();
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = candidate;
+        self.current.store(candidate);
         Ok(revision)
     }
 }
