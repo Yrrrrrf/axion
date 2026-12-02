@@ -1,0 +1,55 @@
+# axion-cli/Cargo.toml (Native `axion` executable: generate, schema export, serve)
+
+[package]
+name = "axion-cli"
+version = { workspace = true }
+edition = "2024"
+description = "Native CLI for Axion: code generation, schema export, and standalone API serving"
+authors = ["Yrrrrrf"]
+repository = "https://github.com/Yrrrrrf/axion"
+license = "MIT"
+keywords = ["database", "schema", "cli", "codegen", "axion"]
+categories = ["command-line-utilities", "database"]
+
+[[bin]]
+name = "axion"
+path = "src/main.rs"
+
+[features]
+default = ["remote", "sqlite", "postgres"]
+remote = ["dep:reqwest", "dep:url"]
+serve = [
+  "dep:axion",
+  "dep:serde",
+  "dep:toml",
+  "dep:tokio",
+  "dep:tracing",
+  "dep:tracing-subscriber",
+]
+sqlite = ["serve", "axion/sqlite"]
+postgres = ["serve", "axion/postgres"]
+turso = ["serve", "axion/turso"]
+surrealql = ["serve", "axion/surrealql"]
+mssql = ["serve", "axion/mssql"]
+
+[dependencies]
+axion-codegen = { path = "../axion-codegen" }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+thiserror = { workspace = true }
+
+# Optional: `schema export` (`remote` feature)
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
+url = { version = "2", optional = true }
+
+# Optional: `serve` (`sqlite`, `postgres`, `turso`, `surrealql`, `mssql` features)
+axion = { path = "../axion", default-features = false, optional = true }
+serde = { workspace = true, optional = true }
+toml = { version = "0.8", optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+serde_json = { workspace = true }

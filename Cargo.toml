@@ -4,6 +4,7 @@
 package.version = "0.0.5"
 members = [
   "src/axion",
+  "src/axion-cli",
   "src/axion-codegen",
   "src/axion-macros",
   "src/axion-core/axion-db",

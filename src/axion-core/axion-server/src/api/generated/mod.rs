@@ -116,6 +116,14 @@ impl GeneratedApi {
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
         self.print_summary(&base_url);
+        self.serve_listener_quiet(listener).await
+    }
+
+    /// Serve on an already-bound [`TcpListener`] with HTTP tracing and graceful `SIGINT`/`SIGTERM`
+    /// shutdown, without writing a startup banner to stdout.
+    pub async fn serve_listener_quiet(&self, listener: TcpListener) -> std::io::Result<()> {
+        let addr = listener.local_addr()?;
+        let base_url = format!("http://{addr}");
         tracing::info!("Axion API listening on {base_url}");
         let trace = TraceLayer::new_for_http()
             .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
@@ -136,38 +144,49 @@ impl GeneratedApi {
         self.state.snapshot().routes.len()
     }
 
-    /// Print the discovered schema summary table and enabled API endpoint links.
+    /// Print the discovered schema summary table and enabled API endpoint links to stdout.
     pub fn print_summary(&self, base_url: &str) {
+        #[cfg(feature = "display")]
+        self.state.snapshot().engine.graph().display_summary();
+        let _ = self.write_summary(&mut std::io::stdout(), base_url);
+    }
+
+    /// Write the enabled API endpoint summary lines to an arbitrary writer (e.g. `stderr`).
+    pub fn write_summary<W: std::io::Write>(
+        &self,
+        out: &mut W,
+        base_url: &str,
+    ) -> std::io::Result<()> {
         let snapshot = self.state.snapshot();
         let opts = &self.state.options;
-        #[cfg(feature = "display")]
-        snapshot.engine.graph().display_summary();
         let base = base_url.trim_end_matches('/');
-        println!(
-            "\n{} {} ({} routes mounted)",
+        writeln!(
+            out,
+            "{} {} ({} routes mounted)",
             opts.title,
             opts.version,
             snapshot.routes.len()
-        );
+        )?;
         if opts.docs.scalar {
-            println!("  Docs (Scalar):  {base}/scalar");
+            writeln!(out, "  Docs (Scalar):  {base}/scalar")?;
         }
         if opts.docs.swagger {
-            println!("  Docs (Swagger): {base}/docs");
+            writeln!(out, "  Docs (Swagger): {base}/docs")?;
         }
         if opts.docs.redoc {
-            println!("  Docs (ReDoc):   {base}/redoc");
+            writeln!(out, "  Docs (ReDoc):   {base}/redoc")?;
         }
         if opts.docs.needs_openapi() {
-            println!("  OpenAPI spec:   {base}/openapi.json");
+            writeln!(out, "  OpenAPI spec:   {base}/openapi.json")?;
         }
         if opts.enable_metadata {
-            println!("  Schemas:        {base}/dt/schemas");
-            println!("  Schema graph:   {base}/dt/graph");
+            writeln!(out, "  Schemas:        {base}/dt/schemas")?;
+            writeln!(out, "  Schema graph:   {base}/dt/graph")?;
         }
         if opts.enable_health {
-            println!("  Health:         {base}/health/");
+            writeln!(out, "  Health:         {base}/health/")?;
         }
+        Ok(())
     }
 
     /// Print detailed enum, table/view (SQL + Rust types), and routine breakdowns.

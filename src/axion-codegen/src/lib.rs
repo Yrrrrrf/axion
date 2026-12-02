@@ -69,7 +69,8 @@ pub fn generate_from_json(graph_json: &str, target: Target) -> Result<String, Co
     generate(&graph, target)
 }
 
-fn parse_snapshot_json(graph_json: &str) -> Result<SchemaGraph, CodegenError> {
+/// Parse, preflight, and validate a serialized Axion schema snapshot without running an emitter.
+pub fn parse_snapshot_json(graph_json: &str) -> Result<SchemaGraph, CodegenError> {
     let root: Value =
         serde_json::from_str(graph_json).map_err(|err| CodegenError::InvalidJson {
             message: err.to_string(),
