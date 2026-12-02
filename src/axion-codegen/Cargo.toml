@@ -1,0 +1,20 @@
+# axion-codegen/Cargo.toml (Pure, synchronous consumer declaration generator)
+
+[package]
+name = "axion-codegen"
+version = { workspace = true }
+edition = "2024"
+description = "Consumer declaration generator from Axion SchemaGraph snapshots"
+authors = ["Yrrrrrf"]
+repository = "https://github.com/Yrrrrrf/axion"
+license = "MIT"
+keywords = ["database", "schema", "codegen", "typescript", "axion"]
+categories = ["development-tools", "database"]
+
+[dependencies]
+axion-db = { path = "../axion-core/axion-db", default-features = false }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
