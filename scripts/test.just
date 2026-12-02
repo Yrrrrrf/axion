@@ -88,3 +88,13 @@ hurl:
     fi
     hurl --test --variable "base=$base_url" tests/contract/api.hurl
 
+[doc('Run the cross-database Axion benchmark CLI (e.g. `just bench surql --only expand_d1 --diff`)')]
+[group('test')]
+[script]
+[positional-arguments]
+bench *args:
+    def --wrapped main [...args: string] {
+        let forwarded = ($args | where {|a| ($a | is-not-empty) })
+        ^cargo run --release --bin bench -- ...$forwarded
+    }
+

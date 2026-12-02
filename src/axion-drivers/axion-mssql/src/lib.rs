@@ -207,9 +207,9 @@ impl MssqlDriver {
         if let Some(max) = self.max_connections {
             builder = builder.max_size(max);
         }
-        if let Some(min) = self.min_connections {
-            builder = builder.min_idle(Some(min));
-        }
+        // Default to 1 warm connection at startup (bb8 otherwise eagerly opens `max_size`
+        // full TLS + TDS handshakes synchronously before `connect_pool()` returns).
+        builder = builder.min_idle(Some(self.min_connections.unwrap_or(1)));
         if let Some(timeout) = self.acquire_timeout {
             builder = builder.connection_timeout(timeout);
         }

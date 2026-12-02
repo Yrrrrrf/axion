@@ -346,14 +346,29 @@ pub(crate) async fn execute_traverse_batch(
 
     if operation.direction == "in" {
         // `target.<fk_field>` points to `source.id`.
+        // Use explicit equality disjunction (`fk = $s0 OR fk = $s1 ...`) for small batches
+        // so SurrealDB's query planner can use B-tree indexes on `<fk_field>` instead of
+        // falling back to an unindexed `INSIDE` scan.
         let mut params = SurrealObject::new();
         let mut next_param = 0usize;
-        params.insert(
-            "src_ids",
-            SurrealValue::Array(SurrealArray::from(parent_rids)),
-        );
+        let fk_escaped = escape_ident(fk_field);
+        let fk_clause = if parent_rids.len() <= 64 {
+            let mut ors = Vec::with_capacity(parent_rids.len());
+            for (idx, rid) in parent_rids.into_iter().enumerate() {
+                let pname = format!("s{idx}");
+                params.insert(pname.clone(), rid);
+                ors.push(format!("{fk_escaped} = ${pname}"));
+            }
+            format!("({})", ors.join(" OR "))
+        } else {
+            params.insert(
+                "src_ids",
+                SurrealValue::Array(SurrealArray::from(parent_rids)),
+            );
+            format!("{fk_escaped} INSIDE $src_ids")
+        };
 
-        let mut clauses = vec![format!("{} INSIDE $src_ids", escape_ident(fk_field))];
+        let mut clauses = vec![fk_clause];
         append_filters(
             &mut clauses,
             &mut params,
@@ -395,16 +410,14 @@ pub(crate) async fn execute_traverse_batch(
 
     if operation.direction == "out" {
         // `source.<fk_field>` points to `target.id`.
+        // Direct record-ID selection (`SELECT ... FROM $src_ids` / `SELECT * FROM $tgt_ids`)
+        // performs O(K) KV lookups instead of scanning the table with `WHERE id INSIDE`.
         let mut link_params = SurrealObject::new();
         link_params.insert(
             "src_ids",
             SurrealValue::Array(SurrealArray::from(parent_rids)),
         );
-        let link_sql = format!(
-            "SELECT id, {} FROM {} WHERE id INSIDE $src_ids;",
-            escape_ident(fk_field),
-            escape_ident(&source.name)
-        );
+        let link_sql = format!("SELECT id, {} FROM $src_ids;", escape_ident(fk_field));
         let mut link_resp = runner.query_checked(&link_sql, link_params).await?;
         let link_rows: Vec<SurrealValue> = link_resp.take(0).map_err(map_surreal_error)?;
 
@@ -443,7 +456,7 @@ pub(crate) async fn execute_traverse_batch(
             "tgt_ids",
             SurrealValue::Array(SurrealArray::from(target_rids)),
         );
-        let mut clauses = vec!["id INSIDE $tgt_ids".to_owned()];
+        let mut clauses = Vec::new();
         append_filters(
             &mut clauses,
             &mut params,
@@ -453,11 +466,11 @@ pub(crate) async fn execute_traverse_batch(
             "",
         )?;
 
-        let mut sql = format!(
-            "SELECT * FROM {} WHERE {}",
-            escape_ident(&target.name),
-            clauses.join(" AND ")
-        );
+        let mut sql = "SELECT * FROM $tgt_ids".to_owned();
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
         append_order_by(&mut sql, &operation.query, "");
         sql.push(';');
 

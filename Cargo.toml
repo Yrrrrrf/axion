@@ -3,6 +3,7 @@
 [workspace]
 package.version = "0.0.5"
 members = [
+  "benchmarks/runner",
   "src/axion",
   "src/axion-cli",
   "src/axion-codegen",

@@ -412,6 +412,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-bench"
+version = "0.0.5"
+dependencies = [
+ "clap",
+ "pretty_assertions",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "axion-cli"
 version = "0.0.5"
 dependencies = [

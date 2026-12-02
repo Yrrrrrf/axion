@@ -1,0 +1,24 @@
+# benchmarks/runner/Cargo.toml (Local benchmark harness CLI — not published to crates.io)
+
+[package]
+name = "axion-bench"
+version = { workspace = true }
+edition = "2024"
+publish = false
+description = "Cross-database Hurl parity and oha benchmark runner for Axion"
+authors = ["Yrrrrrf"]
+license = "MIT"
+
+[[bin]]
+name = "bench"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }

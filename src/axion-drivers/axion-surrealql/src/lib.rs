@@ -206,9 +206,12 @@ impl SurrealAdapter {
         }
     }
 
+    fn next_client_idx(&self) -> usize {
+        self.next.fetch_add(1, Ordering::Relaxed) % self.pool.len()
+    }
+
     fn next_client(&self) -> &Surreal<SurrealAny> {
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.pool.len();
-        &self.pool[idx]
+        &self.pool[self.next_client_idx()]
     }
 
     /// Connect to an embedded in-memory SurrealDB 4.0.1 instance (`mem://`, requires `mem` feature).
@@ -245,20 +248,51 @@ impl SurrealAdapter {
     }
 }
 
+enum TxClient {
+    /// References a pre-authenticated pooled client without invoking `Surreal::clone()`,
+    /// avoiding SurrealDB 4.0's per-clone `ATTACH`/`DETACH` session RPC overhead.
+    Pooled {
+        pool: Arc<Vec<Surreal<SurrealAny>>>,
+        idx: usize,
+    },
+    /// Dedicated cloned session used only when `ExecutionContext` overrides ns/db/token/session.
+    Scoped(Surreal<SurrealAny>),
+}
+
+impl TxClient {
+    fn as_client(&self) -> &Surreal<SurrealAny> {
+        match self {
+            Self::Pooled { pool, idx } => &pool[*idx],
+            Self::Scoped(client) => client,
+        }
+    }
+}
+
 struct SurrealTransaction {
-    client: Surreal<SurrealAny>,
+    client: TxClient,
     tx: Option<SurrealTx<SurrealAny>>,
 }
 
 impl SurrealTransaction {
-    fn new(client: Surreal<SurrealAny>) -> Self {
-        Self { client, tx: None }
+    fn pooled(pool: Arc<Vec<Surreal<SurrealAny>>>, idx: usize) -> Self {
+        Self {
+            client: TxClient::Pooled { pool, idx },
+            tx: None,
+        }
+    }
+
+    fn scoped(client: Surreal<SurrealAny>) -> Self {
+        Self {
+            client: TxClient::Scoped(client),
+            tx: None,
+        }
     }
 
     async fn ensure_tx(&mut self) -> Result<&SurrealTx<SurrealAny>, EngineError> {
         if self.tx.is_none() {
             let tx = self
                 .client
+                .as_client()
                 .clone()
                 .begin()
                 .await
@@ -280,8 +314,10 @@ impl BackendAdapter for SurrealAdapter {
     }
 
     async fn begin(&self) -> Result<Box<dyn BackendTransaction>, EngineError> {
-        Ok(Box::new(SurrealTransaction::new(
-            self.next_client().clone(),
+        let idx = self.next_client_idx();
+        Ok(Box::new(SurrealTransaction::pooled(
+            Arc::clone(&self.pool),
+            idx,
         )))
     }
 
@@ -315,7 +351,7 @@ impl BackendAdapter for SurrealAdapter {
                 .await
                 .map_err(map_surreal_error)?;
         }
-        Ok(Box::new(SurrealTransaction::new(scoped)))
+        Ok(Box::new(SurrealTransaction::scoped(scoped)))
     }
 
     async fn execute_direct(
@@ -422,7 +458,7 @@ impl BackendTransaction for SurrealTransaction {
         operation: &Operation,
     ) -> Result<BackendResult, EngineError> {
         if operation.kind == "read" && self.tx.is_none() {
-            let runner = QueryRunner::Client(&self.client);
+            let runner = QueryRunner::Client(self.client.as_client());
             return execute_operation(&runner, resource, operation).await;
         }
         let tx = self.ensure_tx().await?;
@@ -440,7 +476,7 @@ impl BackendTransaction for SurrealTransaction {
     ) -> Result<Vec<JsonValue>, EngineError> {
         let runner = match &self.tx {
             Some(tx) => QueryRunner::Tx(tx),
-            None => QueryRunner::Client(&self.client),
+            None => QueryRunner::Client(self.client.as_client()),
         };
         execute_traverse(&runner, source, target, backing, relationship, operation).await
     }
@@ -456,7 +492,7 @@ impl BackendTransaction for SurrealTransaction {
     ) -> Result<Option<Vec<Vec<JsonValue>>>, EngineError> {
         let runner = match &self.tx {
             Some(tx) => QueryRunner::Tx(tx),
-            None => QueryRunner::Client(&self.client),
+            None => QueryRunner::Client(self.client.as_client()),
         };
         execute_traverse_batch(
             &runner,
