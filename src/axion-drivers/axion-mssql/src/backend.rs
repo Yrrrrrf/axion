@@ -415,6 +415,39 @@ fn decode_cell(row: &Row, idx: usize, cell: &ColumnData<'static>) -> Result<Valu
     }
 }
 
+/// Format a valid T-SQL column type declaration for a temporary `@__axion_pk` table variable.
+fn tsql_pk_column_type(col: &axion_db::contract::Column) -> String {
+    let base = col
+        .logical_type
+        .native
+        .as_deref()
+        .unwrap_or(&col.sql_type)
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "nvarchar" | "nchar" | "varchar" | "char" | "varbinary" | "binary" => {
+            if let Some(len) = col.logical_type.max_length.filter(|&n| n > 0) {
+                format!("{base}({len})")
+            } else {
+                format!("{base}(MAX)")
+            }
+        }
+        "decimal" | "numeric" => {
+            let p = col.logical_type.precision.unwrap_or(18);
+            let s = col.logical_type.scale.unwrap_or(0);
+            format!("{base}({p}, {s})")
+        }
+        "" => match col.logical_type.kind.as_str() {
+            "integer" => "bigint".into(),
+            "uuid" => "uniqueidentifier".into(),
+            "decimal" => "decimal(38, 10)".into(),
+            "boolean" => "bit".into(),
+            _ => "nvarchar(450)".into(),
+        },
+        other => other.to_owned(),
+    }
+}
+
 pub(crate) async fn execute(
     client: &mut MssqlClient,
     resource: &Resource,
@@ -481,11 +514,30 @@ pub(crate) async fn execute(
             ))
         }
         "create" => {
-            let mut q = TsqlBuilder::new("INSERT INTO ");
-            q.push(&tbl);
-            if values.is_empty() {
-                q.push(" OUTPUT INSERTED.* DEFAULT VALUES");
-            } else {
+            let pk_cols: Vec<&axion_db::contract::Column> = resource
+                .primary_key_columns
+                .iter()
+                .filter_map(|name| resource.column(name))
+                .collect();
+            let use_table_var =
+                !pk_cols.is_empty() && pk_cols.len() == resource.primary_key_columns.len();
+
+            let mut q = TsqlBuilder::new("");
+            if use_table_var {
+                q.push("DECLARE @__axion_pk TABLE (");
+                for (i, col) in pk_cols.iter().enumerate() {
+                    if i != 0 {
+                        q.push(", ");
+                    }
+                    q.push(&quote_ident(&col.name))
+                        .push(" ")
+                        .push(&tsql_pk_column_type(col));
+                }
+                q.push("); ");
+            }
+
+            q.push("INSERT INTO ").push(&tbl);
+            if !values.is_empty() {
                 q.push(" (");
                 for (i, (name, _)) in values.iter().enumerate() {
                     if i != 0 {
@@ -493,7 +545,26 @@ pub(crate) async fn execute(
                     }
                     q.push(&quote_ident(name));
                 }
-                q.push(") OUTPUT INSERTED.* VALUES (");
+                q.push(")");
+            }
+
+            if use_table_var {
+                q.push(" OUTPUT ");
+                for (i, col) in pk_cols.iter().enumerate() {
+                    if i != 0 {
+                        q.push(", ");
+                    }
+                    q.push("INSERTED.").push(&quote_ident(&col.name));
+                }
+                q.push(" INTO @__axion_pk");
+            } else {
+                q.push(" OUTPUT INSERTED.*");
+            }
+
+            if values.is_empty() {
+                q.push(" DEFAULT VALUES");
+            } else {
+                q.push(" VALUES (");
                 for (i, (name, value)) in values.iter().enumerate() {
                     if i != 0 {
                         q.push(", ");
@@ -505,12 +576,36 @@ pub(crate) async fn execute(
                 }
                 q.push(")");
             }
+
+            if use_table_var {
+                q.push("; SELECT ")
+                    .push(&alias)
+                    .push(".* FROM ")
+                    .push(&tbl)
+                    .push(" AS ")
+                    .push(&alias)
+                    .push(" INNER JOIN @__axion_pk AS [__k] ON ");
+                for (i, col) in pk_cols.iter().enumerate() {
+                    if i != 0 {
+                        q.push(" AND ");
+                    }
+                    let qcol = quote_ident(&col.name);
+                    q.push(&alias)
+                        .push(".")
+                        .push(&qcol)
+                        .push(" = [__k].")
+                        .push(&qcol);
+                }
+            }
+
             let rows = q.fetch_rows(client).await?;
             Ok(BackendResult::Record(
                 rows.first().map(decode_row).transpose()?,
             ))
         }
         "update" => {
+            // Two-statement update + select inside the transaction so tables with enabled
+            // DML triggers work (SQL Server rejects `OUTPUT INSERTED.*` without `INTO`).
             let mut q = TsqlBuilder::new("UPDATE ");
             q.push(&alias).push(" SET ");
             for (i, (name, value)) in values.iter().enumerate() {
@@ -524,13 +619,25 @@ pub(crate) async fn execute(
                     .push(" = ")
                     .push_bind(bind_value(value, &col.logical_type)?);
             }
-            q.push(" OUTPUT INSERTED.* FROM ")
+            q.push(" FROM ")
                 .push(&tbl)
                 .push(" AS ")
                 .push(&alias)
                 .push(" WHERE 1 = 1");
             push_identities(&mut q, resource, ROW, identity)?;
-            let rows = q.fetch_rows(client).await?;
+            let affected = q.execute(client).await?;
+            if affected == 0 {
+                return Ok(BackendResult::Record(None));
+            }
+            let mut sel = TsqlBuilder::new("SELECT TOP 1 ");
+            sel.push(&alias)
+                .push(".* FROM ")
+                .push(&tbl)
+                .push(" AS ")
+                .push(&alias)
+                .push(" WHERE 1 = 1");
+            push_identities(&mut sel, resource, ROW, identity)?;
+            let rows = sel.fetch_rows(client).await?;
             Ok(BackendResult::Record(
                 rows.first().map(decode_row).transpose()?,
             ))

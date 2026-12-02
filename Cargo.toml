@@ -40,7 +40,7 @@ sqlx = { version = "0.8.6", default-features = false, features = [
   "chrono",
   "bigdecimal",
 ] }
-turso = { version = "0.7.2", default-features = false }
+turso = { version = "0.8.4", default-features = false }
 surrealdb = { version = "=4.0.1", default-features = false, features = ["protocol-http", "protocol-ws"] }
 tiberius = { version = "0.13", default-features = false, features = [
   "tds73",

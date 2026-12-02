@@ -60,9 +60,15 @@ impl Driver for SurrealDriver {
         &["surreal", "ws", "wss", "http", "https", "mem"]
     }
     async fn connect(&self, url: &str) -> Result<Arc<dyn BackendAdapter>, EngineError> {
-        let db = surrealdb::engine::any::connect(url)
+        let (endpoint, credentials) = split_endpoint_credentials(url);
+        let db = surrealdb::engine::any::connect(&endpoint)
             .await
             .map_err(map_surreal_error)?;
+        if let Some((username, password)) = credentials {
+            db.signin(surrealdb::opt::auth::Root { username, password })
+                .await
+                .map_err(map_surreal_error)?;
+        }
         db.use_ns(&self.namespace)
             .use_db(&self.database)
             .await
@@ -72,6 +78,53 @@ impl Driver for SurrealDriver {
             self.namespace.clone(),
             self.database.clone(),
         )))
+    }
+}
+
+/// Split optional `user:pass@` credentials from a SurrealDB endpoint URL
+/// (e.g. `http://root:secret@127.0.0.1:8001` -> `("http://127.0.0.1:8001", Some(("root", "secret")))`).
+fn split_endpoint_credentials(url: &str) -> (String, Option<(String, String)>) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url.to_owned(), None);
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let suffix = &rest[authority_end..];
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return (url.to_owned(), None);
+    };
+    let (user, pass) = match userinfo.split_once(':') {
+        Some((u, p)) => (percent_decode(u), percent_decode(p)),
+        None => (percent_decode(userinfo), String::new()),
+    };
+    (format!("{scheme}://{host}{suffix}"), Some((user, pass)))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

@@ -1,4 +1,4 @@
-//! Turso Database (v0.7.2) implementation of [`BackendAdapter`] and [`BackendTransaction`].
+//! Turso Database (v0.8.4) implementation of [`BackendAdapter`] and [`BackendTransaction`].
 
 mod discover;
 
@@ -17,7 +17,7 @@ use turso::{Builder, Connection, Database, Value as TursoValue, params::Params};
 
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
-/// Turso Database (v0.7.2) implementation of [`BackendAdapter`].
+/// Turso Database (v0.8.4) implementation of [`BackendAdapter`].
 #[derive(Clone)]
 pub struct TursoAdapter(pub Database);
 
@@ -67,7 +67,11 @@ impl TursoAdapter {
 
     /// Open a local Turso database at `path` (or `":memory:"` for an ephemeral in-memory database).
     pub async fn open_local(path: &str) -> Result<Self, EngineError> {
-        let db = Builder::new_local(path).build().await.map_err(map_error)?;
+        let db = Builder::new_local(path)
+            .experimental_generated_columns(true)
+            .build()
+            .await
+            .map_err(map_error)?;
         Ok(Self(db))
     }
 
