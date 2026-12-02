@@ -265,8 +265,11 @@ fn push_filters(
                 if items.is_empty() {
                     q.push(if f.operator == "in" { "1 = 0" } else { "1 = 1" });
                 } else {
-                    q.push(&selected)
-                        .push(if f.operator == "in" { " IN (" } else { " NOT IN (" });
+                    q.push(&selected).push(if f.operator == "in" {
+                        " IN ("
+                    } else {
+                        " NOT IN ("
+                    });
                     for (i, item) in items.iter().enumerate() {
                         if i != 0 {
                             q.push(", ");
@@ -610,10 +613,7 @@ pub(crate) async fn traverse(
 
     let mut q = TsqlBuilder::new("SELECT ");
     if request.with_edge && backing.is_some() {
-        q.push(&row_alias)
-            .push(".*, ")
-            .push(&edge_alias)
-            .push(".*");
+        q.push(&row_alias).push(".*, ").push(&edge_alias).push(".*");
     } else {
         q.push(&row_alias).push(".*");
     }
@@ -746,7 +746,8 @@ mod tests {
     #[test]
     fn tsql_builder_generates_filters_ilike_in_and_offset_fetch() {
         let res = sample_resource();
-        let mut q = TsqlBuilder::new("SELECT [axion_row].* FROM [dbo].[users] AS [axion_row] WHERE 1 = 1");
+        let mut q =
+            TsqlBuilder::new("SELECT [axion_row].* FROM [dbo].[users] AS [axion_row] WHERE 1 = 1");
         let filters = vec![
             Filter {
                 field: "email".into(),
@@ -772,7 +773,9 @@ mod tests {
         let sql = q.sql();
         assert!(sql.contains("LOWER([axion_row].[email]) LIKE LOWER(@P1)"));
         assert!(sql.contains("[axion_row].[id] IN (@P2, @P3, @P4)"));
-        assert!(sql.contains("ORDER BY [axion_row].[id] DESC OFFSET @P5 ROWS FETCH NEXT @P6 ROWS ONLY"));
+        assert!(
+            sql.contains("ORDER BY [axion_row].[id] DESC OFFSET @P5 ROWS FETCH NEXT @P6 ROWS ONLY")
+        );
         assert_eq!(q.params.len(), 6);
     }
 

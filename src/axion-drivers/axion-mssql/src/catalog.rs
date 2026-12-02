@@ -409,13 +409,16 @@ pub(crate) async fn discover(
         if !object_map.contains_key(&object_id) {
             continue;
         }
-        checks_by_obj.entry(object_id).or_default().push(Constraint {
-            name: col_str(row, 1)?,
-            kind: "check".into(),
-            fields: Vec::new(),
-            expression: col_opt_str(row, 2)?,
-            native: Some("check".into()),
-        });
+        checks_by_obj
+            .entry(object_id)
+            .or_default()
+            .push(Constraint {
+                name: col_str(row, 1)?,
+                kind: "check".into(),
+                fields: Vec::new(),
+                expression: col_opt_str(row, 2)?,
+                native: Some("check".into()),
+            });
     }
 
     // Foreign keys grouped by (parent_schema, parent_table, fk_name)
@@ -501,12 +504,18 @@ pub(crate) async fn discover(
                 });
             }
         }
-        constraints.sort_by(|a, b| (&a.kind, &a.name, &a.fields).cmp(&(&b.kind, &b.name, &b.fields)));
+        constraints
+            .sort_by(|a, b| (&a.kind, &a.name, &a.fields).cmp(&(&b.kind, &b.name, &b.fields)));
 
         let supported_operations = if is_view || pk_cols.is_empty() {
             vec!["read".into()]
         } else {
-            vec!["read".into(), "create".into(), "update".into(), "delete".into()]
+            vec![
+                "read".into(),
+                "create".into(),
+                "update".into(),
+                "delete".into(),
+            ]
         };
 
         let mut resource = Resource {
@@ -516,7 +525,11 @@ pub(crate) async fn discover(
             primary_key_columns: pk_cols,
             is_view,
             comment: None,
-            kind: if is_view { "view".into() } else { "table".into() },
+            kind: if is_view {
+                "view".into()
+            } else {
+                "table".into()
+            },
             constraints,
             supported_operations,
             ..Resource::default()
@@ -661,11 +674,17 @@ mod tests {
         let nv_max = map_sql_type("nvarchar", true, -1, 0, 0);
         assert_eq!(nv_max.max_length, None);
 
-        assert_eq!(map_sql_type("uniqueidentifier", false, 16, 0, 0).kind, "uuid");
+        assert_eq!(
+            map_sql_type("uniqueidentifier", false, 16, 0, 0).kind,
+            "uuid"
+        );
         assert_eq!(map_sql_type("date", false, 3, 0, 0).kind, "date");
         assert_eq!(map_sql_type("time", false, 5, 0, 0).kind, "time");
         assert_eq!(map_sql_type("datetime2", false, 8, 0, 0).kind, "datetime");
-        assert_eq!(map_sql_type("datetimeoffset", false, 10, 0, 0).kind, "datetime");
+        assert_eq!(
+            map_sql_type("datetimeoffset", false, 10, 0, 0).kind,
+            "datetime"
+        );
         assert_eq!(map_sql_type("varbinary", true, 64, 0, 0).kind, "binary");
     }
 }

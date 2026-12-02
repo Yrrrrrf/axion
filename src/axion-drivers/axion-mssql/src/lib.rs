@@ -56,7 +56,9 @@ pub(crate) fn pool_err(error: bb8::RunError<tiberius::error::Error>) -> EngineEr
 pub fn parse_config(connection: &str) -> Result<Config, EngineError> {
     let trimmed = connection.trim();
     if trimmed.is_empty() {
-        return Err(EngineError::Invalid("Empty SQL Server connection string".into()));
+        return Err(EngineError::Invalid(
+            "Empty SQL Server connection string".into(),
+        ));
     }
     if trimmed.starts_with("mssql://") || trimmed.starts_with("sqlserver://") {
         let url = Url::parse(trimmed)
@@ -404,7 +406,11 @@ impl BackendTransaction for MssqlUnit {
 
     async fn commit(mut self: Box<Self>) -> Result<(), EngineError> {
         let res = match self.conn.simple_query("COMMIT TRANSACTION").await {
-            Ok(stream) => stream.into_results().await.map(|_| ()).map_err(tiberius_err),
+            Ok(stream) => stream
+                .into_results()
+                .await
+                .map(|_| ())
+                .map_err(tiberius_err),
             Err(e) => Err(tiberius_err(e)),
         };
         self.clear_session_context().await;
@@ -413,7 +419,11 @@ impl BackendTransaction for MssqlUnit {
 
     async fn rollback(mut self: Box<Self>) -> Result<(), EngineError> {
         let res = match self.conn.simple_query("ROLLBACK TRANSACTION").await {
-            Ok(stream) => stream.into_results().await.map(|_| ()).map_err(tiberius_err),
+            Ok(stream) => stream
+                .into_results()
+                .await
+                .map(|_| ())
+                .map_err(tiberius_err),
             Err(e) => Err(tiberius_err(e)),
         };
         self.clear_session_context().await;
