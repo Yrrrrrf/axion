@@ -51,16 +51,17 @@ fn type_needs_value_decode(tp: &LogicalType) -> bool {
     }
 }
 
-/// True when Rust-side `decode_record` is required for `RawJson` reads (top-level `duration`
-/// or nested types containing `decimal`/`binary`/`duration`). Top-level `decimal` and `binary`
-/// columns are decoded in SQL via `ResourceMeta::select_list`.
+/// True when Rust-side `decode_record` is required for `RawJson` reads (`decimal` needs exact
+/// Prism 1.1 `NaN` rejection & exponent normalization, `duration` needs interval decoding, and
+/// nested types may contain `decimal`/`binary`/`duration`). Top-level `binary` columns are
+/// decoded in SQL via `ResourceMeta::select_list` (byte-identical to `base64::URL_SAFE`).
 pub(crate) fn resource_needs_rust_decode(resource: &Resource) -> bool {
     resource
         .columns
         .iter()
         .any(|c| match c.logical_type.kind.as_str() {
-            "decimal" | "binary" => false,
-            "duration" => true,
+            "binary" => false,
+            "decimal" | "duration" => true,
             _ => type_needs_value_decode(&c.logical_type),
         })
 }
@@ -102,8 +103,8 @@ pub(crate) fn resolve_projection<'a>(
             .or_else(|| resource.column(name))
             .ok_or_else(|| invalid("Unknown projection field"))?;
         let col_needs_rust = match col.logical_type.kind.as_str() {
-            "decimal" | "binary" => false,
-            "duration" => true,
+            "binary" => false,
+            "decimal" | "duration" => true,
             _ => type_needs_value_decode(&col.logical_type),
         };
         if col_needs_rust {
@@ -501,16 +502,21 @@ pub(crate) async fn execute_with_cache(
         resolve_projection(resource, &meta, &op.query.projection)?;
     let has_projection = !op.query.projection.is_empty();
     let alias = quote_ident(ROW);
+    let is_complete_pk = complete_identity(resource, identity).is_ok();
+    let can_raw_one =
+        op.query.result.cardinality == "one" && is_complete_pk && op.query.offset == 0;
     let can_raw = allow_raw
         && !selected_needs_rust
         && op.query.result.field.is_empty()
-        && matches!(op.query.result.cardinality.as_str(), "one" | "many");
+        && (op.query.result.cardinality == "many" || can_raw_one);
 
-    // Canonical `.persistent(true)` single-PK raw-JSON lookup (full-row only)
+    // Canonical `.persistent(true)` single-PK raw-JSON lookup (full-row, offset == 0, no sort/filters)
     if can_raw
         && !has_projection
         && op.kind == "read"
         && op.query.result.cardinality == "one"
+        && op.query.offset == 0
+        && op.query.sort.is_empty()
         && op.query.filters.is_empty()
         && identity.len() == 1
         && let Some(sql) = &meta.pk_lookup_raw_sql
@@ -1450,6 +1456,7 @@ pub(crate) async fn traverse_batch_with_cache(
 
     const PARENTS: &str = "axion_parents";
     const PARENT_IDX: &str = "axion_parent_idx";
+    const CHILD_ORD: &str = "axion_child_ord";
     const LATERAL: &str = "axion_lat";
     const PAYLOAD: &str = "axion_payload";
 
@@ -1458,6 +1465,11 @@ pub(crate) async fn traverse_batch_with_cache(
     let edge_alias = quote_ident(EDGE);
     let parents_alias = quote_ident(PARENTS);
     let lateral_alias = quote_ident(LATERAL);
+
+    // Internal aliases (`axion_pk_0`, ...) prevent any collision with real column names.
+    let pk_aliases: Vec<String> = (0..pk_cols.len())
+        .map(|i| format!("axion_pk_{i}"))
+        .collect();
 
     let mut q = QueryBuilder::new("SELECT ");
     q.push(qualified(PARENTS, PARENT_IDX))
@@ -1486,10 +1498,14 @@ pub(crate) async fn traverse_batch_with_cache(
         .push(&parents_alias)
         .push("(")
         .push(quote_ident(PARENT_IDX));
-    for pk_name in pk_cols {
-        q.push(", ").push(quote_ident(pk_name));
+    for pk_alias in &pk_aliases {
+        q.push(", ").push(quote_ident(pk_alias));
     }
-    q.push(") JOIN LATERAL (SELECT ");
+    q.push(") JOIN LATERAL (SELECT row_number() OVER () AS ")
+        .push(quote_ident(CHILD_ORD))
+        .push(", ")
+        .push(quote_ident(PAYLOAD))
+        .push(" FROM (SELECT ");
 
     if request.with_edge && backing.is_some() {
         q.push("pg_catalog.jsonb_build_object('record', pg_catalog.to_jsonb(")
@@ -1566,18 +1582,22 @@ pub(crate) async fn traverse_batch_with_cache(
         _ => return Err(unsupported("Relationship traversal unsupported")),
     };
 
-    for pk_name in pk_cols {
+    for (pk_name, pk_alias) in pk_cols.iter().zip(&pk_aliases) {
         q.push(" AND ")
             .push(qualified(SOURCE, pk_name))
             .push(" = ")
-            .push(qualified(PARENTS, pk_name));
+            .push(qualified(PARENTS, pk_alias));
     }
     filters(&mut q, target, target_casts, ROW, &request.query.filters)?;
     sort_page(&mut q, target, &request.query, edge_keys)?;
     q.push(") AS ")
+        .push(quote_ident("axion_ordered"))
+        .push(") AS ")
         .push(&lateral_alias)
         .push(" ON TRUE ORDER BY ")
-        .push(qualified(PARENTS, PARENT_IDX));
+        .push(qualified(PARENTS, PARENT_IDX))
+        .push(", ")
+        .push(qualified(LATERAL, CHILD_ORD));
 
     let pairs: Vec<(i32, Json<Value>)> = q
         .build_query_as()

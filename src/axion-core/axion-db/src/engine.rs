@@ -181,7 +181,7 @@ pub trait BackendAdapter: Send + Sync {
     /// Optional fast-path single-statement execution without an explicit `BEGIN`/`COMMIT`.
     ///
     /// Return `Some(result)` when the driver can execute `operation` atomically in one round-trip
-    /// (e.g. pool-direct reads on PostgreSQL/SQLite, or standalone statements on SurrealDB/Turso).
+    /// (e.g. pool-direct reads or deletes on PostgreSQL/SQLite, or standalone statements on SurrealDB/Turso).
     async fn execute_direct(
         &self,
         _resource: &Resource,
@@ -190,6 +190,20 @@ pub trait BackendAdapter: Send + Sync {
     ) -> Option<Result<BackendResult, EngineError>> {
         None
     }
+    /// Optional fast-path direct read allowing zero-parse [`BackendResult::RawJson`] output.
+    ///
+    /// Only invoked by [`Engine`] when raw JSON passthrough is eligible (`allow_raw`, top-level
+    /// projection, `one`/`many` cardinality, `limit <= max_nodes`). Defaults to [`Self::execute_direct`].
+    async fn execute_direct_raw(
+        &self,
+        resource: &Resource,
+        operation: &Operation,
+        ctx: &ExecutionContext,
+    ) -> Option<Result<BackendResult, EngineError>> {
+        self.execute_direct(resource, operation, ctx).await
+    }
+    /// Optional hook to invalidate adapter-side metadata caches when [`Engine::with_graph`] swaps the graph.
+    fn invalidate_cache(&self) {}
     /// Optional driver-native raw query escape hatch (SQL, SurrealQL, etc.).
     async fn exec_raw(&self, _query: &str, _params: Value) -> Result<Value, EngineError> {
         Err(unsupported("Adapter does not support raw query execution"))
@@ -270,6 +284,7 @@ impl Engine {
     }
     pub fn with_graph(&self, graph: SchemaGraph) -> Result<Self, EngineError> {
         graph.validate().map_err(|e| invalid(e.to_string()))?;
+        self.adapter.invalidate_cache();
         let resource_index = index_resources(&graph);
         Ok(Self {
             graph: Arc::new(graph),
@@ -449,7 +464,9 @@ impl Engine {
                 // Track D: pass `&operation` directly without cloning `Operation` or `identity`
                 // on the hot passthrough path; only swap `query` for non-passthrough direct reads.
                 let direct_res = if can_passthrough {
-                    self.adapter.execute_direct(resource, &operation, ctx).await
+                    self.adapter
+                        .execute_direct_raw(resource, &operation, ctx)
+                        .await
                 } else {
                     let stripped = raw_query(&operation.query);
                     let saved = std::mem::replace(&mut operation.query, stripped);
@@ -518,7 +535,15 @@ impl Engine {
             BackendResult::RawJson(payload) => {
                 let parsed: Value = serde_json::from_str(&payload)
                     .map_err(|e| bad_record(format!("Invalid raw JSON from adapter: {e}")))?;
-                Ok(HttpResult::Json(parsed))
+                let rows = match parsed {
+                    Value::Array(items) => items,
+                    Value::Null => Vec::new(),
+                    other => vec![other],
+                };
+                if rows.len() > self.limits.max_nodes {
+                    return Err(invalid("Read record limit exceeded"));
+                }
+                shape_flat_rows(resource, rows, query).map(HttpResult::Json)
             }
             BackendResult::Record(None) if query.result.cardinality == "one" => {
                 Ok(HttpResult::Json(Value::Null))
@@ -893,19 +918,25 @@ impl<'a> Reader<'a> {
             }
 
             if needs_expand && !out.is_empty() {
-                // Deduplicate parent identities across the page so shared keys are queried once.
+                // Deduplicate parent identities across the page so shared keys are queried once,
+                // while tracking occurrence counts so node budgets charge every emitted copy.
                 let mut unique_keys: Vec<Vec<(String, Value)>> = Vec::new();
+                let mut group_counts: Vec<usize> = Vec::new();
                 let mut key_lookup: HashMap<String, usize> = HashMap::new();
                 let mut parent_to_unique: Vec<usize> = Vec::with_capacity(identities.len());
                 for id in &identities {
                     let sig = serde_json::to_string(id)
                         .map_err(|_| bad_record("Invalid parent identity"))?;
                     let idx = match key_lookup.get(&sig).copied() {
-                        Some(idx) => idx,
+                        Some(idx) => {
+                            group_counts[idx] += 1;
+                            idx
+                        }
                         None => {
                             let idx = unique_keys.len();
                             key_lookup.insert(sig, idx);
                             unique_keys.push(id.clone());
+                            group_counts.push(1);
                             idx
                         }
                     };
@@ -922,6 +953,11 @@ impl<'a> Reader<'a> {
                         edge_filters: e.edge_filters.clone(),
                         with_edge: e.with_edge,
                     };
+
+                    // Enforce query budget BEFORE invoking the driver.
+                    if self.queries >= self.engine.limits.max_queries {
+                        return Err(invalid("Expansion query budget exceeded"));
+                    }
 
                     if let Some(grouped) = self
                         .tx
@@ -942,8 +978,10 @@ impl<'a> Reader<'a> {
                             ));
                         }
                         let mut shaped_groups = Vec::with_capacity(grouped.len());
-                        for child_rows in grouped {
-                            self.account(&child_rows, e.query.limit, e.with_edge)?;
+                        for (group_idx, child_rows) in grouped.into_iter().enumerate() {
+                            for _ in 0..group_counts[group_idx] {
+                                self.account(&child_rows, e.query.limit, e.with_edge)?;
+                            }
                             let shaped = if e.with_edge {
                                 let backing = ep
                                     .backing

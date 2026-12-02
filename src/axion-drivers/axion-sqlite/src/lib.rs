@@ -635,7 +635,7 @@ fn decode(r: &Resource, row: &SqliteRow, alias: Option<&str>) -> Result<Value, E
                     if k == "boolean" {
                         json!(n != 0)
                     } else if k == "decimal" {
-                        decimal(n as f64)
+                        Value::String(n.to_string())
                     } else {
                         json!(n)
                     }

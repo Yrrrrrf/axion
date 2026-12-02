@@ -115,10 +115,12 @@ impl ResourceMeta {
                     .primary_key_columns
                     .iter()
                     .map(|c| {
-                        quoted_columns
+                        let q = quoted_columns
                             .get(c)
-                            .map(|q| format!("{q} ASC"))
-                            .unwrap_or_else(|| format!("{} ASC", catalog::quote_ident(c)))
+                            .map(Box::as_ref)
+                            .map(std::borrow::Cow::Borrowed)
+                            .unwrap_or_else(|| std::borrow::Cow::Owned(catalog::quote_ident(c)));
+                        format!("{quoted_table}.{q} ASC")
                     })
                     .collect();
                 format!(" ORDER BY {}", cols.join(", "))
@@ -414,23 +416,37 @@ impl BackendAdapter for PostgresAdapter {
         operation: &Operation,
         ctx: &ExecutionContext,
     ) -> Option<Result<BackendResult, EngineError>> {
-        if !ctx.session.is_empty()
-            || !matches!(
-                operation.kind.as_str(),
-                "read" | "create" | "update" | "delete"
-            )
-        {
+        // Keep `create` and `update` transactional so RETURNING validation runs before COMMIT.
+        if !ctx.session.is_empty() || !matches!(operation.kind.as_str(), "read" | "delete") {
             return None;
         }
         let mut conn = match self.pool.acquire().await {
             Ok(conn) => conn,
             Err(err) => return Some(Err(sqlx_err(err))),
         };
-        let allow_raw = operation.kind == "read";
-        Some(
-            backend::execute_with_cache(&mut conn, resource, operation, &self.meta, allow_raw)
-                .await,
-        )
+        Some(backend::execute_with_cache(&mut conn, resource, operation, &self.meta, false).await)
+    }
+    async fn execute_direct_raw(
+        &self,
+        resource: &Resource,
+        operation: &Operation,
+        ctx: &ExecutionContext,
+    ) -> Option<Result<BackendResult, EngineError>> {
+        if !ctx.session.is_empty() || operation.kind != "read" {
+            return None;
+        }
+        let mut conn = match self.pool.acquire().await {
+            Ok(conn) => conn,
+            Err(err) => return Some(Err(sqlx_err(err))),
+        };
+        Some(backend::execute_with_cache(&mut conn, resource, operation, &self.meta, true).await)
+    }
+    fn invalidate_cache(&self) {
+        self.meta.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.routines
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
     async fn exec_raw(&self, query: &str, _params: Value) -> Result<Value, EngineError> {
         let rows_affected = sqlx::query(query)
@@ -540,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn resource_meta_sql_decodes_decimal_and_binary_and_falls_back_on_duration() {
+    fn resource_meta_sql_decodes_binary_and_falls_back_on_decimal_and_duration() {
         let mut resource = Resource {
             name: "items".into(),
             schema: "public".into(),
@@ -553,14 +569,6 @@ mod tests {
                         ..LogicalType::default()
                     },
                     is_pk: true,
-                    ..Column::default()
-                },
-                Column {
-                    name: "price".into(),
-                    logical_type: LogicalType {
-                        kind: "decimal".into(),
-                        ..LogicalType::default()
-                    },
                     ..Column::default()
                 },
                 Column {
@@ -578,21 +586,19 @@ mod tests {
         let mut casts = CastMap::new();
         casts.insert("id".into(), ("\"pg_catalog\".\"int4\"".into(), ','));
 
-        // Top-level decimal + binary MUST stay on SQL-side RawJson fast path!
+        // Top-level binary MUST stay on SQL-side RawJson fast path with qualified ORDER BY!
         let meta = ResourceMeta::build(&resource, casts.clone());
         assert!(!meta.needs_rust_decode);
         assert!(meta.needs_value_decode);
         assert_eq!(&*meta.quoted_table, "\"public\".\"items\"");
-        assert!(meta.select_list.contains("\"price\"::text AS \"price\""));
+        assert!(meta.select_list.contains(
+            "translate(replace(encode(\"payload\", 'base64'), E'\\n', ''), '+/', '-_') AS \"payload\""
+        ));
         assert!(
-            meta.select_list
-                .contains("translate(replace(encode(\"payload\", 'base64'), E'\\n', ''), '+/', '-_') AS \"payload\"")
-        );
-        assert!(
-            meta.pk_lookup_raw_sql
+            meta.default_list_raw_sql
                 .as_deref()
                 .unwrap()
-                .contains("\"price\"::text AS \"price\"")
+                .contains("ORDER BY \"public\".\"items\".\"id\" ASC")
         );
         assert!(
             meta.default_list_raw_sql
@@ -602,7 +608,23 @@ mod tests {
         );
         assert!(meta.pk_delete_sql.is_some());
 
-        // Top-level duration (interval) MUST fall back to Rust decoding for full-row reads
+        // Decimal MUST fall back to Rust decoding so NaN rejection and exponent normalization
+        // match the shaped path identically.
+        resource.columns.push(Column {
+            name: "price".into(),
+            logical_type: LogicalType {
+                kind: "decimal".into(),
+                ..LogicalType::default()
+            },
+            ..Column::default()
+        });
+        let dec_meta = ResourceMeta::build(&resource, casts.clone());
+        assert!(dec_meta.needs_rust_decode);
+        assert!(dec_meta.needs_value_decode);
+        assert!(dec_meta.pk_lookup_raw_sql.is_none());
+        assert!(dec_meta.default_list_raw_sql.is_none());
+
+        // Top-level duration (interval) MUST also fall back to Rust decoding
         resource.columns.push(Column {
             name: "elapsed".into(),
             logical_type: LogicalType {
@@ -618,17 +640,25 @@ mod tests {
         assert!(dur_meta.default_list_raw_sql.is_none());
         assert!(dur_meta.pk_delete_sql.is_some());
 
-        // Track C: projecting only ["id", "price"] excludes `elapsed`, re-enabling RawJson!
+        // Track C: projecting only ["id", "payload"] excludes `price` and `elapsed`, re-enabling RawJson!
         let (proj_sql, proj_needs_rust) = backend::resolve_projection(
+            &resource,
+            &dur_meta,
+            &[vec!["id".into()], vec!["payload".into()]],
+        )
+        .unwrap();
+        assert!(!proj_needs_rust);
+        assert!(proj_sql.contains("\"id\", translate(replace(encode(\"payload\""));
+
+        // Projecting `price` or `elapsed` requires Rust decoding
+        let (_, dec_proj_needs_rust) = backend::resolve_projection(
             &resource,
             &dur_meta,
             &[vec!["id".into()], vec!["price".into()]],
         )
         .unwrap();
-        assert!(!proj_needs_rust);
-        assert_eq!(&*proj_sql, "\"id\", \"price\"::text AS \"price\"");
+        assert!(dec_proj_needs_rust);
 
-        // Projecting `elapsed` requires Rust decoding
         let (_, dur_proj_needs_rust) = backend::resolve_projection(
             &resource,
             &dur_meta,

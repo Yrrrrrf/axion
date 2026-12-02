@@ -292,7 +292,7 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
                         true,
                     )
                     .await?;
-                    op.query = transport::structured_query(value)?;
+                    op.query = transport::structured_query(value, state.options.max_limit)?;
                 }
                 Action::Lookup(_) | Action::MutateRef(_) | Action::DeleteRef(_) => {
                     let mut value = transport::read_body(

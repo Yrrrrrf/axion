@@ -27,6 +27,13 @@ use url::Url;
 pub(crate) type MssqlClient = Client<Compat<TcpStream>>;
 pub type MssqlPool = Pool<MssqlConnectionManager>;
 
+/// Pooled SQL Server connection tracking whether an active transaction or session context
+/// makes the connection unsafe to reuse without clean commit/rollback + cleanup.
+pub struct MssqlConn {
+    client: MssqlClient,
+    dirty: bool,
+}
+
 /// Map a [`tiberius::error::Error`] into [`EngineError`], classifying SQL Server constraint
 /// violations (`2601`, `2627`, `547`) as [`EngineError::Conflict`] and deadlock/lock/throttling
 /// errors (`1205`, `1222`, `4060`, `40197`, `40501`, `40613`, `49918`) as [`EngineError::Transient`].
@@ -130,22 +137,30 @@ impl MssqlConnectionManager {
 }
 
 impl bb8::ManageConnection for MssqlConnectionManager {
-    type Connection = MssqlClient;
+    type Connection = MssqlConn;
     type Error = tiberius::error::Error;
 
     async fn connect(&self) -> Result<Self::Connection, Self::Error> {
         let tcp = TcpStream::connect(self.config.get_addr()).await?;
         tcp.set_nodelay(true)?;
-        Client::connect(self.config.clone(), tcp.compat_write()).await
+        let client = Client::connect(self.config.clone(), tcp.compat_write()).await?;
+        Ok(MssqlConn {
+            client,
+            dirty: false,
+        })
     }
 
     async fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
-        conn.simple_query("SELECT 1").await?.into_results().await?;
+        conn.client
+            .simple_query("SELECT 1")
+            .await?
+            .into_results()
+            .await?;
         Ok(())
     }
 
-    fn has_broken(&self, _conn: &mut Self::Connection) -> bool {
-        false
+    fn has_broken(&self, conn: &mut Self::Connection) -> bool {
+        conn.dirty
     }
 }
 
@@ -270,12 +285,16 @@ struct MssqlUnit {
 }
 
 impl MssqlUnit {
-    async fn clear_session_context(&mut self) {
+    async fn clear_session_context(&mut self) -> bool {
+        let mut all_ok = true;
         for key in self.session_keys.drain(..) {
             let mut q = Query::new("EXEC sys.sp_set_session_context @key = @P1, @value = NULL");
             q.bind(key.as_str());
-            let _ = q.execute(&mut *self.conn).await;
+            if q.execute(&mut self.conn.client).await.is_err() {
+                all_ok = false;
+            }
         }
+        all_ok
     }
 }
 
@@ -287,12 +306,14 @@ impl BackendAdapter for MssqlAdapter {
         source: &str,
     ) -> Result<SchemaGraph, EngineError> {
         let mut conn = self.pool.get().await.map_err(pool_err)?;
-        catalog::discover(&mut conn, namespaces, source).await
+        catalog::discover(&mut conn.client, namespaces, source).await
     }
 
     async fn begin(&self) -> Result<Box<dyn BackendTransaction>, EngineError> {
         let mut conn = self.pool.get_owned().await.map_err(pool_err)?;
-        conn.simple_query("BEGIN TRANSACTION")
+        conn.dirty = true;
+        conn.client
+            .simple_query("BEGIN TRANSACTION")
             .await
             .map_err(tiberius_err)?
             .into_results()
@@ -309,7 +330,9 @@ impl BackendAdapter for MssqlAdapter {
         ctx: &ExecutionContext,
     ) -> Result<Box<dyn BackendTransaction>, EngineError> {
         let mut conn = self.pool.get_owned().await.map_err(pool_err)?;
-        conn.simple_query("BEGIN TRANSACTION")
+        conn.dirty = true;
+        conn.client
+            .simple_query("BEGIN TRANSACTION")
             .await
             .map_err(tiberius_err)?
             .into_results()
@@ -321,8 +344,8 @@ impl BackendAdapter for MssqlAdapter {
             let mut q = Query::new("EXEC sys.sp_set_session_context @key = @P1, @value = @P2");
             q.bind(key.as_str());
             q.bind(rendered.as_str());
-            if let Err(err) = q.execute(&mut *conn).await {
-                let _ = conn.simple_query("ROLLBACK TRANSACTION").await;
+            if let Err(err) = q.execute(&mut conn.client).await {
+                // `conn.dirty` stays true so bb8 discards this connection on drop.
                 return Err(tiberius_err(err));
             }
             session_keys.push(key.clone());
@@ -343,13 +366,13 @@ impl BackendAdapter for MssqlAdapter {
             Ok(conn) => conn,
             Err(err) => return Some(Err(pool_err(err))),
         };
-        Some(backend::execute(&mut conn, resource, operation).await)
+        Some(backend::execute(&mut conn.client, resource, operation).await)
     }
 
     async fn exec_raw(&self, query: &str, _params: Value) -> Result<Value, EngineError> {
         let mut conn = self.pool.get().await.map_err(pool_err)?;
         let rows_affected = Query::new(query)
-            .execute(&mut *conn)
+            .execute(&mut conn.client)
             .await
             .map_err(tiberius_err)?
             .total();
@@ -360,7 +383,7 @@ impl BackendAdapter for MssqlAdapter {
         let Ok(mut conn) = self.pool.get().await else {
             return false;
         };
-        match conn.simple_query("SELECT 1").await {
+        match conn.client.simple_query("SELECT 1").await {
             Ok(stream) => stream.into_results().await.is_ok(),
             Err(_) => false,
         }
@@ -382,7 +405,7 @@ impl BackendTransaction for MssqlUnit {
         resource: &Resource,
         operation: &Operation,
     ) -> Result<BackendResult, EngineError> {
-        backend::execute(&mut self.conn, resource, operation).await
+        backend::execute(&mut self.conn.client, resource, operation).await
     }
 
     async fn traverse(
@@ -394,7 +417,7 @@ impl BackendTransaction for MssqlUnit {
         operation: &Traverse,
     ) -> Result<Vec<Value>, EngineError> {
         backend::traverse(
-            &mut self.conn,
+            &mut self.conn.client,
             source,
             target,
             backing,
@@ -405,7 +428,7 @@ impl BackendTransaction for MssqlUnit {
     }
 
     async fn commit(mut self: Box<Self>) -> Result<(), EngineError> {
-        let res = match self.conn.simple_query("COMMIT TRANSACTION").await {
+        let res = match self.conn.client.simple_query("COMMIT TRANSACTION").await {
             Ok(stream) => stream
                 .into_results()
                 .await
@@ -413,12 +436,15 @@ impl BackendTransaction for MssqlUnit {
                 .map_err(tiberius_err),
             Err(e) => Err(tiberius_err(e)),
         };
-        self.clear_session_context().await;
+        let cleaned = self.clear_session_context().await;
+        if res.is_ok() && cleaned {
+            self.conn.dirty = false;
+        }
         res
     }
 
     async fn rollback(mut self: Box<Self>) -> Result<(), EngineError> {
-        let res = match self.conn.simple_query("ROLLBACK TRANSACTION").await {
+        let res = match self.conn.client.simple_query("ROLLBACK TRANSACTION").await {
             Ok(stream) => stream
                 .into_results()
                 .await
@@ -426,7 +452,10 @@ impl BackendTransaction for MssqlUnit {
                 .map_err(tiberius_err),
             Err(e) => Err(tiberius_err(e)),
         };
-        self.clear_session_context().await;
+        let cleaned = self.clear_session_context().await;
+        if res.is_ok() && cleaned {
+            self.conn.dirty = false;
+        }
         res
     }
 }

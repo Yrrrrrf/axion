@@ -110,15 +110,32 @@ impl Engine {
             .await
     }
 
+    /// Resolve a typed [`RecordRef`] against the discovered `IdentitySpec` (preserving UUID/typed PKs).
+    fn resolve_typed_identity(
+        &self,
+        resource: &ResourceId,
+        reference: &RecordRef,
+    ) -> Result<Vec<(String, Value)>, EngineError> {
+        let mut scoped = reference.clone();
+        scoped.resource = resource.clone();
+        if let Ok(resolved) = self.resolve_ref(&scoped) {
+            return Ok(resolved);
+        }
+        let decoded = scoped
+            .decoded_identity()
+            .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let typed_ref = self.reference(resource.clone(), decoded)?;
+        self.resolve_ref(&typed_ref)
+    }
+
     /// Fetch a single typed record by its [`RecordRef`] with an explicit [`ExecutionContext`].
     pub async fn get_typed_with_context<T: AxionResource>(
         &self,
-        mut identity: RecordRef,
+        identity: RecordRef,
         ctx: &ExecutionContext,
     ) -> Result<Option<T>, EngineError> {
         let resource = T::resource_id_for(self.graph().source.clone());
-        identity.resource = resource.clone();
-        let resolved = self.resolve_ref(&identity)?;
+        let resolved = self.resolve_typed_identity(&resource, &identity)?;
         let op = Operation {
             kind: "read".into(),
             resource,
@@ -180,10 +197,9 @@ impl Engine {
         item: &T,
         ctx: &ExecutionContext,
     ) -> Result<Option<T>, EngineError> {
-        let mut reference = item.record_ref()?;
+        let reference = item.record_ref()?;
         let resource = T::resource_id_for(self.graph().source.clone());
-        reference.resource = resource.clone();
-        let resolved = self.resolve_ref(&reference)?;
+        let resolved = self.resolve_typed_identity(&resource, &reference)?;
         let values: Vec<(String, Value)> = item.to_update_values()?.into_iter().collect();
         let op = Operation {
             kind: "update".into(),
@@ -213,10 +229,9 @@ impl Engine {
         item: &T,
         ctx: &ExecutionContext,
     ) -> Result<(), EngineError> {
-        let mut reference = item.record_ref()?;
+        let reference = item.record_ref()?;
         let resource = T::resource_id_for(self.graph().source.clone());
-        reference.resource = resource.clone();
-        let resolved = self.resolve_ref(&reference)?;
+        let resolved = self.resolve_typed_identity(&resource, &reference)?;
         let op = Operation {
             kind: "delete".into(),
             resource,

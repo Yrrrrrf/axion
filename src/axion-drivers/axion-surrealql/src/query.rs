@@ -720,10 +720,13 @@ pub(crate) fn extract_identity_record_id(
     parse_record_id(raw, Some(&resource.name))
 }
 
-/// Parse a SurrealDB record identifier (`table:key` or bare `key` when `default_table` is known).
+/// Parse a SurrealDB record identifier (`table:key` or bare `key` when `expected_table` is known).
+///
+/// When `expected_table` is `Some(t)`, qualified identifiers whose table differs from `t` are
+/// rejected so callers cannot escape the authorized resource.
 pub(crate) fn parse_record_id(
     raw: &str,
-    default_table: Option<&str>,
+    expected_table: Option<&str>,
 ) -> Result<RecordId, EngineError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -731,17 +734,27 @@ pub(crate) fn parse_record_id(
     }
     if let Some((table_part, key_part)) = split_table_and_key(trimmed) {
         let key_trimmed = key_part.trim();
-        if !key_trimmed.starts_with('`')
+        let parsed = if !key_trimmed.starts_with('`')
             && !key_trimmed.starts_with('\'')
             && let Ok(num) = key_trimmed.parse::<i64>()
         {
             let table = unescape_table_part(table_part);
-            return Ok(RecordId::new(table, RecordIdKey::Number(num)));
+            RecordId::new(table, RecordIdKey::Number(num))
+        } else {
+            RecordId::parse_simple(trimmed)
+                .map_err(|e| EngineError::Invalid(format!("Invalid record identifier: {e}")))?
+        };
+        if let Some(expected) = expected_table
+            && parsed.table.as_str() != expected
+        {
+            return Err(EngineError::Invalid(format!(
+                "Record identifier table `{}` does not match expected resource `{expected}`",
+                parsed.table
+            )));
         }
-        return RecordId::parse_simple(trimmed)
-            .map_err(|e| EngineError::Invalid(format!("Invalid record identifier: {e}")));
+        return Ok(parsed);
     }
-    let Some(table) = default_table else {
+    let Some(table) = expected_table else {
         return Err(EngineError::Invalid(format!(
             "Record identifier missing table prefix: {trimmed}"
         )));
@@ -1001,5 +1014,25 @@ pub(crate) fn surreal_value_to_json(value: SurrealValue, _ty: Option<&LogicalTyp
             JsonValue::Object(map)
         }
         other => other.into_json_value(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_record_id_rejects_cross_table_escape() {
+        let ok = parse_record_id("posts:1", Some("posts")).unwrap();
+        assert_eq!(ok.table.as_str(), "posts");
+
+        let bare = parse_record_id("abc", Some("posts")).unwrap();
+        assert_eq!(bare.table.as_str(), "posts");
+
+        let err = parse_record_id("users:admin", Some("posts")).unwrap_err();
+        assert!(matches!(err, EngineError::Invalid(_)));
+
+        let numeric_err = parse_record_id("users:42", Some("posts")).unwrap_err();
+        assert!(matches!(numeric_err, EngineError::Invalid(_)));
     }
 }

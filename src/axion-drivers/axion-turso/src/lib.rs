@@ -693,7 +693,7 @@ fn decode_row(
                 if k == "boolean" {
                     json!(*n != 0)
                 } else if k == "decimal" {
-                    decimal(*n as f64)
+                    Value::String(n.to_string())
                 } else {
                     json!(n)
                 }

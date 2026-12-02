@@ -745,13 +745,14 @@ fn coerce_query(value: &mut Value) {
         }
     }
 }
-pub(super) fn structured_query(mut value: Value) -> Result<QuerySpec, ApiError> {
+pub(super) fn structured_query(mut value: Value, max_limit: u64) -> Result<QuerySpec, ApiError> {
     if !value.is_object() {
         return Err(model_error(value));
     }
     let original = value.clone();
     coerce_query(&mut value);
     if value["limit"].as_i64().is_some_and(|n| n < 1)
+        || value["limit"].as_u64().is_some_and(|n| n > max_limit)
         || value["offset"].as_i64().is_some_and(|n| n < 0)
     {
         return Err(ApiError::validation(vec![issue(
