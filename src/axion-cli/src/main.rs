@@ -65,5 +65,6 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Commands::Generate(args) => commands::generate::run(args),
         Commands::Schema(args) => commands::schema::run(args),
         Commands::Serve(args) => commands::serve::run(args),
+        Commands::Db(args) => commands::db::run(args),
     }
 }

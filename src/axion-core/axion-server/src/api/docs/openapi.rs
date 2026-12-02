@@ -224,7 +224,12 @@ pub(crate) fn document(routes: &[Route], graph: &SchemaGraph, options: &Generate
         let mut validate = false;
         let mut tag = if matches!(
             route.action,
-            Action::Refresh | Action::Cache | Action::Health | Action::Ping
+            Action::Refresh
+                | Action::Cache
+                | Action::Health
+                | Action::Live
+                | Action::Ready
+                | Action::Ping
         ) {
             "Health"
         } else {

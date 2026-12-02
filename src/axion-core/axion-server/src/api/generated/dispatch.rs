@@ -90,6 +90,25 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
             json_bytes(bytes.clone())
         }
         Action::Ping => Json(json!({"result": "pong"})).into_response(),
+        Action::Live => Json(json!({"status": "ok"})).into_response(),
+        Action::Ready => {
+            let ready = snapshot.engine.ping().await;
+            let status = if ready { "ok" } else { "error" };
+            let code = if ready {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (
+                code,
+                Json(json!({
+                    "status": status,
+                    "db_status": status,
+                    "db_error": if ready { None } else { Some("Database unavailable") },
+                })),
+            )
+                .into_response()
+        }
         Action::Health => {
             let ready = snapshot.engine.ping().await;
             let status = if ready { "ok" } else { "error" };

@@ -23,6 +23,8 @@ pub(crate) enum Action {
     Schemas,
     Metadata(&'static str),
     Health,
+    Live,
+    Ready,
     Ping,
     Cache,
     Refresh,
@@ -268,6 +270,8 @@ pub(super) fn compile_routes(
     }
     if options.enable_health {
         add(Method::GET, "/health/".into(), Health);
+        add(Method::GET, "/health/live".into(), Live);
+        add(Method::GET, "/health/ready".into(), Ready);
         add(Method::GET, "/health/ping".into(), Ping);
         add(Method::GET, "/health/cache".into(), Cache);
         add(Method::POST, "/health/clear-cache".into(), Refresh);

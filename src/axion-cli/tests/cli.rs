@@ -443,6 +443,38 @@ fn end_to_end_sqlite_serve_export_generate_and_check() {
     )
     .unwrap();
 
+    // Pre-flight `axion db check` and `axion db inspect [--json]` before serving
+    let db_check = Command::new(axion_bin())
+        .args(["db", "check", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        db_check.status.code(),
+        Some(0),
+        "db check stderr: {}",
+        String::from_utf8_lossy(&db_check.stderr)
+    );
+    assert!(String::from_utf8_lossy(&db_check.stdout).contains("ok: driver=sqlite"));
+
+    let db_inspect = Command::new(axion_bin())
+        .args(["db", "inspect", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert_eq!(db_inspect.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&db_inspect.stdout).contains("main.items"));
+
+    let db_inspect_json = Command::new(axion_bin())
+        .args(["db", "inspect", "--config"])
+        .arg(&cfg_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(db_inspect_json.status.code(), Some(0));
+    axion_codegen::parse_snapshot_json(&String::from_utf8(db_inspect_json.stdout).unwrap())
+        .expect("db inspect --json should emit a valid Prism 1.1 snapshot");
+
     let mut server = Command::new(axion_bin())
         .args(["serve", "--config"])
         .arg(&cfg_path)
@@ -464,6 +496,19 @@ fn end_to_end_sqlite_serve_export_generate_and_check() {
         line.clear();
     }
     let base_url = base_url.expect("server should print `Axion listening on http://...` to stderr");
+
+    // Verify `/health/live` and `/health/ready`
+    let client = reqwest::blocking::Client::new();
+    let live = client
+        .get(format!("{base_url}/health/live"))
+        .send()
+        .unwrap();
+    assert_eq!(live.status().as_u16(), 200);
+    let ready = client
+        .get(format!("{base_url}/health/ready"))
+        .send()
+        .unwrap();
+    assert_eq!(ready.status().as_u16(), 200);
 
     // Export schema snapshot from the live binary
     let schema_path = dir.join("axion.schema.json");

@@ -1,0 +1,12 @@
+FROM mcr.microsoft.com/mssql/server:2022-latest
+
+ENV ACCEPT_EULA=Y MSSQL_PID=Developer
+
+USER root
+RUN mkdir -p /opt/axion-db
+COPY schema.sql entrypoint.sh /opt/axion-db/
+RUN chmod 755 /opt/axion-db/entrypoint.sh && chmod 644 /opt/axion-db/schema.sql
+
+USER mssql
+EXPOSE 1433
+ENTRYPOINT ["/opt/axion-db/entrypoint.sh"]

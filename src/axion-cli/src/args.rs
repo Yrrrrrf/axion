@@ -28,6 +28,10 @@ pub enum Commands {
     /// Start a standalone Axion HTTP API server from a TOML config file
     #[command(about = serve_about())]
     Serve(ServeArgs),
+
+    /// Check database connectivity or inspect discovered schema metadata
+    #[command(about = db_about())]
+    Db(DbArgs),
 }
 
 fn schema_about() -> &'static str {
@@ -43,6 +47,14 @@ fn serve_about() -> &'static str {
         "Start a standalone Axion HTTP API server from a TOML config file"
     } else {
         "Start a standalone Axion HTTP API server [unavailable: rebuild with a driver feature such as --features sqlite]"
+    }
+}
+
+fn db_about() -> &'static str {
+    if cfg!(feature = "serve") {
+        "Check database connectivity or inspect discovered schema metadata"
+    } else {
+        "Check database connectivity or inspect metadata [unavailable: rebuild with a driver feature such as --features sqlite]"
     }
 }
 
@@ -118,4 +130,45 @@ pub struct ServeArgs {
     /// Override the `[server] bind` socket address (e.g. 127.0.0.1:3000 or 127.0.0.1:0)
     #[arg(long, value_name = "IP:PORT")]
     pub bind: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DbArgs {
+    #[command(subcommand)]
+    pub command: DbCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DbCommands {
+    /// Validate config, connect to the configured database, and run a liveness ping
+    #[command(after_help = "\
+Examples:
+  axion db check
+  axion db check --config axion.toml")]
+    Check(DbCheckArgs),
+
+    /// Connect and run schema discovery without starting an HTTP server
+    #[command(after_help = "\
+Examples:
+  axion db inspect
+  axion db inspect --config axion.toml --json")]
+    Inspect(DbInspectArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DbCheckArgs {
+    /// Path to the TOML server configuration file (default: ./axion.toml)
+    #[arg(long, default_value = "axion.toml", value_name = "PATH")]
+    pub config: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct DbInspectArgs {
+    /// Path to the TOML server configuration file (default: ./axion.toml)
+    #[arg(long, default_value = "axion.toml", value_name = "PATH")]
+    pub config: PathBuf,
+
+    /// Emit the discovered Prism 1.1 schema graph as pretty-printed JSON
+    #[arg(long)]
+    pub json: bool,
 }
