@@ -29,6 +29,8 @@ pub mod __private {
 
 /// Re-exported database driver plugins enabled by Cargo features.
 pub mod drivers {
+    #[cfg(feature = "mssql")]
+    pub use axion_mssql as mssql;
     #[cfg(feature = "postgres")]
     pub use axion_postgres as postgresql;
     #[cfg(feature = "sqlite")]
@@ -43,7 +45,8 @@ pub mod drivers {
     feature = "postgres",
     feature = "sqlite",
     feature = "turso",
-    feature = "surrealql"
+    feature = "surrealql",
+    feature = "mssql"
 ))]
 macro_rules! define_connect_ext {
     (
@@ -100,7 +103,8 @@ macro_rules! define_connect_ext {
     feature = "postgres",
     feature = "sqlite",
     feature = "turso",
-    feature = "surrealql"
+    feature = "surrealql",
+    feature = "mssql"
 ))]
 define_connect_ext! {
     #[cfg(feature = "postgres")]
@@ -126,6 +130,11 @@ define_connect_ext! {
         },
         endpoint
     );
+    #[cfg(feature = "mssql")]
+    connect_mssql / connect_mssql_with_options(database_url: &str) => (
+        axion_mssql::MssqlDriver::default(),
+        database_url
+    );
 }
 
 /// Everything needed to build and serve an Axion API in one import.
@@ -146,10 +155,13 @@ pub mod prelude {
         feature = "postgres",
         feature = "sqlite",
         feature = "turso",
-        feature = "surrealql"
+        feature = "surrealql",
+        feature = "mssql"
     ))]
     pub use crate::GeneratedApiConnectExt;
 
+    #[cfg(feature = "mssql")]
+    pub use axion_mssql::{MssqlAdapter, MssqlDriver, MssqlEngineExt};
     #[cfg(feature = "postgres")]
     pub use axion_postgres::{PostgresAdapter, PostgresDriver, PostgresEngineExt};
     #[cfg(feature = "sqlite")]

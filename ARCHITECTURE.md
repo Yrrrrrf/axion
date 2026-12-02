@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Workspace Topology & Dependency DAG (8 Crates, Rust 2024 Edition)
+## 1. Workspace Topology & Dependency DAG (9 Crates, Rust 2024 Edition)
 
 ```text
 axion/
@@ -19,7 +19,8 @@ axion/
         ├── axion-postgres/               # PostgreSQL driver (sqlx/postgres, catalog introspection, pool builder, RLS set_config, array/interval/routine codecs)
         ├── axion-sqlite/                 # SQLite driver (sqlx/sqlite, PRAGMA introspection, pool builder, :memory: safety, DDL constraint parsing)
         ├── axion-turso/                  # Turso v0.7.2 driver (STRICT tables, F32_BLOB(N) vectors, MVCC BusySnapshot -> Transient)
-        └── axion-surrealql/              # SurrealDB 4.0.1 driver (INFO FOR DB/TABLE, record<T> IDs, TYPE RELATION edges, UNSET, $auth)
+        ├── axion-surrealql/              # SurrealDB 4.0.1 driver (INFO FOR DB/TABLE, record<T> IDs, TYPE RELATION edges, UNSET, $auth)
+        └── axion-mssql/                  # Microsoft SQL Server driver (tiberius 0.13 + rustls + bb8, sys.* introspection, OUTPUT INSERTED.*, sp_set_session_context RLS)
 ```
 
 ```mermaid
@@ -31,12 +32,13 @@ flowchart TD
     sq["axion-sqlite"]
     tu["axion-turso"]
     su["axion-surrealql"]
+    ms["axion-mssql"]
     db["axion-db (pure contract + Engine + traits)"]
 
-    axion --> server & pg & sq & tu & su
+    axion --> server & pg & sq & tu & su & ms
     axion -. "feature `macros` (default-on)" .-> macros
     server --> db
-    pg & sq & tu & su --> db
+    pg & sq & tu & su & ms --> db
 ```
 
 **Invariants:**
@@ -89,6 +91,7 @@ flowchart TD
 | `axion-sqlite` | `sqlx` (`sqlite`) | `PRAGMA database_list`, `sqlite_master`, `table_xinfo`, `index_list`, `foreign_key_list` + DDL constraint parser | Configurable pool builder (`SqliteDriver`), automatic `max_connections(1)` + disabled idle/lifetime eviction for `sqlite::memory:`, `sqlite_pool()`, `sqlite_transaction()` | Constraint (`1299`/`23*`) → `Conflict`; busy/locked (`5`/`6`/`517`/`PoolTimedOut`) → `Transient` |
 | `axion-turso` | `turso` `0.7.2` | `PRAGMA` + `list_types` + DDL vector enrichment | `STRICT` tables, `F32_BLOB(N)` / `F64_BLOB(N)` vector columns, `RETURNING *`, guaranteed `Rows` drain/drop before commit, `turso_db()` | `Busy` / `BusySnapshot` / MVCC write-write → `Transient`; constraints → `Conflict` |
 | `axion-surrealql` | `surrealdb` `=4.0.1` | `INFO FOR DB` + `INFO FOR TABLE` DDL parser | `SCHEMAFULL`/`SCHEMALESS`, `record<T>` native IDs, `TYPE RELATION` graph edges (`->rel->` / `<-rel<-` + `with_edge`), `UNSET` (`unset_fields: true`), `ExecutionContext` (`namespace`/`database`/`token`/`session`), `.check()?` on every query, `surreal_client()` | `AlreadyExists` / unique → `Conflict`; `TransactionConflict` → `Transient` |
+| `axion-mssql` | `tiberius` `0.13` (`rustls`) + `bb8` | `sys.schemas`, `sys.objects`, `sys.columns`, `sys.types`, `sys.indexes`, `sys.foreign_keys`, `sys.check_constraints`, `sys.triggers` | Configurable `bb8` pool builder (`MssqlDriver`), `mssql://` / `sqlserver://` & ADO.NET parser, `OUTPUT INSERTED.*` mutations, `OFFSET ... FETCH NEXT`, `sp_set_session_context` RLS (auto-cleared on commit/rollback), `mssql_pool()` | Error `2601`/`2627`/`547` → `Conflict`; `1205`/`1222`/`4060`/`40197`/`40501`/`40613`/`49918`/pool timeout → `Transient` |
 
 ---
 
@@ -151,8 +154,9 @@ All macros expand through `axion::__private` (overridable via `crate = "..."`), 
 | `turso` | No | `axion-turso`, `turso 0.7.2` |
 | `surrealql` | No | `axion-surrealql`, `surrealdb =4.0.1` (`protocol-http`, `protocol-ws` — remote client only, fast build) |
 | `surrealql-mem` | No | `surrealql` + `surrealdb/kv-mem` (embedded in-memory SurrealDB engine) |
+| `mssql` | No | `axion-mssql`, `tiberius 0.13` (`rustls` + `bb8` — zero OpenSSL) |
 
-`--no-default-features` compiles `axion` + `axion-server` + `axion-db` with **zero `sqlx` / `turso` / `surrealdb` / `axion-macros` dependencies**.
+`--no-default-features` compiles `axion` + `axion-server` + `axion-db` with **zero `sqlx` / `turso` / `surrealdb` / `tiberius` / `axion-macros` dependencies**.
 
 ---
 

@@ -1,0 +1,30 @@
+[package]
+name = "axion-mssql"
+version = { workspace = true }
+edition = "2024"
+description = "Microsoft SQL Server (T-SQL / TDS) driver plugin for Axion"
+authors = ["Yrrrrrf"]
+repository = "https://github.com/Yrrrrrf/axion"
+license = "MIT"
+keywords = ["axion", "mssql", "sqlserver", "tds", "tiberius"]
+categories = ["database"]
+
+[dependencies]
+axion-db = { path = "../../axion-core/axion-db", version = "0.0.5", default-features = false }
+tiberius = { workspace = true }
+bb8 = "0.9"
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["compat"] }
+async-trait = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+base64 = "0.22"
+sha2 = "0.10"
+url = "2"
+percent-encoding = "2"
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
