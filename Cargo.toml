@@ -17,7 +17,6 @@ members = [
   "src/axion-drivers/axion-mssql",
 ]
 resolver = "2"
-exclude = [".github"]
 
 [workspace.dependencies]
 # Web framework and HTTP utilities
@@ -28,7 +27,14 @@ tower = "0.5.2"
 tower-http = { version = "0.6.6", features = ["cors", "trace"] }
 
 # Async utilities
-tokio = { version = "1.45.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1.45.1", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "signal",
+  "sync",
+  "time",
+] }
 async-trait = "0.1.88"
 futures = "0.3.31"
 
@@ -42,7 +48,10 @@ sqlx = { version = "0.8.6", default-features = false, features = [
   "bigdecimal",
 ] }
 turso = { version = "0.8.4", default-features = false }
-surrealdb = { version = "=4.0.1", default-features = false, features = ["protocol-http", "protocol-ws"] }
+surrealdb = { version = "=4.0.1", default-features = false, features = [
+  "protocol-http",
+  "protocol-ws",
+] }
 tiberius = { version = "0.13", default-features = false, features = [
   "tds73",
   "rustls",
