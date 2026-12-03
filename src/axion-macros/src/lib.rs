@@ -1,11 +1,13 @@
 //! Procedural macros for Axion:
 //! - [`axion_authorizer`] — ergonomic async request authorization hooks
 //! - [`axion_context`] — ergonomic async HTTP → `ExecutionContext` extractors
+//! - [`axion_routine`] — typed async wrappers for SQL routines (`/fn/*`)
 //! - [`AxionResource`] — typed Rust struct ↔ `axion_db::contract` resource bridge
 
 mod authorizer;
 mod context;
 mod resource;
+mod routine;
 mod util;
 
 use proc_macro::TokenStream;
@@ -51,6 +53,19 @@ pub fn axion_context(args: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_derive(AxionResource, attributes(axion))]
 pub fn derive_axion_resource(input: TokenStream) -> TokenStream {
     resource::expand(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Generate typed async wrappers for invoking a discovered SQL routine via `Engine`.
+///
+/// Attribute arguments (`#[axion_routine(...)]`):
+/// - `schema = "..."` *(optional, defaults to `"public"`)*
+/// - `name = "..."` *(optional, defaults to the Rust function name)*
+/// - `crate = "..."` *(optional, defaults to `::axion`)*
+#[proc_macro_attribute]
+pub fn axion_routine(args: TokenStream, item: TokenStream) -> TokenStream {
+    routine::expand(args.into(), item.into())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

@@ -38,6 +38,9 @@
     .subtitle { margin: 0; color: var(--muted); font-size: 13.5px; }
     .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     .btn {
+      display: inline-flex;
+      align-items: center;
+      text-decoration: none;
       background: var(--surface);
       color: var(--text);
       border: 1px solid var(--border);
@@ -147,13 +150,12 @@
       register(entry) { this.engines.push(entry); }
     };
   </script>
-  <!-- Modular per-engine data files (works directly via file:// or http://) -->
+  <!-- Modular per-engine data files (Axion drivers only; works directly via file:// or http://) -->
   <script src="data/pgsql.js"></script>
   <script src="data/turso.js"></script>
   <script src="data/sqlite.js"></script>
   <script src="data/sqlserver.js"></script>
   <script src="data/surql.js"></script>
-  <script src="data/prism-py.js"></script>
 </head>
 <body>
   <div class="container">
@@ -166,6 +168,8 @@
         </p>
       </div>
       <div class="actions">
+        <a class="btn" href="prism-vs-axion.html">Axion vs prism-py →</a>
+        <a class="btn" href="surreal-native-vs-axion.html">SurrealDB Native vs Axion →</a>
         <button id="scaleBtn" class="btn" onclick="toggleScale()">Scale: Linear</button>
         <button class="btn" onclick="window.print()">Print / Save PDF</button>
       </div>
@@ -179,7 +183,6 @@
 
     <section class="kpis" id="kpis"></section>
 
-    <section class="card"><div id="chart-speedup" class="chart"></div></section>
     <section class="card"><div id="chart-throughput" class="chart"></div></section>
     <section class="card"><div id="chart-latency" class="chart"></div></section>
     <section class="card"><div id="chart-projection" class="chart"></div></section>
@@ -211,6 +214,7 @@
       { key: "refresh_load", label: "Refresh Under Load<br>(clear-cache x2)", short: "Refresh Under Load" },
       { key: "course_decimal", label: "Decimal Page<br>(123 courses)", short: "Decimal Page (123 courses)" },
       { key: "expand_d1", label: "Expand Depth 1<br>(11 bldgs -> rooms)", short: "Expand Depth 1" },
+      { key: "expand_d2", label: "Expand Depth 2<br>(2 progs -> courses)", short: "Expand Depth 2" },
     ];
 
     function baseLayout(title, subtitle, height = 470) {
@@ -218,15 +222,17 @@
         title: {
           text: `<b>${title}</b><br><span style="font-size:12px;color:${MUTED}">${subtitle}</span>`,
           x: 0.01,
+          y: 0.96,
           xanchor: "left",
+          yanchor: "top",
           font: { size: 17, color: TEXT },
         },
         paper_bgcolor: BG_PAPER,
         plot_bgcolor: BG_PLOT,
         font: { family: "Inter, system-ui, sans-serif", color: TEXT, size: 12 },
         height,
-        margin: { l: 64, r: 36, t: 88, b: 64 },
-        legend: { orientation: "h", yanchor: "bottom", y: 1.02, xanchor: "right", x: 1, bgcolor: "rgba(0,0,0,0)" },
+        margin: { l: 64, r: 36, t: 108, b: 68 },
+        legend: { orientation: "h", yanchor: "bottom", y: 1.01, xanchor: "right", x: 1, bgcolor: "rgba(0,0,0,0)" },
         hoverlabel: { bgcolor: "#1e293b", bordercolor: "#334155", font: { color: TEXT } },
         xaxis: { gridcolor: GRID, zerolinecolor: GRID },
         yaxis: { gridcolor: GRID, zerolinecolor: GRID },
@@ -261,14 +267,14 @@
       renderAll();
     }
 
-    function renderKpis(axionEngines) {
-      const fastestBoot = [...axionEngines].sort((a, b) => a.bootMs - b.bootMs)[0];
-      const bestPk = axionEngines.filter((e) => e.workloads.pk_lookup).sort((a, b) => b.workloads.pk_lookup.rps - a.workloads.pk_lookup.rps)[0];
-      const bestPage = axionEngines.filter((e) => e.workloads.room_full).sort((a, b) => b.workloads.room_full.rps - a.workloads.room_full.rps)[0];
-      const bestExpand = axionEngines.filter((e) => e.workloads.expand_d1).sort((a, b) => b.workloads.expand_d1.rps - a.workloads.expand_d1.rps)[0];
+    function renderKpis(engines) {
+      const fastestBoot = [...engines].sort((a, b) => a.bootMs - b.bootMs)[0];
+      const bestPk = engines.filter((e) => e.workloads.pk_lookup).sort((a, b) => b.workloads.pk_lookup.rps - a.workloads.pk_lookup.rps)[0];
+      const bestPage = engines.filter((e) => e.workloads.room_full).sort((a, b) => b.workloads.room_full.rps - a.workloads.room_full.rps)[0];
+      const bestExpand = engines.filter((e) => e.workloads.expand_d1).sort((a, b) => b.workloads.expand_d1.rps - a.workloads.expand_d1.rps)[0];
 
       const cards = [
-        fastestBoot && { label: "Fastest Cold Boot (40 tables)", val: `${fastestBoot.bootMs} ms`, sub: `${fastestBoot.name} · ${(1535 / fastestBoot.bootMs).toFixed(1)}x vs prism-py`, color: fastestBoot.color },
+        fastestBoot && { label: "Fastest Cold Boot (40 tables)", val: `${fastestBoot.bootMs} ms`, sub: `${fastestBoot.name} · full schema discovery`, color: fastestBoot.color },
         bestPk && { label: "Peak Single-PK Lookup", val: `${fmt(bestPk.workloads.pk_lookup.rps)} req/s`, sub: `${bestPk.name} · p50 ${bestPk.workloads.pk_lookup.p50} ms`, color: bestPk.color },
         bestPage && { label: "Peak 144-Row Full Page", val: `${fmt(bestPage.workloads.room_full.rps)} req/s`, sub: `${bestPage.name} · ${bestPage.workloads.room_full.kb} KB/req`, color: bestPage.color },
         bestExpand && { label: "Peak Depth-1 Expansion", val: `${fmt(bestExpand.workloads.expand_d1.rps)} req/s`, sub: `${bestExpand.name} · p99 ${bestExpand.workloads.expand_d1.p99} ms`, color: bestExpand.color },
@@ -283,35 +289,9 @@
       `).join("");
     }
 
-    function renderCharts(active, axionEngines) {
-      // 1. Speedup vs prism-py
-      const pg = ALL_ENGINES.find((e) => e.id === "pgsql");
-      const py = ALL_ENGINES.find((e) => e.id === "prism-py");
-      const speedups = [
-        ["Resident Memory (RSS)", py.rssWarmupMib / pg.rssWarmupMib, `${pg.rssWarmupMib} vs ${py.rssWarmupMib} MiB`],
-        ["123-Row Decimal Page", pg.workloads.course_decimal.rps / py.workloads.course_decimal.rps, `${fmt(pg.workloads.course_decimal.rps)} vs ${fmt(py.workloads.course_decimal.rps)} req/s`],
-        ["Cold Boot + 40-Table Discovery", py.bootMs / pg.bootMs, `${pg.bootMs} ms vs ${fmt(py.bootMs)} ms`],
-        ["GET /health/ping", pg.staticRps.ping.rps / py.staticRps.ping.rps, `${fmt(pg.staticRps.ping.rps)} vs ${fmt(py.staticRps.ping.rps)} req/s`],
-        ["GET /openapi.json", pg.staticRps.openapi.rps / py.staticRps.openapi.rps, `${fmt(pg.staticRps.openapi.rps)} vs ${fmt(py.staticRps.openapi.rps)} req/s`],
-        ["GET /dt/schemas", pg.staticRps.schemas.rps / py.staticRps.schemas.rps, `${fmt(pg.staticRps.schemas.rps)} vs ${py.staticRps.schemas.rps} req/s`],
-      ];
-      Plotly.newPlot("chart-speedup", [{
-        type: "bar",
-        orientation: "h",
-        y: speedups.map((s) => s[0]),
-        x: speedups.map((s) => s[1]),
-        marker: { color: speedups.map((s) => s[1]), colorscale: [[0, "#38bdf8"], [0.5, "#818cf8"], [1, "#f472b6"]] },
-        text: speedups.map((s) => `<b>${s[1].toLocaleString("en-US", { maximumFractionDigits: 1 })}x</b>  (${s[2]})`),
-        textposition: "outside",
-        hovertemplate: "<b>%{y}</b><br>Speedup: <b>%{x:,.1f}x</b><extra></extra>",
-      }], {
-        ...baseLayout("1. Axion (PostgreSQL) vs. prism-py 0.1.0", "Log-scale speedup multiplier on the exact same 40-table / 20-view a_hub database", 430),
-        xaxis: { type: "log", title: "Multiplier (log scale, higher is better)", range: [0, 3.85], gridcolor: GRID },
-        yaxis: { automargin: true, gridcolor: GRID },
-      }, PLOT_CFG);
-
-      // 2. Live DB Throughput across active Axion engines
-      const tpTraces = axionEngines.map((e) => ({
+    function renderCharts(engines) {
+      // 1. Live DB Throughput across active Axion engines
+      const tpTraces = engines.map((e) => ({
         type: "bar",
         name: e.name,
         x: WORKLOAD_META.map((w) => w.label),
@@ -323,7 +303,7 @@
         hovertemplate: `<b>%{x}</b><br>${e.name}: <b>%{y:,} req/s</b><extra></extra>`,
       }));
       Plotly.newPlot("chart-throughput", tpTraces, {
-        ...baseLayout("2. Cross-Database Throughput on Live a_hub Workloads", "Toggle engines above or switch Linear/Log scale to inspect both 86k req/s SQLite lookups and 36 req/s SurrealDB expansions", 520),
+        ...baseLayout("1. Cross-Database Throughput on Live a_hub Workloads", "Toggle engines above or switch Linear/Log scale to compare point lookups through depth-2 expansions", 530),
         barmode: "group",
         bargap: 0.2,
         bargroupgap: 0.06,
@@ -334,23 +314,20 @@
         },
       }, PLOT_CFG);
 
-      // 3. Tail Latency p50 & p99 grouped bar (cleanly handles all 5 engines)
-      const latTraces = [];
-      axionEngines.forEach((e) => {
-        latTraces.push({
-          type: "bar",
-          name: `${e.shortName} p99`,
-          x: WORKLOAD_META.map((w) => w.label),
-          y: WORKLOAD_META.map((w) => e.workloads[w.key]?.p99 ?? null),
-          marker: { color: e.color, opacity: 0.9 },
-          text: WORKLOAD_META.map((w) => e.workloads[w.key] ? `${e.workloads[w.key].p99}ms` : ""),
-          textposition: "outside",
-          textfont: { size: 9 },
-          hovertemplate: `<b>%{x}</b><br>${e.name}<br>p99: <b>%{y:.2f} ms</b><extra></extra>`,
-        });
-      });
+      // 2. Tail Latency p99 grouped bar
+      const latTraces = engines.map((e) => ({
+        type: "bar",
+        name: `${e.shortName} p99`,
+        x: WORKLOAD_META.map((w) => w.label),
+        y: WORKLOAD_META.map((w) => e.workloads[w.key]?.p99 ?? null),
+        marker: { color: e.color, opacity: 0.9 },
+        text: WORKLOAD_META.map((w) => e.workloads[w.key] ? `${e.workloads[w.key].p99}ms` : ""),
+        textposition: "outside",
+        textfont: { size: 9 },
+        hovertemplate: `<b>%{x}</b><br>${e.name}<br>p99: <b>%{y:.2f} ms</b><extra></extra>`,
+      }));
       Plotly.newPlot("chart-latency", latTraces, {
-        ...baseLayout("3. Tail Latency (p99 in ms — Lower Is Better)", "Use Log scale to compare sub-millisecond reads alongside SurrealDB depth-1 expand (681 ms)", 480),
+        ...baseLayout("2. Tail Latency (p99 in ms — Lower Is Better)", "Use Log scale to inspect sub-millisecond lookups alongside depth-2 graph expansions", 490),
         barmode: "group",
         bargap: 0.22,
         yaxis: {
@@ -360,67 +337,71 @@
         },
       }, PLOT_CFG);
 
-      // 4. Projection Pushdown (144 rooms: Full vs 3-col KB & RPS)
-      const projEngines = axionEngines.filter((e) => e.workloads.room_full && e.workloads.room_proj);
+      // 3. Projection Pushdown (144 rooms: Full vs 3-col KB & RPS)
+      const projEngines = engines.filter((e) => e.workloads.room_full && e.workloads.room_proj);
       const projNames = projEngines.map((e) => e.shortName);
+      const maxProjRps = Math.max(...projEngines.map((e) => Math.max(e.workloads.room_full.rps, e.workloads.room_proj.rps)), 10000);
       Plotly.newPlot("chart-projection", [
         { type: "bar", name: "Full 144 rows (KB)", x: projNames, y: projEngines.map((e) => e.workloads.room_full.kb), marker: { color: "#64748b" }, text: projEngines.map((e) => `${e.workloads.room_full.kb} KB`), textposition: "outside", xaxis: "x", yaxis: "y" },
         { type: "bar", name: "3-col Projection (KB)", x: projNames, y: projEngines.map((e) => e.workloads.room_proj.kb), marker: { color: "#38bdf8" }, text: projEngines.map((e) => `${e.workloads.room_proj.kb} KB`), textposition: "outside", xaxis: "x", yaxis: "y" },
         { type: "bar", name: "Full 144 rows (req/s)", x: projNames, y: projEngines.map((e) => e.workloads.room_full.rps), marker: { color: "#475569" }, text: projEngines.map((e) => fmt(e.workloads.room_full.rps)), textposition: "outside", xaxis: "x2", yaxis: "y2" },
         { type: "bar", name: "3-col Projection (req/s)", x: projNames, y: projEngines.map((e) => e.workloads.room_proj.rps), marker: { color: "#34d399" }, text: projEngines.map((e) => fmt(e.workloads.room_proj.rps)), textposition: "outside", xaxis: "x2", yaxis: "y2" },
       ], {
-        ...baseLayout("4. SQL Projection Pushdown: ~50% Smaller Payloads Across All 5 Engines", "GET /.../room?limit=144 vs. POST /.../room/$prism/query (id, name, capacity)", 450),
+        ...baseLayout("3. SQL Projection Pushdown: ~50% Smaller Payloads Across All 5 Engines", "GET /.../room?limit=144 vs. POST /.../room/$prism/query (id, name, capacity)", 460),
         barmode: "group",
         grid: { rows: 1, columns: 2, pattern: "independent" },
         xaxis: { gridcolor: GRID },
         yaxis: { title: "Wire Payload (KB)", range: [0, 34], gridcolor: GRID },
         xaxis2: { gridcolor: GRID },
-        yaxis2: { title: "Throughput (req/s)", range: [0, 26000], gridcolor: GRID },
+        yaxis2: { title: "Throughput (req/s)", range: [0, Math.ceil(maxProjRps * 1.18)], gridcolor: GRID },
       }, PLOT_CFG);
 
-      // 5. Cold Boot & RSS
-      const namesAll = active.map((e) => e.shortName);
+      // 4. Cold Boot & RSS
+      const namesAll = engines.map((e) => e.shortName);
+      const maxBoot = Math.max(...engines.map((e) => e.bootMs), 100);
+      const maxRss = Math.max(...engines.map((e) => e.rssPeakMib), 50);
       Plotly.newPlot("chart-boot-rss", [
-        { type: "bar", name: "Cold Boot (ms)", x: namesAll, y: active.map((e) => e.bootMs), marker: { color: active.map((e) => e.color) }, text: active.map((e) => `${fmt(e.bootMs)} ms`), textposition: "outside", showlegend: false, xaxis: "x", yaxis: "y" },
-        { type: "bar", name: "Post-warmup RSS (MiB)", x: namesAll, y: active.map((e) => e.rssWarmupMib), marker: { color: "#38bdf8" }, text: active.map((e) => `${e.rssWarmupMib}`), textposition: "outside", xaxis: "x2", yaxis: "y2" },
-        { type: "bar", name: "Peak RSS (MiB)", x: namesAll, y: active.map((e) => e.rssPeakMib), marker: { color: "#818cf8" }, text: active.map((e) => `${e.rssPeakMib}`), textposition: "outside", xaxis: "x2", yaxis: "y2" },
+        { type: "bar", name: "Cold Boot (ms)", x: namesAll, y: engines.map((e) => e.bootMs), marker: { color: engines.map((e) => e.color) }, text: engines.map((e) => `${fmt(e.bootMs)} ms`), textposition: "outside", showlegend: false, xaxis: "x", yaxis: "y" },
+        { type: "bar", name: "Post-warmup RSS (MiB)", x: namesAll, y: engines.map((e) => e.rssWarmupMib), marker: { color: "#38bdf8" }, text: engines.map((e) => `${e.rssWarmupMib}`), textposition: "outside", xaxis: "x2", yaxis: "y2" },
+        { type: "bar", name: "Peak RSS (MiB)", x: namesAll, y: engines.map((e) => e.rssPeakMib), marker: { color: "#818cf8" }, text: engines.map((e) => `${e.rssPeakMib}`), textposition: "outside", xaxis: "x2", yaxis: "y2" },
       ], {
-        ...baseLayout("5. Cold Boot Discovery Time & Memory Footprint", "Left: 40-table / 20-view startup discovery (ms) · Right: Post-warmup & Peak RSS (MiB)", 450),
+        ...baseLayout("4. Cold Boot Discovery Time & Memory Footprint", "Left: 40-table / 20-view startup discovery (ms) · Right: Post-warmup & Peak RSS (MiB)", 460),
         barmode: "group",
         grid: { rows: 1, columns: 2, pattern: "independent" },
         xaxis: { gridcolor: GRID },
-        yaxis: { title: "Milliseconds (lower is better)", range: [0, 1800], gridcolor: GRID },
+        yaxis: { title: "Milliseconds (lower is better)", range: [0, Math.ceil(maxBoot * 1.22)], gridcolor: GRID },
         xaxis2: { gridcolor: GRID },
-        yaxis2: { title: "MiB (lower is better)", range: [0, 140], gridcolor: GRID },
+        yaxis2: { title: "MiB (lower is better)", range: [0, Math.ceil(maxRss * 1.22)], gridcolor: GRID },
       }, PLOT_CFG);
 
-      // 6. Static Zero-Copy & Refresh Under Load
+      // 5. Static Zero-Copy & Refresh Under Load
       const staticKeys = [["ping", "/health/ping"], ["openapi", "/openapi.json"], ["schemas", "/dt/schemas"]];
-      const staticTraces = active.map((e) => ({
+      const staticTraces = engines.map((e) => ({
         type: "bar",
         name: e.shortName,
         x: staticKeys.map((k) => k[1]),
         y: staticKeys.map((k) => e.staticRps[k[0]].rps),
         marker: { color: e.color },
-        text: staticKeys.map((k) => e.staticRps[k[0]].rps >= 100 ? fmt(e.staticRps[k[0]].rps) : e.staticRps[k[0]].rps),
+        text: staticKeys.map((k) => fmt(e.staticRps[k[0]].rps)),
         textposition: "outside",
         textfont: { size: 9 },
         xaxis: "x",
         yaxis: "y",
       }));
-      const refEngines = axionEngines.filter((e) => e.workloads.refresh_load && e.workloads.room_full);
+      const refEngines = engines.filter((e) => e.workloads.refresh_load && e.workloads.room_full);
+      const maxRefP99 = Math.max(...refEngines.map((e) => Math.max(e.workloads.room_full.p99, e.workloads.refresh_load.p99)), 4);
       staticTraces.push(
         { type: "bar", name: "Baseline p99 (ms)", x: refEngines.map((e) => e.shortName), y: refEngines.map((e) => e.workloads.room_full.p99), marker: { color: "#64748b" }, text: refEngines.map((e) => `${e.workloads.room_full.p99}ms`), textposition: "outside", xaxis: "x2", yaxis: "y2" },
         { type: "bar", name: "clear-cache x2 p99 (0 errs)", x: refEngines.map((e) => e.shortName), y: refEngines.map((e) => e.workloads.refresh_load.p99), marker: { color: "#f472b6" }, text: refEngines.map((e) => `${e.workloads.refresh_load.p99}ms`), textposition: "outside", xaxis: "x2", yaxis: "y2" },
       );
       Plotly.newPlot("chart-static-refresh", staticTraces, {
-        ...baseLayout("6. Static Zero-Copy Ceiling (Log) & Atomic Schema Refresh Under Traffic", "Left: matchit + arc-swap + Bytes snapshots · Right: p99 during clear-cache x2 with 0 HTTP errors", 470),
+        ...baseLayout("5. Static Zero-Copy Ceiling (Log) & Atomic Schema Refresh Under Traffic", "Left: matchit + arc-swap + Bytes snapshots · Right: p99 during clear-cache x2 with 0 HTTP errors", 480),
         barmode: "group",
         grid: { rows: 1, columns: 2, pattern: "independent" },
         xaxis: { gridcolor: GRID },
-        yaxis: { type: "log", title: "req/s (log scale)", range: [1, 6], gridcolor: GRID },
+        yaxis: { type: "log", title: "req/s (log scale)", range: [4, 5.75], gridcolor: GRID },
         xaxis2: { gridcolor: GRID },
-        yaxis2: { title: "p99 Latency (ms)", range: [0, 9.5], gridcolor: GRID },
+        yaxis2: { title: "p99 Latency (ms)", range: [0, Math.ceil(maxRefP99 * 1.28)], gridcolor: GRID },
       }, PLOT_CFG);
     }
 
@@ -469,9 +450,8 @@
     function renderAll() {
       renderPills();
       const active = ALL_ENGINES.filter((e) => activeIds.has(e.id));
-      const axionEngines = active.filter((e) => !e.isRef);
-      renderKpis(axionEngines);
-      renderCharts(active, axionEngines);
+      renderKpis(active);
+      renderCharts(active);
       renderTable(active);
     }
 

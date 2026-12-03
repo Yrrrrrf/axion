@@ -13,6 +13,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Number, Value};
 use tiberius::{ColumnData, Query, Row};
 use uuid::Uuid;
@@ -229,6 +230,21 @@ fn push_identities(
     }
     Ok(())
 }
+/// Restrict a collection read to the rows after its keyset cursor.
+fn push_seek(q: &mut TsqlBuilder, resource: &Resource, query: &QuerySpec) -> Result<()> {
+    let groups = query.keyset();
+    if groups.is_empty() {
+        return Ok(());
+    }
+    q.push(" AND (1 = 0");
+    for group in &groups {
+        q.push(" OR (1 = 1");
+        push_filters(q, resource, ROW, group)?;
+        q.push(")");
+    }
+    q.push(")");
+    Ok(())
+}
 
 fn push_filters(
     q: &mut TsqlBuilder,
@@ -318,12 +334,11 @@ fn push_filters(
     Ok(())
 }
 
-fn push_sort_page(
-    q: &mut TsqlBuilder,
+fn order_clause(
     resource: &Resource,
     query: &QuerySpec,
     mut extra_order: Vec<String>,
-) -> Result<()> {
+) -> Result<String> {
     if query.sort.is_empty() {
         extra_order.extend(
             resource
@@ -342,10 +357,20 @@ fn push_sort_page(
     }
     // T-SQL OFFSET ... FETCH NEXT requires an ORDER BY clause (fall back to (SELECT NULL) on keyless views).
     if extra_order.is_empty() {
-        q.push(" ORDER BY (SELECT NULL)");
+        Ok("(SELECT NULL)".to_owned())
     } else {
-        q.push(" ORDER BY ").push(&extra_order.join(", "));
+        Ok(extra_order.join(", "))
     }
+}
+
+fn push_sort_page(
+    q: &mut TsqlBuilder,
+    resource: &Resource,
+    query: &QuerySpec,
+    extra_order: Vec<String>,
+) -> Result<()> {
+    let order = order_clause(resource, query, extra_order)?;
+    q.push(" ORDER BY ").push(&order);
     let offset = i64::try_from(query.offset).map_err(|_| invalid("Offset too large"))?;
     let limit = i64::try_from(query.limit).map_err(|_| invalid("Limit too large"))?;
     q.push(" OFFSET ")
@@ -448,6 +473,168 @@ fn tsql_pk_column_type(col: &axion_db::contract::Column) -> String {
     }
 }
 
+struct DirectRow<'a>(&'a Row);
+
+impl Serialize for DirectRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (idx, (col, cell)) in self.0.cells().enumerate() {
+            let name = col.name();
+            match cell {
+                ColumnData::U8(Some(n)) => map.serialize_entry(name, n)?,
+                ColumnData::I16(Some(n)) => map.serialize_entry(name, n)?,
+                ColumnData::I32(Some(n)) => map.serialize_entry(name, n)?,
+                ColumnData::I64(Some(n)) => map.serialize_entry(name, n)?,
+                ColumnData::F32(Some(f)) if f.is_finite() => map.serialize_entry(name, f)?,
+                ColumnData::F64(Some(f)) if f.is_finite() => map.serialize_entry(name, f)?,
+                ColumnData::Bit(Some(b)) => map.serialize_entry(name, b)?,
+                ColumnData::String(Some(s)) => map.serialize_entry(name, s.as_ref())?,
+                ColumnData::Guid(Some(u)) => {
+                    let mut buf = Uuid::encode_buffer();
+                    map.serialize_entry(name, u.hyphenated().encode_lower(&mut buf))?;
+                }
+                ColumnData::Binary(Some(b)) => {
+                    map.serialize_entry(name, &URL_SAFE.encode(b.as_ref()))?;
+                }
+                ColumnData::Numeric(Some(n)) => {
+                    map.serialize_entry(name, &n.to_string())?;
+                }
+                ColumnData::Xml(Some(x)) => {
+                    map.serialize_entry(name, &x.to_string())?;
+                }
+                ColumnData::Date(_) => {
+                    let d: Option<chrono::NaiveDate> =
+                        self.0.try_get(idx).map_err(serde::ser::Error::custom)?;
+                    match d {
+                        Some(v) => map.serialize_entry(name, &v.format("%Y-%m-%d").to_string())?,
+                        None => map.serialize_entry(name, &None::<()>)?,
+                    }
+                }
+                ColumnData::Time(_) => {
+                    let t: Option<chrono::NaiveTime> =
+                        self.0.try_get(idx).map_err(serde::ser::Error::custom)?;
+                    match t {
+                        Some(v) => {
+                            map.serialize_entry(name, &v.format("%H:%M:%S%.f").to_string())?
+                        }
+                        None => map.serialize_entry(name, &None::<()>)?,
+                    }
+                }
+                ColumnData::DateTime(_)
+                | ColumnData::SmallDateTime(_)
+                | ColumnData::DateTime2(_) => {
+                    let dt: Option<chrono::NaiveDateTime> =
+                        self.0.try_get(idx).map_err(serde::ser::Error::custom)?;
+                    match dt {
+                        Some(v) => map
+                            .serialize_entry(name, &v.format("%Y-%m-%dT%H:%M:%S%.f").to_string())?,
+                        None => map.serialize_entry(name, &None::<()>)?,
+                    }
+                }
+                ColumnData::DateTimeOffset(_) => {
+                    let dto: Option<chrono::DateTime<chrono::FixedOffset>> =
+                        self.0.try_get(idx).map_err(serde::ser::Error::custom)?;
+                    match dto {
+                        Some(v) => map.serialize_entry(name, &v.to_rfc3339())?,
+                        None => map.serialize_entry(name, &None::<()>)?,
+                    }
+                }
+                _ => map.serialize_entry(name, &None::<()>)?,
+            }
+        }
+        map.end()
+    }
+}
+
+struct DirectRows<'a>(&'a [Row]);
+
+impl Serialize for DirectRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for row in self.0 {
+            seq.serialize_element(&DirectRow(row))?;
+        }
+        seq.end()
+    }
+}
+
+/// Zero-`Map` flat read (`many` or complete-PK `one`) with SQL-side projection pushdown.
+pub(crate) async fn execute_read_raw(
+    client: &mut MssqlClient,
+    resource: &Resource,
+    op: &Operation,
+) -> Result<BackendResult> {
+    check_bind_count(
+        op.identity
+            .len()
+            .saturating_add(op.values.len())
+            .saturating_add(2),
+        &[&op.query.filters],
+    )?;
+    if !resource.supported_operations.contains(&op.kind) {
+        return Err(unsupported("Operation unsupported on resource"));
+    }
+    let tbl = qualified(&resource.schema, &resource.name);
+    let alias = quote_ident(ROW);
+    let mut q = TsqlBuilder::new("SELECT ");
+    if op.query.projection.is_empty() {
+        q.push(&alias).push(".*");
+    } else {
+        let mut select_cols = Vec::with_capacity(op.query.projection.len());
+        for path in &op.query.projection {
+            let name = path
+                .first()
+                .ok_or_else(|| invalid("Empty projection path"))?;
+            if resource.column(name).is_none() {
+                return Err(invalid("Unknown projection field"));
+            }
+            select_cols.push(qualified(ROW, name));
+        }
+        q.push(&select_cols.join(", "));
+    }
+    q.push(" FROM ")
+        .push(&tbl)
+        .push(" AS ")
+        .push(&alias)
+        .push(" WHERE 1 = 1");
+    push_identities(&mut q, resource, ROW, &op.identity)?;
+    push_filters(&mut q, resource, ROW, &op.query.filters)?;
+    push_seek(&mut q, resource, &op.query)?;
+    push_sort_page(&mut q, resource, &op.query, Vec::new())?;
+    let rows = q.fetch_rows(client).await?;
+    if op.query.result.cardinality == "one" {
+        return match rows.as_slice() {
+            [] => Ok(BackendResult::Rows(Vec::new())),
+            [single] => {
+                let json_str = serde_json::to_string(&DirectRow(single))
+                    .map_err(|_| bad_row("Failed to serialize row"))?;
+                Ok(BackendResult::RawJson(json_str))
+            }
+            _ => Err(invalid("Expected single record")),
+        };
+    }
+    let json_str = serde_json::to_string(&DirectRows(&rows))
+        .map_err(|_| bad_row("Failed to serialize rows"))?;
+    Ok(BackendResult::RawJson(json_str))
+}
+
+/// Take an update lock on one record, held until the transaction ends.
+pub(crate) async fn lock(
+    client: &mut MssqlClient,
+    resource: &Resource,
+    identity: Fields<'_>,
+) -> Result<()> {
+    complete_identity(resource, identity)?;
+    let mut q = TsqlBuilder::new("SELECT 1 FROM ");
+    q.push(&qualified(&resource.schema, &resource.name))
+        .push(" AS ")
+        .push(&quote_ident(ROW))
+        .push(" WITH (UPDLOCK, HOLDLOCK) WHERE 1 = 1");
+    push_identities(&mut q, resource, ROW, identity)?;
+    q.fetch_rows(client).await?;
+    Ok(())
+}
+
 pub(crate) async fn execute(
     client: &mut MssqlClient,
     resource: &Resource,
@@ -494,6 +681,7 @@ pub(crate) async fn execute(
                 .push(" WHERE 1 = 1");
             push_identities(&mut q, resource, ROW, identity)?;
             push_filters(&mut q, resource, ROW, &op.query.filters)?;
+            push_seek(&mut q, resource, &op.query)?;
             push_sort_page(&mut q, resource, &op.query, Vec::new())?;
             let rows = q.fetch_rows(client).await?;
             let decoded: Vec<Value> = rows.iter().map(decode_row).collect::<Result<_>>()?;
@@ -814,6 +1002,227 @@ pub(crate) async fn traverse(
     Ok(out)
 }
 
+fn build_traverse_batch_query(
+    source: &Resource,
+    target: &Resource,
+    backing: Option<&Resource>,
+    relation: &Relationship,
+    parent_keys: &[Vec<(String, Value)>],
+    request: &Traverse,
+) -> Result<Option<TsqlBuilder>> {
+    if relation.kind != "foreign_key"
+        || backing.is_some()
+        || request.with_edge
+        || !request.edge_filters.is_empty()
+    {
+        return Ok(None);
+    }
+
+    let (from, to) = match request.direction.as_str() {
+        "out" => (&relation.source_fields, &relation.target_fields),
+        "in" => (&relation.target_fields, &relation.source_fields),
+        _ => return Err(invalid("Invalid traversal direction")),
+    };
+    if from.is_empty() || from.len() != to.len() {
+        return Err(invalid("Invalid relationship join fields"));
+    }
+    for (lf, rf) in from.iter().zip(to) {
+        if source.column(lf).is_none() || target.column(rf).is_none() {
+            return Err(invalid("Unknown relationship field"));
+        }
+    }
+    if source.primary_key_columns.is_empty() {
+        return Ok(None);
+    }
+    for pk_entries in parent_keys {
+        complete_identity(source, pk_entries)?;
+    }
+
+    // If every `from` join field is already part of `source`'s PK, correlate directly from VALUES
+    // without touching the `source` table again; otherwise join `VALUES` -> `source` on PK.
+    let direct_from_keys = from
+        .iter()
+        .all(|f| source.primary_key_columns.iter().any(|pk| pk == f));
+    let value_cols: &[String] = if direct_from_keys {
+        from
+    } else {
+        &source.primary_key_columns
+    };
+
+    let base_params = parent_keys
+        .len()
+        .saturating_mul(value_cols.len().saturating_add(1))
+        .saturating_add(2);
+    if check_bind_count(base_params, &[&request.query.filters]).is_err() {
+        return Ok(None);
+    }
+
+    let parents_alias = quote_ident("axion_parents");
+    let lat_alias = quote_ident("axion_lat");
+    let row_alias = quote_ident(ROW);
+    let source_alias = quote_ident(SOURCE);
+    let parent_idx_col = quote_ident("__axion_parent_idx");
+    let child_ord_col = quote_ident("__axion_child_ord");
+
+    let order = order_clause(target, &request.query, Vec::new())?;
+    let offset = i64::try_from(request.query.offset).map_err(|_| invalid("Offset too large"))?;
+    let limit = i64::try_from(request.query.limit).map_err(|_| invalid("Limit too large"))?;
+
+    let mut q = TsqlBuilder::new("SELECT ");
+    q.push(&parents_alias)
+        .push(".")
+        .push(&parent_idx_col)
+        .push(", ")
+        .push(&lat_alias)
+        .push(".* FROM (VALUES ");
+
+    for (p_idx, pk_entries) in parent_keys.iter().enumerate() {
+        if p_idx != 0 {
+            q.push(", ");
+        }
+        let p_i64 = i64::try_from(p_idx).map_err(|_| invalid("Parent batch index overflow"))?;
+        q.push("(").push_bind(BoundParam::I64(p_i64));
+        for col_name in value_cols {
+            let col = source
+                .column(col_name)
+                .ok_or_else(|| invalid("Unknown source key column"))?;
+            let val = pk_entries
+                .iter()
+                .find(|(k, _)| k == col_name)
+                .map(|(_, v)| v)
+                .ok_or_else(|| invalid("Complete primary key identity required"))?;
+            q.push(", ").push_bind(bind_value(val, &col.logical_type)?);
+        }
+        q.push(")");
+    }
+
+    q.push(") AS ")
+        .push(&parents_alias)
+        .push("(")
+        .push(&parent_idx_col);
+    for idx in 0..value_cols.len() {
+        q.push(", ").push(&quote_ident(&format!("__axion_k_{idx}")));
+    }
+    q.push(")");
+
+    if !direct_from_keys {
+        q.push(" JOIN ")
+            .push(&qualified(&source.schema, &source.name))
+            .push(" AS ")
+            .push(&source_alias)
+            .push(" ON ");
+        for (idx, pk_col) in value_cols.iter().enumerate() {
+            if idx != 0 {
+                q.push(" AND ");
+            }
+            q.push(&parents_alias)
+                .push(".")
+                .push(&quote_ident(&format!("__axion_k_{idx}")))
+                .push(" = ")
+                .push(&qualified(SOURCE, pk_col));
+        }
+    }
+
+    q.push(" CROSS APPLY (SELECT ")
+        .push(&row_alias)
+        .push(".*, ROW_NUMBER() OVER (ORDER BY ")
+        .push(&order)
+        .push(") AS ")
+        .push(&child_ord_col)
+        .push(" FROM ")
+        .push(&qualified(&target.schema, &target.name))
+        .push(" AS ")
+        .push(&row_alias)
+        .push(" WHERE ");
+
+    if direct_from_keys {
+        for (idx, rf) in to.iter().enumerate() {
+            if idx != 0 {
+                q.push(" AND ");
+            }
+            q.push(&parents_alias)
+                .push(".")
+                .push(&quote_ident(&format!("__axion_k_{idx}")))
+                .push(" = ")
+                .push(&qualified(ROW, rf));
+        }
+    } else {
+        q.push(&join_predicate(SOURCE, source, from, ROW, target, to)?);
+    }
+
+    push_filters(&mut q, target, ROW, &request.query.filters)?;
+    q.push(" ORDER BY ")
+        .push(&order)
+        .push(" OFFSET ")
+        .push_bind(BoundParam::I64(offset))
+        .push(" ROWS FETCH NEXT ")
+        .push_bind(BoundParam::I64(limit))
+        .push(" ROWS ONLY) AS ")
+        .push(&lat_alias)
+        .push(" ORDER BY ")
+        .push(&parents_alias)
+        .push(".")
+        .push(&parent_idx_col)
+        .push(" ASC, ")
+        .push(&lat_alias)
+        .push(".")
+        .push(&child_ord_col)
+        .push(" ASC");
+
+    Ok(Some(q))
+}
+
+/// Batched FK traversal via T-SQL `VALUES (...) CROSS APPLY (... OFFSET ... FETCH NEXT ...)`.
+pub(crate) async fn traverse_batch(
+    client: &mut MssqlClient,
+    source: &Resource,
+    target: &Resource,
+    backing: Option<&Resource>,
+    relation: &Relationship,
+    parent_keys: &[Vec<(String, Value)>],
+    request: &Traverse,
+) -> Result<Option<Vec<Vec<Value>>>> {
+    if parent_keys.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(q) =
+        build_traverse_batch_query(source, target, backing, relation, parent_keys, request)?
+    else {
+        return Ok(None);
+    };
+
+    let rows = q.fetch_rows(client).await?;
+    let target_col_count = target.columns.len();
+    let mut buckets: Vec<Vec<Value>> = (0..parent_keys.len()).map(|_| Vec::new()).collect();
+
+    for row in &rows {
+        if row.len() != target_col_count + 2 {
+            return Err(bad_row("Batched traversal row column count mismatch"));
+        }
+        let mut cells = row.cells().enumerate();
+        let parent_idx = match cells.next() {
+            Some((_, (_, ColumnData::I64(Some(n))))) => {
+                usize::try_from(*n).map_err(|_| bad_row("Invalid parent index in batch row"))?
+            }
+            Some((_, (_, ColumnData::I32(Some(n))))) => {
+                usize::try_from(*n).map_err(|_| bad_row("Invalid parent index in batch row"))?
+            }
+            _ => return Err(bad_row("Missing parent index in batched traversal row")),
+        };
+        let bucket = buckets
+            .get_mut(parent_idx)
+            .ok_or_else(|| bad_row("Parent index out of range in batched traversal row"))?;
+        let mut map = Map::with_capacity(target_col_count);
+        for (idx, (col, cell)) in cells.take(target_col_count) {
+            let val = decode_cell(row, idx, cell)?;
+            map.insert(col.name().to_owned(), val);
+        }
+        bucket.push(Value::Object(map));
+    }
+
+    Ok(Some(buckets))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,5 +1305,48 @@ mod tests {
         };
         let err = check_bind_count(2, &[&[filter]]).unwrap_err();
         assert!(matches!(err, EngineError::Invalid(_)));
+    }
+
+    #[test]
+    fn traverse_batch_query_uses_values_and_cross_apply() {
+        let building = sample_resource();
+        let mut room = sample_resource();
+        room.name = "rooms".into();
+        room.columns.push(Column {
+            name: "building_id".into(),
+            logical_type: LogicalType {
+                kind: "integer".into(),
+                nullable: false,
+                ..LogicalType::default()
+            },
+            ..Column::default()
+        });
+        let rel = Relationship {
+            name: "room_building".into(),
+            kind: "foreign_key".into(),
+            source_fields: vec!["building_id".into()],
+            target_fields: vec!["id".into()],
+            ..Relationship::default()
+        };
+        let req = Traverse {
+            direction: "in".into(),
+            query: QuerySpec::new().limit(5),
+            ..Traverse::default()
+        };
+        let parents = vec![
+            vec![("id".into(), json!(10))],
+            vec![("id".into(), json!(20))],
+        ];
+        let q = build_traverse_batch_query(&building, &room, None, &rel, &parents, &req)
+            .unwrap()
+            .expect("should build batched query");
+        let sql = q.sql();
+        assert!(sql.contains("FROM (VALUES (@P1, @P2), (@P3, @P4)) AS [axion_parents]"));
+        assert!(sql.contains("CROSS APPLY (SELECT [axion_row].*, ROW_NUMBER() OVER"));
+        assert!(sql.contains("OFFSET @P5 ROWS FETCH NEXT @P6 ROWS ONLY"));
+        assert!(sql.contains(
+            "ORDER BY [axion_parents].[__axion_parent_idx] ASC, [axion_lat].[__axion_child_ord] ASC"
+        ));
+        assert!(!sql.contains("JOIN [dbo].[users]"));
     }
 }

@@ -62,17 +62,28 @@ fn normalize_record_inner(
     let Value::Object(mut values) = values else {
         return Err(invalid("Record must be an object"));
     };
-    let mut record = Map::new();
+    // Values are normalized in place, so a record keeps its map and key strings.
+    // Behavior is read by reference: this runs for every column of every row, and
+    // `Column::field_behavior` would build an owned copy each time.
+    let native = resource.identity_spec.strategy == "native";
+    let mut matched = 0;
     for column in &resource.columns {
-        let behavior = column.field_behavior();
-        let identity = resource
-            .identity_spec
-            .components
-            .iter()
-            .any(|part| part.name == column.name);
+        let declared = column.behavior.as_ref();
+        // Identity membership only matters for updates and native identities.
+        let identity = (native || purpose == Purpose::Update)
+            && resource
+                .identity_spec
+                .components
+                .iter()
+                .any(|part| part.name == column.name);
         let allowed = match purpose {
-            Purpose::Create => behavior.create_allowed,
-            Purpose::Update => behavior.update_allowed && !identity,
+            Purpose::Create => declared.map_or(!column.read_only, |b| b.create_allowed),
+            Purpose::Update => {
+                !identity
+                    && declared.map_or(!column.read_only && !column.is_pk, |b| {
+                        b.update_allowed && !b.immutable
+                    })
+            }
             Purpose::Read => true,
         };
         if !allowed {
@@ -81,36 +92,38 @@ fn normalize_record_inner(
             }
             continue;
         }
-        let required = match purpose {
-            Purpose::Create => behavior.required_on_create.unwrap_or(
-                !column.generated && column.default_value.is_none() && !column.is_nullable,
-            ),
-            Purpose::Update => false,
-            Purpose::Read => behavior.required_on_read,
+        let Some(slot) = values.get_mut(&column.name) else {
+            let required = match purpose {
+                Purpose::Create => declared.and_then(|b| b.required_on_create).unwrap_or(
+                    !column.generated && column.default_value.is_none() && !column.is_nullable,
+                ),
+                Purpose::Update => false,
+                Purpose::Read => declared.is_none_or(|b| b.required_on_read),
+            };
+            if required {
+                return Err(invalid(format!("Missing field: {}", column.name)));
+            }
+            continue;
         };
-        match values.remove(&column.name) {
-            None if required => return Err(invalid(format!("Missing field: {}", column.name))),
-            None => {}
-            Some(Value::Null) if !column.is_nullable => {
-                return Err(invalid(format!("Field cannot be null: {}", column.name)));
-            }
-            Some(value) => {
-                let strict = identity && resource.identity_spec.strategy == "native";
-                let logical = if strict {
-                    Cow::Borrowed(&column.logical_type)
-                } else {
-                    column_type(column)
-                };
-                let value = normalize_value(&logical, value, strict)
-                    .map_err(|e| field_error(&column.name, e))?;
-                record.insert(column.name.clone(), value);
-            }
+        if slot.is_null() && !column.is_nullable {
+            return Err(invalid(format!("Field cannot be null: {}", column.name)));
         }
+        let strict = identity && native;
+        let logical = if strict {
+            Cow::Borrowed(&column.logical_type)
+        } else {
+            column_type(column)
+        };
+        *slot = normalize_value(&logical, std::mem::take(slot), strict)
+            .map_err(|e| field_error(&column.name, e))?;
+        matched += 1;
     }
-    if let Some(name) = values.keys().next() {
+    if matched != values.len()
+        && let Some(name) = values.keys().find(|name| resource.column(name).is_none())
+    {
         return Err(invalid(format!("Unknown field: {name}")));
     }
-    Ok(Value::Object(record))
+    Ok(Value::Object(values))
 }
 
 /// Validate field removal independently of the mutation's optional fields.

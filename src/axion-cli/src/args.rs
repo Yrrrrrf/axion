@@ -63,13 +63,14 @@ fn db_about() -> &'static str {
 Examples:
   axion generate --graph axion.schema.json --out src/lib/generated/axion.d.ts
   axion generate --graph axion.schema.json --out src/lib/generated/axion.d.ts --check
-  axion generate --graph - --target typescript < axion.schema.json")]
+  axion generate --graph - --target typescript < axion.schema.json
+  axion generate --graph axion.schema.json --target client --out src/lib/axion-client.ts")]
 pub struct GenerateArgs {
     /// Path to a saved Axion schema snapshot JSON file, or `-` to read from stdin
     #[arg(long, value_name = "PATH|-")]
     pub graph: PathBuf,
 
-    /// Output language target (supported: typescript)
+    /// Output target: `typescript` (declarations) or `client` (declarations and a fetch client)
     #[arg(long, default_value = "typescript", value_name = "TARGET")]
     pub target: String,
 

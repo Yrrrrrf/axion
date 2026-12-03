@@ -58,6 +58,9 @@ pub(super) async fn discover(
             projection: true,
             expansion: true,
             unset_fields: false,
+            keyset_types: ["integer", "string", "enum", "uuid"]
+                .map(str::to_owned)
+                .into(),
         },
         ..Default::default()
     };

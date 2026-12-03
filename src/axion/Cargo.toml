@@ -20,6 +20,8 @@ turso = ["dep:axion-turso", "dep:turso"]
 surrealql = ["dep:axion-surrealql", "dep:surrealdb"]
 surrealql-mem = ["surrealql", "axion-surrealql/mem", "surrealdb/kv-mem"]
 mssql = ["dep:axion-mssql", "dep:tiberius"]
+compression = ["axion-server/compression"]
+metrics = ["axion-server/metrics"]
 
 [[example]]
 name = "full"

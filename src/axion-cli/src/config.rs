@@ -45,6 +45,12 @@ struct RawApiSection {
     health: bool,
     #[serde(default)]
     read_only: bool,
+    #[serde(default)]
+    compression: bool,
+    #[serde(default)]
+    etag: bool,
+    #[serde(default)]
+    metrics: bool,
 }
 
 impl Default for RawApiSection {
@@ -54,6 +60,9 @@ impl Default for RawApiSection {
             metadata: true,
             health: true,
             read_only: false,
+            compression: false,
+            etag: false,
+            metrics: false,
         }
     }
 }
@@ -107,6 +116,9 @@ pub struct ResolvedConfig {
     pub metadata: bool,
     pub health: bool,
     pub read_only: bool,
+    pub compression: bool,
+    pub etag: bool,
+    pub metrics: bool,
 }
 
 pub fn compiled_drivers() -> Vec<&'static str> {
@@ -296,5 +308,8 @@ pub fn load_and_resolve(
         metadata: raw.api.metadata,
         health: raw.api.health,
         read_only: raw.api.read_only,
+        compression: raw.api.compression,
+        etag: raw.api.etag,
+        metrics: raw.api.metrics,
     })
 }

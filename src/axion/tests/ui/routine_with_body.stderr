@@ -1,0 +1,8 @@
+error: `#[axion_routine]` expects an empty body `{}` (the call is generated automatically)
+ --> tests/ui/routine_with_body.rs:4:51
+  |
+4 |   pub async fn calc_credits(program_id: i64) -> i64 {
+  |  ___________________________________________________^
+5 | |     program_id
+6 | | }
+  | |_^

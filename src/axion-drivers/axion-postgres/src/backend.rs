@@ -127,6 +127,26 @@ pub(crate) fn resolve_projection<'a>(
     Ok((std::borrow::Cow::Owned(parts.join(", ")), needs_rust))
 }
 
+/// `SELECT ... FOR UPDATE` on one record, held until the transaction ends.
+pub(crate) async fn lock(
+    conn: &mut PgConnection,
+    resource: &Resource,
+    identity: Fields<'_>,
+    cache: &MetaCache,
+) -> Result<()> {
+    complete_identity(resource, identity)?;
+    let meta = resolve_meta(conn, resource, cache).await?;
+    let mut q = QueryBuilder::new("SELECT 1 FROM ");
+    q.push(meta.quoted_table.as_ref())
+        .push(" AS ")
+        .push(quote_ident(ROW))
+        .push(" WHERE TRUE");
+    identities(&mut q, resource, &meta.casts, ROW, identity)?;
+    q.push(" FOR UPDATE");
+    q.build().fetch_optional(conn).await.map_err(sqlx_err)?;
+    Ok(())
+}
+
 async fn resolve_meta(
     conn: &mut PgConnection,
     resource: &Resource,
@@ -417,6 +437,27 @@ fn sort_page(
         .push_bind(offset);
     Ok(())
 }
+/// Restrict a collection read to the rows after its keyset cursor.
+fn seek(
+    q: &mut QueryBuilder<'_, Postgres>,
+    resource: &Resource,
+    casts: &Casts,
+    query: &QuerySpec,
+) -> Result<()> {
+    let groups = query.keyset();
+    if groups.is_empty() {
+        return Ok(());
+    }
+    q.push(" AND (FALSE");
+    for group in &groups {
+        q.push(" OR (TRUE");
+        filters(q, resource, casts, ROW, group)?;
+        q.push(")");
+    }
+    q.push(")");
+    Ok(())
+}
+
 fn check_bind_count(base: usize, filter_sets: &[&[Filter]]) -> Result<()> {
     let count = filter_sets
         .iter()
@@ -632,6 +673,7 @@ pub(crate) async fn execute_with_cache(
                     .push(" WHERE TRUE");
                 identities(&mut q, resource, casts, ROW, identity)?;
                 filters(&mut q, resource, casts, ROW, &op.query.filters)?;
+                seek(&mut q, resource, casts, &op.query)?;
                 sort_page(&mut q, resource, &op.query, vec![])?;
                 q.push(") AS t");
                 let raw: String = q
@@ -662,6 +704,7 @@ pub(crate) async fn execute_with_cache(
                 ));
             }
             filters(&mut q, resource, casts, ROW, &op.query.filters)?;
+            seek(&mut q, resource, casts, &op.query)?;
             sort_page(&mut q, resource, &op.query, vec![])?;
             Ok(BackendResult::Rows(
                 fetch_json(&mut q, conn)

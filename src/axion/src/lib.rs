@@ -8,7 +8,7 @@
 pub use axion_db::rust_type_name;
 pub use axion_db::{contract, driver, engine, resource};
 #[cfg(feature = "macros")]
-pub use axion_macros::{AxionResource, axion_authorizer, axion_context};
+pub use axion_macros::{AxionResource, axion_authorizer, axion_context, axion_routine};
 pub use axion_server::api;
 
 /// Internal re-exports consumed by `axion-macros` expansions.
@@ -17,7 +17,7 @@ pub use axion_server::api;
 pub mod __private {
     pub use axion_db::{
         contract::{RecordRef, ResourceId},
-        engine::{EngineError, ExecutionContext},
+        engine::{Engine, EngineError, ExecutionContext},
         resource::AxionResource,
     };
     pub use axion_server::{Authorizer, ContextExtractor};
@@ -141,7 +141,7 @@ define_connect_ext! {
 pub mod prelude {
     pub use axion_db::prelude::*;
     #[cfg(feature = "macros")]
-    pub use axion_macros::{AxionResource, axion_authorizer, axion_context};
+    pub use axion_macros::{AxionResource, axion_authorizer, axion_context, axion_routine};
     pub use axion_server::{
         Authorizer, ContextExtractor, DocsConfig, ExposurePolicy, GeneratedApi, GeneratedOptions,
         OpenApiContact, OpenApiLicense, OpenApiSecurityScheme,

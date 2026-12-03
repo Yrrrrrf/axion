@@ -6,7 +6,7 @@ pub(crate) mod catalog;
 use async_trait::async_trait;
 use axion_db::{
     contract::{Operation, Relationship, Resource, Routine, SchemaGraph, Traverse},
-    driver::Driver,
+    driver::{Driver, PoolConfig},
     engine::{
         BackendAdapter, BackendResult, BackendTransaction, Engine, EngineError, ExecutionContext,
     },
@@ -18,7 +18,6 @@ use std::{
     any::Any,
     collections::HashMap,
     sync::{Arc, RwLock},
-    time::Duration,
 };
 
 pub(crate) type CastMap = HashMap<String, (String, char)>;
@@ -199,47 +198,18 @@ impl PostgresAdapter {
 /// (typically `16..=64` on local/VPC deployments) so requests do not queue on `pool.acquire()`.
 #[derive(Debug, Clone, Default)]
 pub struct PostgresDriver {
-    max_connections: Option<u32>,
-    min_connections: Option<u32>,
-    acquire_timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-    max_lifetime: Option<Duration>,
-    test_before_acquire: Option<bool>,
+    pool: PoolConfig,
 }
 
 impl PostgresDriver {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn max_connections(mut self, max: u32) -> Self {
-        self.max_connections = Some(max);
-        self
-    }
-    pub fn min_connections(mut self, min: u32) -> Self {
-        self.min_connections = Some(min);
-        self
-    }
-    pub fn acquire_timeout(mut self, timeout: Duration) -> Self {
-        self.acquire_timeout = Some(timeout);
-        self
-    }
-    pub fn idle_timeout(mut self, timeout: Duration) -> Self {
-        self.idle_timeout = Some(timeout);
-        self
-    }
-    pub fn max_lifetime(mut self, lifetime: Duration) -> Self {
-        self.max_lifetime = Some(lifetime);
-        self
-    }
-    /// Control `sqlx`'s pre-acquire connection ping (defaults to `true`).
-    ///
-    /// Setting this to `false` eliminates 1 ping round-trip per `pool.acquire()` on healthy
-    /// local/VPC pools, at the cost of surfacing stale closed connections on first query.
-    pub fn test_before_acquire(mut self, enabled: bool) -> Self {
-        self.test_before_acquire = Some(enabled);
-        self
-    }
 }
+
+// `test_before_acquire(false)` saves one ping round-trip per `pool.acquire()` on healthy
+// local/VPC pools, at the cost of surfacing stale closed connections on first query.
+axion_db::impl_pool_config_builders!(PostgresDriver, pool);
 
 #[async_trait]
 impl Driver for PostgresDriver {
@@ -251,22 +221,22 @@ impl Driver for PostgresDriver {
     }
     async fn connect(&self, url: &str) -> Result<Arc<dyn BackendAdapter>, EngineError> {
         let mut opts = PgPoolOptions::new();
-        if let Some(max) = self.max_connections {
+        if let Some(max) = self.pool.max_connections {
             opts = opts.max_connections(max);
         }
-        if let Some(min) = self.min_connections {
+        if let Some(min) = self.pool.min_connections {
             opts = opts.min_connections(min);
         }
-        if let Some(timeout) = self.acquire_timeout {
+        if let Some(timeout) = self.pool.acquire_timeout {
             opts = opts.acquire_timeout(timeout);
         }
-        if let Some(timeout) = self.idle_timeout {
+        if let Some(timeout) = self.pool.idle_timeout {
             opts = opts.idle_timeout(timeout);
         }
-        if let Some(lifetime) = self.max_lifetime {
+        if let Some(lifetime) = self.pool.max_lifetime {
             opts = opts.max_lifetime(lifetime);
         }
-        if let Some(test) = self.test_before_acquire {
+        if let Some(test) = self.pool.test_before_acquire {
             opts = opts.test_before_acquire(test);
         }
         let pool = opts.connect(url).await.map_err(sqlx_err)?;
@@ -339,6 +309,13 @@ fn render_session_value(value: &Value) -> String {
 
 #[async_trait]
 impl BackendAdapter for PostgresAdapter {
+    fn pool_status(&self) -> Option<(u64, u64)> {
+        let total = u64::from(self.pool.size());
+        let idle = u64::try_from(self.pool.num_idle())
+            .unwrap_or(total)
+            .min(total);
+        Some((total - idle, idle))
+    }
     async fn discover(
         &self,
         namespaces: &[String],
@@ -469,6 +446,13 @@ impl BackendAdapter for PostgresAdapter {
 
 #[async_trait]
 impl BackendTransaction for PgUnit {
+    async fn lock(
+        &mut self,
+        r: &Resource,
+        identity: &[(String, Value)],
+    ) -> Result<(), EngineError> {
+        backend::lock(&mut self.tx, r, identity, &self.meta).await
+    }
     async fn execute(
         &mut self,
         r: &Resource,
@@ -531,6 +515,7 @@ impl BackendTransaction for PgUnit {
 mod tests {
     use super::*;
     use axion_db::contract::{Column, LogicalType};
+    use std::time::Duration;
 
     #[test]
     fn pool_timeout_maps_to_transient() {
@@ -547,12 +532,12 @@ mod tests {
             .idle_timeout(Duration::from_secs(60))
             .max_lifetime(Duration::from_secs(600))
             .test_before_acquire(false);
-        assert_eq!(driver.max_connections, Some(32));
-        assert_eq!(driver.min_connections, Some(4));
-        assert_eq!(driver.acquire_timeout, Some(Duration::from_secs(5)));
-        assert_eq!(driver.idle_timeout, Some(Duration::from_secs(60)));
-        assert_eq!(driver.max_lifetime, Some(Duration::from_secs(600)));
-        assert_eq!(driver.test_before_acquire, Some(false));
+        assert_eq!(driver.pool.max_connections, Some(32));
+        assert_eq!(driver.pool.min_connections, Some(4));
+        assert_eq!(driver.pool.acquire_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(driver.pool.idle_timeout, Some(Duration::from_secs(60)));
+        assert_eq!(driver.pool.max_lifetime, Some(Duration::from_secs(600)));
+        assert_eq!(driver.pool.test_before_acquire, Some(false));
     }
 
     #[test]

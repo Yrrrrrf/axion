@@ -568,3 +568,44 @@ export const explicitUndefined: BillingInvoiceUpdate = { note: undefined };
         String::from_utf8_lossy(&output.stderr),
     );
 }
+
+#[test]
+fn typescript_client_binds_supported_operations_and_passes_strict_tsc() {
+    let graph = billing_invoice_graph();
+    let client = generate(&graph, Target::TypeScriptClient).unwrap();
+    assert!(client.contains("export function createAxionClient"));
+    assert!(client.contains(r#"axionList<BillingInvoiceRow>(http, "/billing/invoice")"#));
+
+    if Command::new("tsc").arg("--version").output().is_err() {
+        return;
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("axion_client_tsc_{nonce}"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("axion-client.ts"), &client).unwrap();
+    let output = Command::new("tsc")
+        .args([
+            "--noEmit",
+            "--strict",
+            "--exactOptionalPropertyTypes",
+            "--noUnusedLocals",
+            "--noUnusedParameters",
+            "--target",
+            "es2022",
+            "--lib",
+            "es2022,dom,dom.iterable",
+            "axion-client.ts",
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

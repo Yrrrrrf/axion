@@ -22,14 +22,14 @@ use surrealdb::{
 
 use axion_db::{
     contract::{Operation, Relationship, Resource, SchemaGraph, Traverse},
-    driver::Driver,
+    driver::{Driver, FlatReadPlan},
     engine::{
         BackendAdapter, BackendResult, BackendTransaction, Engine, EngineError, ExecutionContext,
     },
 };
 
 use self::query::{
-    QueryRunner, execute_operation, execute_traverse, execute_traverse_batch,
+    QueryRunner, execute_operation, execute_read_raw, execute_traverse, execute_traverse_batch,
     json_to_surreal_untyped, parse_record_id, surreal_value_to_json,
 };
 
@@ -75,12 +75,15 @@ impl Driver for SurrealDriver {
         } else {
             DEFAULT_POOL_SIZE
         };
-        let mut clients = Vec::with_capacity(pool_size);
-        for _ in 0..pool_size {
-            let db = surrealdb::engine::any::connect(&endpoint)
+        let endpoint = &endpoint;
+        let credentials = &credentials;
+        let namespace = &self.namespace;
+        let database = &self.database;
+        let clients = futures::future::try_join_all((0..pool_size).map(|_| async move {
+            let db = surrealdb::engine::any::connect(endpoint)
                 .await
                 .map_err(map_surreal_error)?;
-            if let Some((ref username, ref password)) = credentials {
+            if let Some((username, password)) = credentials {
                 db.signin(surrealdb::opt::auth::Root {
                     username: username.clone(),
                     password: password.clone(),
@@ -88,12 +91,13 @@ impl Driver for SurrealDriver {
                 .await
                 .map_err(map_surreal_error)?;
             }
-            db.use_ns(&self.namespace)
-                .use_db(&self.database)
+            db.use_ns(namespace)
+                .use_db(database)
                 .await
                 .map_err(map_surreal_error)?;
-            clients.push(db);
-        }
+            Ok::<_, EngineError>(db)
+        }))
+        .await?;
         Ok(Arc::new(SurrealAdapter::with_pool(
             clients,
             self.namespace.clone(),
@@ -369,6 +373,30 @@ impl BackendAdapter for SurrealAdapter {
             return None;
         }
         let runner = QueryRunner::Client(self.next_client());
+        Some(execute_operation(&runner, resource, operation).await)
+    }
+
+    async fn execute_direct_raw(
+        &self,
+        resource: &Resource,
+        operation: &Operation,
+        ctx: &ExecutionContext,
+    ) -> Option<Result<BackendResult, EngineError>> {
+        if operation.kind != "read"
+            || ctx.namespace.is_some()
+            || ctx.database.is_some()
+            || ctx.token.is_some()
+            || !ctx.session.is_empty()
+        {
+            return None;
+        }
+        let runner = QueryRunner::Client(self.next_client());
+        if let Some(plan) = FlatReadPlan::try_new(resource, operation, ctx, true) {
+            return Some(match plan {
+                Ok(_) => execute_read_raw(&runner, resource, operation).await,
+                Err(err) => Err(err),
+            });
+        }
         Some(execute_operation(&runner, resource, operation).await)
     }
 

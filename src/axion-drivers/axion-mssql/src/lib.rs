@@ -10,7 +10,7 @@ pub(crate) mod catalog;
 use async_trait::async_trait;
 use axion_db::{
     contract::{Operation, Relationship, Resource, SchemaGraph, Traverse},
-    driver::Driver,
+    driver::{Driver, FlatReadPlan, PoolConfig},
     engine::{
         BackendAdapter, BackendResult, BackendTransaction, Engine, EngineError, ExecutionContext,
     },
@@ -18,7 +18,7 @@ use axion_db::{
 use bb8::{Pool, PooledConnection};
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
-use std::{any::Any, sync::Arc, time::Duration};
+use std::{any::Any, sync::Arc};
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Query};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -167,56 +167,35 @@ impl bb8::ManageConnection for MssqlConnectionManager {
 /// Pluggable [`Driver`] factory for Microsoft SQL Server (`mssql://`, `sqlserver://`, or ADO.NET).
 #[derive(Debug, Clone, Default)]
 pub struct MssqlDriver {
-    max_connections: Option<u32>,
-    min_connections: Option<u32>,
-    acquire_timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-    max_lifetime: Option<Duration>,
+    pool: PoolConfig,
 }
+
+axion_db::impl_pool_config_builders!(MssqlDriver, pool);
 
 impl MssqlDriver {
     pub fn new() -> Self {
         Self::default()
-    }
-    pub fn max_connections(mut self, max: u32) -> Self {
-        self.max_connections = Some(max);
-        self
-    }
-    pub fn min_connections(mut self, min: u32) -> Self {
-        self.min_connections = Some(min);
-        self
-    }
-    pub fn acquire_timeout(mut self, timeout: Duration) -> Self {
-        self.acquire_timeout = Some(timeout);
-        self
-    }
-    pub fn idle_timeout(mut self, timeout: Duration) -> Self {
-        self.idle_timeout = Some(timeout);
-        self
-    }
-    pub fn max_lifetime(mut self, lifetime: Duration) -> Self {
-        self.max_lifetime = Some(lifetime);
-        self
     }
 
     /// Build a configured [`MssqlPool`] from a URL or ADO.NET connection string.
     pub async fn connect_pool(&self, url: &str) -> Result<MssqlPool, EngineError> {
         let config = parse_config(url)?;
         let manager = MssqlConnectionManager::new(config);
-        let mut builder = Pool::builder();
-        if let Some(max) = self.max_connections {
-            builder = builder.max_size(max);
-        }
-        // Default to 1 warm connection at startup (bb8 otherwise eagerly opens `max_size`
-        // full TLS + TDS handshakes synchronously before `connect_pool()` returns).
-        builder = builder.min_idle(Some(self.min_connections.unwrap_or(1)));
-        if let Some(timeout) = self.acquire_timeout {
+        let mut builder = Pool::builder()
+            .max_size(self.pool.max_connections.unwrap_or(16))
+            // Default to 1 warm connection at startup (bb8 otherwise eagerly opens `max_size`
+            // full TLS + TDS handshakes synchronously before `connect_pool()` returns).
+            .min_idle(Some(self.pool.min_connections.unwrap_or(1)))
+            // Skip per-checkout `SELECT 1` health pings unless explicitly opted in; broken
+            // connections are caught by `has_broken` (`dirty`) or retried on transient TDS error.
+            .test_on_check_out(self.pool.test_before_acquire.unwrap_or(false));
+        if let Some(timeout) = self.pool.acquire_timeout {
             builder = builder.connection_timeout(timeout);
         }
-        if let Some(timeout) = self.idle_timeout {
+        if let Some(timeout) = self.pool.idle_timeout {
             builder = builder.idle_timeout(Some(timeout));
         }
-        if let Some(lifetime) = self.max_lifetime {
+        if let Some(lifetime) = self.pool.max_lifetime {
             builder = builder.max_lifetime(Some(lifetime));
         }
         builder.build(manager).await.map_err(tiberius_err)
@@ -300,6 +279,11 @@ impl MssqlUnit {
 
 #[async_trait]
 impl BackendAdapter for MssqlAdapter {
+    fn pool_status(&self) -> Option<(u64, u64)> {
+        let state = self.pool.state();
+        let idle = u64::from(state.idle_connections.min(state.connections));
+        Some((u64::from(state.connections) - idle, idle))
+    }
     async fn discover(
         &self,
         namespaces: &[String],
@@ -369,6 +353,28 @@ impl BackendAdapter for MssqlAdapter {
         Some(backend::execute(&mut conn.client, resource, operation).await)
     }
 
+    async fn execute_direct_raw(
+        &self,
+        resource: &Resource,
+        operation: &Operation,
+        ctx: &ExecutionContext,
+    ) -> Option<Result<BackendResult, EngineError>> {
+        if operation.kind != "read" || !ctx.session.is_empty() {
+            return None;
+        }
+        let mut conn = match self.pool.get().await {
+            Ok(conn) => conn,
+            Err(err) => return Some(Err(pool_err(err))),
+        };
+        if let Some(plan) = FlatReadPlan::try_new(resource, operation, ctx, false) {
+            return Some(match plan {
+                Ok(_) => backend::execute_read_raw(&mut conn.client, resource, operation).await,
+                Err(err) => Err(err),
+            });
+        }
+        Some(backend::execute(&mut conn.client, resource, operation).await)
+    }
+
     async fn exec_raw(&self, query: &str, _params: Value) -> Result<Value, EngineError> {
         let mut conn = self.pool.get().await.map_err(pool_err)?;
         let rows_affected = Query::new(query)
@@ -400,6 +406,13 @@ impl BackendAdapter for MssqlAdapter {
 
 #[async_trait]
 impl BackendTransaction for MssqlUnit {
+    async fn lock(
+        &mut self,
+        resource: &Resource,
+        identity: &[(String, Value)],
+    ) -> Result<(), EngineError> {
+        backend::lock(&mut self.conn.client, resource, identity).await
+    }
     async fn execute(
         &mut self,
         resource: &Resource,
@@ -422,6 +435,27 @@ impl BackendTransaction for MssqlUnit {
             target,
             backing,
             relationship,
+            operation,
+        )
+        .await
+    }
+
+    async fn traverse_batch(
+        &mut self,
+        source: &Resource,
+        target: &Resource,
+        backing: Option<&Resource>,
+        relationship: &Relationship,
+        parent_keys: &[Vec<(String, Value)>],
+        operation: &Traverse,
+    ) -> Result<Option<Vec<Vec<Value>>>, EngineError> {
+        backend::traverse_batch(
+            &mut self.conn.client,
+            source,
+            target,
+            backing,
+            relationship,
+            parent_keys,
             operation,
         )
         .await
@@ -493,17 +527,18 @@ mod tests {
 
     #[test]
     fn mssql_driver_builder_sets_pool_options() {
+        use std::time::Duration;
         let driver = MssqlDriver::new()
             .max_connections(20)
             .min_connections(2)
             .acquire_timeout(Duration::from_secs(5))
             .idle_timeout(Duration::from_secs(120))
             .max_lifetime(Duration::from_secs(600));
-        assert_eq!(driver.max_connections, Some(20));
-        assert_eq!(driver.min_connections, Some(2));
-        assert_eq!(driver.acquire_timeout, Some(Duration::from_secs(5)));
-        assert_eq!(driver.idle_timeout, Some(Duration::from_secs(120)));
-        assert_eq!(driver.max_lifetime, Some(Duration::from_secs(600)));
+        assert_eq!(driver.pool.max_connections, Some(20));
+        assert_eq!(driver.pool.min_connections, Some(2));
+        assert_eq!(driver.pool.acquire_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(driver.pool.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(driver.pool.max_lifetime, Some(Duration::from_secs(600)));
         assert_eq!(driver.name(), "mssql");
         assert_eq!(driver.schemes(), &["mssql", "sqlserver"]);
     }

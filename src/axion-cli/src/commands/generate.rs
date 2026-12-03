@@ -89,8 +89,9 @@ pub fn run(args: GenerateArgs) -> Result<(), CliError> {
 fn parse_target(raw: &str) -> Result<Target, CliError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "typescript" | "ts" => Ok(Target::TypeScript),
+        "client" | "ts-client" => Ok(Target::TypeScriptClient),
         other => Err(CliError::usage(format!(
-            "unsupported target `{other}` (supported targets: typescript)"
+            "unsupported target `{other}` (supported targets: typescript, client)"
         ))),
     }
 }

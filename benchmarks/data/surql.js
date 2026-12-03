@@ -5,65 +5,65 @@ window.AXION_BENCH.register({
   "driver": "axion-surrealql",
   "color": "#facc15",
   "isRef": false,
-  "bootMs": 491,
-  "rssWarmupMib": 53.6,
-  "rssPeakMib": 54.2,
+  "bootMs": 125,
+  "rssWarmupMib": 78.6,
+  "rssPeakMib": 78.6,
   "staticRps": {
     "ping": {
-      "rps": 255922.0,
+      "rps": 251951.0,
       "p50": 0.05,
-      "p99": 0.2
+      "p99": 0.19
     },
     "openapi": {
-      "rps": 60119.0,
-      "p50": 0.23,
-      "p99": 0.91
+      "rps": 65809.0,
+      "p50": 0.21,
+      "p99": 0.67
     },
     "schemas": {
-      "rps": 78673.0,
+      "rps": 81444.0,
       "p50": 0.17,
-      "p99": 0.66
+      "p99": 0.56
     }
   },
   "workloads": {
     "pk_lookup": {
-      "rps": 13679.0,
-      "p50": 1.12,
-      "p99": 2.64
+      "rps": 13754.0,
+      "p50": 1.13,
+      "p99": 2.33
     },
     "room_full": {
-      "rps": 7051.0,
-      "p50": 2.1,
-      "p99": 4.54,
+      "rps": 7966.0,
+      "p50": 1.88,
+      "p99": 3.8,
       "kb": 28.2
     },
     "room_proj": {
-      "rps": 7127.0,
-      "p50": 2.07,
-      "p99": 4.32,
+      "rps": 8837.0,
+      "p50": 1.72,
+      "p99": 3.37,
       "kb": 13.8
     },
     "course_decimal": {
-      "rps": 6686.0,
-      "p50": 2.23,
-      "p99": 4.4
+      "rps": 7931.0,
+      "p50": 1.9,
+      "p99": 3.79
     },
     "expand_d1": {
-      "rps": 2824.0,
-      "p50": 5.56,
+      "rps": 2821.0,
+      "p50": 5.6,
       "p99": 8.97
     },
     "expand_d2": {
-      "rps": 1100.0,
-      "p50": 14.36,
-      "p99": 19.07
+      "rps": 1365.0,
+      "p50": 11.48,
+      "p99": 15.9
     },
     "view_current": null,
     "routine_credits": null,
     "refresh_load": {
-      "rps": 6901.0,
-      "p50": 2.15,
-      "p99": 4.38,
+      "rps": 7878.0,
+      "p50": 1.9,
+      "p99": 3.81,
       "errs": 0
     }
   }

@@ -625,6 +625,10 @@ pub struct Capabilities {
     pub projection: bool,
     pub expansion: bool,
     pub unset_fields: bool,
+    /// Logical kinds this backend can use as keyset-pagination sort keys: it returns their
+    /// values exactly as it compares them. Empty when keyset pagination is unsupported.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keyset_types: Vec<String>,
 }
 impl Default for Capabilities {
     fn default() -> Self {
@@ -638,6 +642,7 @@ impl Default for Capabilities {
             projection: false,
             expansion: false,
             unset_fields: false,
+            keyset_types: vec![],
         }
     }
 }
@@ -864,6 +869,10 @@ pub struct QuerySpec {
     pub projection: Vec<Vec<String>>,
     pub expand: Vec<Expand>,
     pub result: ResultSpec,
+    /// Keyset cursor: one value per `sort` entry, taken from the last row already seen.
+    /// Only rows strictly after it are returned. Empty means start from the beginning.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<Value>,
 }
 impl Default for QuerySpec {
     fn default() -> Self {
@@ -875,6 +884,7 @@ impl Default for QuerySpec {
             projection: vec![],
             expand: vec![],
             result: Default::default(),
+            after: vec![],
         }
     }
 }
@@ -897,6 +907,30 @@ impl QuerySpec {
     pub fn offset(mut self, offset: u64) -> Self {
         self.offset = offset;
         self
+    }
+    /// The condition "strictly after the `after` cursor in `sort` order", as alternatives of
+    /// conjunctions: a row matches if every filter of any one group holds. For sort keys
+    /// `a, b` this is `a > x OR (a = x AND b > y)`. Empty when there is no cursor.
+    ///
+    /// Drivers that declare [`Capabilities::keyset_types`] must apply it to collection reads.
+    pub fn keyset(&self) -> Vec<Vec<Filter>> {
+        let filter = |sort: &Sort, operator: &str, value: &Value| Filter {
+            field: sort.field.clone(),
+            operator: operator.into(),
+            value: value.clone(),
+        };
+        let keys: Vec<_> = self.sort.iter().zip(&self.after).collect();
+        (0..keys.len())
+            .map(|last| {
+                let (sort, value) = keys[last];
+                let beyond = if sort.descending { "lt" } else { "gt" };
+                keys[..last]
+                    .iter()
+                    .map(|(sort, value)| filter(sort, "eq", value))
+                    .chain([filter(sort, beyond, value)])
+                    .collect()
+            })
+            .collect()
     }
     pub fn validate(&self) -> Result<(), ContractError> {
         self.validate_at(0)

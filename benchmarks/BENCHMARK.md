@@ -14,7 +14,7 @@ Record these values for every published run:
 | --- | --- |
 | CPU / RAM / OS | AMD Ryzen 9 7940HS (16 threads) · 30 GiB RAM · Linux 7.4.0-rc4 |
 | Rust toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
-| Axion git SHA & profile | `83e1276` · `cargo build --release -p axion-cli --all-features` |
+| Axion git SHA & profile | tree committed on top of `1853dbb` · `cargo build --release -p axion-cli --all-features` |
 | `ahub-test-server` baseline | 40 tables, 20 views, seeded counts `[144, 123, 25, 141, 25, 9, 65, 361]` |
 | Server logging | `RUST_LOG=error` (access logs off) |
 | Load generator | `oha 1.14.0 --latency-correction --no-tui` (`C = 16`, 2s warmup + 10s timed) |
@@ -148,34 +148,63 @@ oha -z 10s -c 16 --latency-correction --no-tui -m POST -H "content-type: applica
 
 | Workload | Metric | `pgsql` | `sqlserver` | `sqlite` | `turso` *(0.8.4)* | `surql` *(4.0.1 ws, pool=8)* | `prism-py` *(PG ref)* |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cold boot + 40-table discovery | `ms` | **67 ms** | 257 ms | 89 ms | 87 ms | 491 ms | 1,535 ms |
-| Resident memory (post-warmup / peak) | `MiB` | 66.5 / 76.2 | **33.9 / 33.9** | 80.2 / 84.0 | 73.0 / 76.6 | 53.6 / 54.2 | 119.1 MiB |
-| `GET /health/ping` | `req/s (p50 / p99)` | **260,593** (0.05 / 0.19 ms) | 248,983 (0.05 / 0.19 ms) | 249,037 (0.05 / 0.20 ms) | 255,872 (0.05 / 0.19 ms) | 255,922 (0.05 / 0.20 ms) | 6,892 |
-| `GET /openapi.json` | `req/s (p50 / p99)` | 39,264 (0.36 / 1.04 ms) | 52,883 (0.27 / 0.83 ms) | 49,015 (0.29 / 0.91 ms) | 49,787 (0.28 / 0.86 ms) | **60,119** (0.23 / 0.91 ms) | 417 |
-| `GET /dt/schemas` | `req/s (p50 / p99)` | 35,363 (0.41 / 1.12 ms) | 63,357 (0.22 / 0.70 ms) | 52,890 (0.27 / 0.87 ms) | 43,702 (0.29 / 1.46 ms) | **78,673** (0.17 / 0.66 ms) | 30.5 |
-| `GET /.../course/{id}` (UUID PK) | `req/s (p50 / p99)` | 19,319 (0.82 / 1.08 ms) | 19,908 (0.79 / 1.49 ms) | **86,117** (0.17 / 0.46 ms) | 49,566 (0.31 / 0.77 ms) | 13,679 (1.12 / 2.64 ms) | — |
-| `GET /.../room?limit=144` (full) | `req/s (p50 / p99) · KB` | 15,679 (1.00 / 1.42 ms) · 22.1 KB | 8,929 (1.72 / 3.45 ms) · 21.7 KB | 3,002 (5.26 / 7.87 ms) · 21.7 KB | **21,515** (0.65 / 1.87 ms) · 21.7 KB | 7,051 (2.10 / 4.54 ms) · 28.2 KB | — |
-| `POST /.../room/$prism/query` (3 cols) | `req/s (p50 / p99) · KB` | 19,809 (0.80 / 1.10 ms) · 11.2 KB | 8,593 (1.79 / 3.69 ms) · 10.8 KB | 3,103 (5.17 / 7.10 ms) · 10.8 KB | **20,570** (0.68 / 1.94 ms) · 10.8 KB | 7,127 (2.07 / 4.32 ms) · 13.8 KB | — |
-| `GET /.../course?limit=123` (decimal) | `req/s (p50 / p99)` | 6,496 (2.39 / 3.85 ms) | 6,217 (2.47 / 5.14 ms) | 2,681 (5.99 / 7.80 ms) | **18,637** (0.75 / 2.15 ms) | 6,686 (2.23 / 4.40 ms) | 322 |
-| `POST /.../building/$prism/query` (expand d1) | `req/s (p50 / p99)` | 5,567 (2.81 / 4.19 ms) | 2,180 (6.96 / 15.52 ms) | 4,029 (3.99 / 5.04 ms) | **9,044** (1.62 / 3.67 ms) | 2,824 (5.56 / 8.97 ms) | — |
-| `POST /.../program/$prism/query` (expand d2) | `req/s (p50 / p99)` | 48 (430.9 / 480.2 ms) | *hit `max_queries=100`* | *hit `max_queries=100`* | *hit `max_queries=100`* | **1,100** (14.4 / 19.1 ms) | — |
-| `GET /.../current_term_courses` (view) | `req/s (p50 / p99)` | 25,503 (0.62 / 0.83 ms) | 14,909 (1.02 / 2.29 ms) | **46,421** (0.33 / 0.56 ms) | 38,689 (0.37 / 1.06 ms) | note *(5)* | — |
-| `POST /academic/fn/calculate_program_credits` | `req/s (p50 / p99)` | **13,509** (1.18 / 1.58 ms) | N/A | N/A | N/A | N/A | — |
-| Refresh under traffic (`clear-cache` × 2) | `req/s · p99 · http_errs` | 15,648 · 1.50 ms · **0** | 8,871 · 3.57 ms · **0** | 3,037 · 7.00 ms · **0** | **21,283** · 1.89 ms · **0** | 6,901 · 4.38 ms · **0** | N/A |
+| Cold boot + 40-table discovery | `ms` | 83 ms | 278 ms | 82 ms | **72 ms** | 125 ms | 1,535 ms |
+| Resident memory (post-warmup / peak) | `MiB` | 70.5 / 79.6 | **77.1 / 78.5** | 99.3 / 99.3 | 91.9 / 93.3 | 78.6 / 78.6 | 119.1 MiB |
+| `GET /health/ping` | `req/s (p50 / p99)` | **267,849** (0.05 / 0.19 ms) | 242,481 (0.06 / 0.20 ms) | 248,933 (0.05 / 0.19 ms) | 246,922 (0.05 / 0.19 ms) | 251,951 (0.05 / 0.19 ms) | 6,892 |
+| `GET /openapi.json` | `req/s (p50 / p99)` | 39,436 (0.36 / 1.05 ms) | 52,463 (0.27 / 0.81 ms) | 49,109 (0.29 / 0.85 ms) | 48,947 (0.29 / 0.87 ms) | **65,809** (0.21 / 0.67 ms) | 417 |
+| `GET /dt/schemas` | `req/s (p50 / p99)` | 35,468 (0.40 / 1.14 ms) | 62,750 (0.22 / 0.71 ms) | 54,038 (0.26 / 0.80 ms) | 55,113 (0.26 / 0.77 ms) | **81,444** (0.17 / 0.56 ms) | 30.5 |
+| `GET /.../course/{id}` (UUID PK) | `req/s (p50 / p99)` | 19,703 (0.80 / 1.06 ms) | 36,764 (0.41 / 0.80 ms) | **99,775** (0.14 / 0.41 ms) | 49,185 (0.32 / 0.76 ms) | 13,754 (1.13 / 2.33 ms) | — |
+| `GET /.../room?limit=144` (full) | `req/s (p50 / p99) · KB` | 15,209 (1.02 / 1.52 ms) · 22.1 KB | 16,907 (0.90 / 1.78 ms) · 21.7 KB | 19,564 (0.80 / 1.23 ms) · 21.7 KB | **23,780** (0.59 / 1.73 ms) · 21.7 KB | 7,966 (1.88 / 3.80 ms) · 28.2 KB | — |
+| `POST /.../room/$prism/query` (3 cols) | `req/s (p50 / p99) · KB` | 19,754 (0.79 / 1.14 ms) · 11.2 KB | 20,315 (0.74 / 1.48 ms) · 10.8 KB | **57,558** (0.26 / 0.57 ms) · 10.8 KB | 31,691 (0.44 / 1.31 ms) · 10.8 KB | 8,837 (1.72 / 3.37 ms) · 13.8 KB | — |
+| `GET /.../course?limit=123` (decimal) | `req/s (p50 / p99)` | 5,546 (2.17 / 4.17 ms) | 10,454 (1.44 / 2.93 ms) | 11,394 (1.39 / 1.88 ms) | **20,972** (0.67 / 1.95 ms) | 7,931 (1.90 / 3.79 ms) | 322 |
+| `POST /.../building/$prism/query` (expand d1) | `req/s (p50 / p99)` | 6,065 (2.60 / 3.62 ms) | 7,270 (2.12 / 3.52 ms) | 4,259 (3.74 / 4.85 ms) | **10,106** (1.43 / 3.52 ms) | 2,821 (5.60 / 8.97 ms) | — |
+| `POST /.../program/$prism/query` (expand d2) | `req/s (p50 / p99)` | 905 (17.11 / 22.63 ms) | 1,295 (12.30 / 20.93 ms) | 603 (26.08 / 33.42 ms) | **3,336** (4.62 / 8.50 ms) | 1,365 (11.48 / 15.90 ms) | — |
+| `GET /.../current_term_courses` (view) | `req/s (p50 / p99)` | 25,832 (0.61 / 0.79 ms) | 29,381 (0.51 / 0.96 ms) | **73,042** (0.20 / 0.49 ms) | 39,670 (0.36 / 1.05 ms) | note *(5)* | — |
+| `POST /academic/fn/calculate_program_credits` | `req/s (p50 / p99)` | **13,591** (1.17 / 1.54 ms) | N/A | N/A | N/A | N/A | — |
+| Refresh under traffic (`clear-cache` × 2) | `req/s · p99 · http_errs` | 15,452 · 1.45 ms · **0** | 16,605 · 1.85 ms · **0** | 18,663 · 1.28 ms · **0** | **23,268** · 1.71 ms · **0** | 7,878 · 3.81 ms · **0** | N/A |
 
 *Note: All numeric cells above completed with `0` HTTP `4xx`/`5xx` errors (`100% 200 OK`).*
 
+*All five engine columns were measured in one idle-machine run on 2026-12-02 (`bench <engine> --skip-hurl`); the Stage 1 Hurl table above was not re-run. The `prism-py` column is from an earlier run.*
+
 ---
 
-## 6. Key Findings & `v0.0.6` Optimization Targets
+## 6. Key Findings & Next Targets
 
-- **Massive leap over `prism-py` on the same 40-table PostgreSQL database:** Cold boot is **22.9× faster** (67 ms vs 1,535 ms), RSS is **44% lower** (66.5 MiB vs 119.1 MiB), `/health/ping` is **37.8× faster** (260k req/s), `/openapi.json` is **94× faster** (39k req/s), `/dt/schemas` is **1,159× faster** (35k req/s), and 123-row decimal reads are **20.2× faster** (6,496 vs 322 req/s).
-- **Turso 0.8.4 is a monster on multi-row embedded reads:** Upgraded to `turso 0.8.4` with `.experimental_generated_columns(true)`, Turso hit **21,515 req/s** on 144-row pages (**7.2× faster than SQLite**, **1.37× faster than PostgreSQL**), **18,637 req/s** on 123-row course pages, and **9,044 req/s** on depth-1 expansions (**fastest of all 5 engines**), while SQLite still leads single-PK point lookups (**86,117 req/s**) and 9-row views (**46,421 req/s**).
-- **SQL Server (`axion-mssql`) parity & efficiency:** Matches PostgreSQL on single-PK lookups (**19,200 req/s**) and 123-row decimal pages (**6,217 req/s**) with the lowest RSS (**57.6 MiB**), and passes full CRUD lifecycle (`04_crud_lifecycle.hurl`) even on tables with enabled DML triggers via trigger-safe `@__axion_pk` table-variable `OUTPUT ... INTO` + two-step transactional `UPDATE`.
-- **SurrealDB (`axion-surrealql`, `4.0.1` over WebSocket, `pool=8` + `traverse_batch`):** Adding an 8-connection round-robin pool and batched `WHERE fk INSIDE $src_ids` traversal doubled flat-read throughput (**3,122 → 6,537 req/s** on 144 rooms, **3,456 → 5,961 req/s** on 123 courses — nearly matching PostgreSQL and SQL Server!), boosted `expand d1` by **5.7×** (`36 → 205 req/s`, p50 `449.6 → 73.2 ms`), and made `expand d2` hit **205 req/s** (**4.3× faster than PostgreSQL's 48 req/s** with `0` errors).
-- **Projection pushdown savings:** Projecting `["id", "name", "capacity"]` on 144 rooms cut wire payload by **~50%** across all 5 engines and boosted PostgreSQL throughput by **+26.3%** (`15,679 → 19,809 req/s`, p99 `1.42 ms → 1.10 ms`).
-- **Atomic cache refresh under load:** Firing `POST /health/clear-cache` twice during saturated `C = 16` traffic produced **0 failed requests** across all 5 engines.
-- **Concrete `v0.0.6` priorities:**
-  1. **Engine & drivers**: Full-frontier BFS batching across depth ≥ 2 (lifting PG depth-2 from 48 req/s) and `traverse_batch` for SQLite, Turso, MSSQL, and SurrealQL (which currently runs at 36 req/s on depth-1 due to sequential per-parent WS round-trips).
-  2. **`axion-surrealql`**: Surface `DEFINE TABLE ... AS SELECT` views in discovery, unescape `table:key` path params on single-PK routes, and fix `SCHEMAFULL` `CREATE` with `DEFINE EVENT` triggers.
-  3. **Error mapping**: Map user-raised trigger exceptions (PG `P0001`, SQLite `SQLITE_ABORT`, T-SQL `THROW`) to `409 Conflict` / `400 Bad Request` where appropriate.
+### 6.1 Cross-engine (this run)
+- **Against `prism-py` on the same PostgreSQL database** (`prism-py` numbers from an earlier run): cold boot **18.5× faster** (83 ms vs 1,535 ms), warm RSS **41% lower** (70.5 vs 119.1 MiB), `/health/ping` **39× faster**, `/openapi.json` **95× faster**, `/dt/schemas` **1,163× faster**, 123-row decimal reads **17× faster** (5,546 vs 322 req/s).
+- **Turso** leads multi-row reads: 144-row pages 23,780 req/s (1.22× SQLite, 1.56× PostgreSQL), decimal pages 20,972, `expand d1` 10,106, `expand d2` 3,336.
+- **SQLite** leads point lookups (99,775), 3-column projections (57,558) and views (73,042).
+- **SQL Server** is about 1.9× PostgreSQL on point lookups (36,764 vs 19,703) and decimal pages (10,454 vs 5,546), and reaches 1,295 on `expand d2`.
+- **SurrealDB** reaches 13,754 on lookups, about 7,900 on full pages, 2,821 on `expand d1` and 1,365 on `expand d2`.
+- **Projection pushdown** halves the 144-room payload (22.1 → 11.2 KB on PostgreSQL) and raises its throughput 30% (15,209 → 19,754).
+- **Cache refresh under load:** 0 failed requests on all five engines.
+
+### 6.2 Old build (`1853dbb`) vs this tree
+Both builds run back to back on the same idle machine, one round each.
+
+| Engine · workload | `1853dbb` | this tree | change |
+| --- | ---: | ---: | ---: |
+| SQLite · 144-row page | 3,014 | 19,667 | 6.5× |
+| SQLite · 3-column projection | 2,988 | 58,634 | 19.6× |
+| SQLite · 123-row decimal page | 2,631 | 11,712 | 4.5× |
+| SQLite · view | 47,436 | 74,695 | +57% |
+| SQLite · point lookup | 89,673 | 101,072 | +13% |
+| Turso · 3-column projection | 20,967 | 32,404 | +55% |
+| Turso · `expand d1` | 9,248 | 10,462 | +13% |
+| PostgreSQL · `expand d2` | 818 | 920 | +12% |
+| PostgreSQL · `expand d1` | 5,787 | 6,196 | +7% |
+| SQLite · `expand d2` | fails (`max_queries=100`) | 603 *(full run)* | now works |
+| Turso · `expand d2` | fails (`max_queries=100`) | 3,336 *(full run)* | now works |
+
+- The large SQLite gains come from the raw-JSON read path (`json_group_array`).
+- No slowdown showed up except PostgreSQL refresh-under-load (16,680 → 15,475, −7%, one round). Static, lookup and page workloads on PostgreSQL stayed within −2% to +7%.
+- Peak RSS rose: SQLite 82 → 96 MiB, Turso 74 → 83 MiB, PostgreSQL 70.5 → 73.4 MiB.
+- Level-by-level batching in the engine predates this comparison for PostgreSQL: the 48 req/s once recorded for its `expand d2` came from an older build.
+- SQLite and Turso batch up to 449 distinct parents per level (900 bound parameters); beyond that they read per parent and can hit `max_queries`.
+
+### 6.3 Next targets
+1. **SurrealDB expansions:** the recorded native `/sql` comparison (`surreal-native-vs-axion.html`) is ahead on `expand d1` (5,202 vs 2,821) and `expand d2` (2,142 vs 1,365).
+2. **`axion-surrealql` parity:** surface `DEFINE TABLE ... AS SELECT` views, unescape `table:key` path params on single-PK routes, fix `SCHEMAFULL` `CREATE` with `DEFINE EVENT`.
+3. **Error mapping:** user-raised trigger exceptions (PG `P0001`, SQLite `SQLITE_ABORT`, T-SQL `THROW`) should map to `409` / `400`.
+4. **Confirm** the PostgreSQL refresh-under-load difference over several rounds.

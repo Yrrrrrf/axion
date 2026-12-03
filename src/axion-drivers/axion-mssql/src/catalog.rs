@@ -47,6 +47,7 @@ pub(crate) fn mssql_capabilities() -> Capabilities {
         projection: true,
         expansion: true,
         unset_fields: false,
+        keyset_types: names(&["integer", "string", "uuid", "decimal", "date"]),
     }
 }
 

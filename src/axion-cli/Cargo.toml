@@ -20,6 +20,8 @@ default = ["remote", "sqlite", "postgres"]
 remote = ["dep:reqwest", "dep:url"]
 serve = [
   "dep:axion",
+  "axion/compression",
+  "axion/metrics",
   "dep:serde",
   "dep:serde_json",
   "dep:toml",

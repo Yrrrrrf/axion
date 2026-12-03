@@ -5,7 +5,7 @@ mod discover;
 use async_trait::async_trait;
 use axion_db::{
     contract::{Filter, Operation, QuerySpec, Relationship, Resource, SchemaGraph, Traverse},
-    driver::Driver,
+    driver::{Driver, FlatReadPlan},
     engine::{
         BackendAdapter, BackendResult, BackendTransaction, Engine, EngineError, ExecutionContext,
     },
@@ -119,6 +119,28 @@ impl BackendAdapter for TursoAdapter {
         Some(read_rows(&conn, resource, operation).await)
     }
 
+    async fn execute_direct_raw(
+        &self,
+        resource: &Resource,
+        operation: &Operation,
+        ctx: &ExecutionContext,
+    ) -> Option<Result<BackendResult, EngineError>> {
+        if operation.kind != "read" {
+            return None;
+        }
+        let conn = match self.connect() {
+            Ok(conn) => conn,
+            Err(err) => return Some(Err(err)),
+        };
+        match FlatReadPlan::try_new(resource, operation, ctx, false) {
+            Some(Ok(plan)) if !plan.is_single && !plan.columns.is_empty() => {
+                Some(read_projected_raw(&conn, resource, operation).await)
+            }
+            Some(Err(err)) => Some(Err(err)),
+            _ => Some(read_rows(&conn, resource, operation).await),
+        }
+    }
+
     async fn exec_raw(&self, query: &str, params: Value) -> Result<Value, EngineError> {
         let conn = self.connect()?;
         let bound = json_to_params(params)?;
@@ -144,6 +166,22 @@ impl BackendAdapter for TursoAdapter {
 
 #[async_trait]
 impl BackendTransaction for TursoTransaction {
+    async fn lock(&mut self, r: &Resource, _: &[(String, Value)]) -> Result<(), EngineError> {
+        // A write matching no row takes the database write lock, so a concurrent writer
+        // cannot change the record between the following read and write.
+        let Some(key) = r.primary_key_columns.first() else {
+            return Err(EngineError::Unsupported(
+                "Resource has no primary key".into(),
+            ));
+        };
+        let sql = format!(
+            "UPDATE {} SET {key} = {key} WHERE 0",
+            table(r),
+            key = ident(key)
+        );
+        self.conn.execute(&sql, ()).await.map_err(map_error)?;
+        Ok(())
+    }
     async fn execute(
         &mut self,
         r: &Resource,
@@ -158,6 +196,7 @@ impl BackendTransaction for TursoTransaction {
                 .saturating_add(op.values.len())
                 .saturating_add(2),
             &[&op.query.filters],
+            MAX_STATEMENT_PARAMS,
         )?;
         let mut q = SqlBuilder::new(match op.kind.as_str() {
             "create" => format!("INSERT INTO {}", table(r)),
@@ -233,6 +272,7 @@ impl BackendTransaction for TursoTransaction {
         check_bind_count(
             op.identity.len().saturating_add(2),
             &[&op.query.filters, &op.edge_filters],
+            MAX_STATEMENT_PARAMS,
         )?;
         if !matches!(rel.kind.as_str(), "foreign_key" | "edge") {
             return Err(EngineError::Unsupported(
@@ -324,6 +364,41 @@ impl BackendTransaction for TursoTransaction {
             .collect()
     }
 
+    async fn traverse_batch(
+        &mut self,
+        source: &Resource,
+        target: &Resource,
+        backing: Option<&Resource>,
+        rel: &Relationship,
+        parent_keys: &[Vec<(String, Value)>],
+        op: &Traverse,
+    ) -> Result<Option<Vec<Vec<Value>>>, EngineError> {
+        if parent_keys.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let Some(q) = traverse_batch_query(source, target, backing, rel, parent_keys, op)? else {
+            return Ok(None);
+        };
+        let mut buckets: Vec<Vec<Value>> = parent_keys.iter().map(|_| Vec::new()).collect();
+        let (sql, params) = q.into_parts();
+        let (col_names, rows) = collect_rows(&self.conn, &sql, params).await?;
+        let parent_slot = col_names
+            .iter()
+            .position(|c| c == "__axion_parent_idx")
+            .ok_or_else(|| bad("Batched traversal lost its parent index"))?;
+        for row in &rows {
+            let bucket = match row.get(parent_slot) {
+                Some(TursoValue::Integer(i)) => {
+                    usize::try_from(*i).ok().and_then(|i| buckets.get_mut(i))
+                }
+                _ => None,
+            };
+            bucket
+                .ok_or_else(|| bad("Batched traversal parent index out of range"))?
+                .push(decode_row(target, &col_names, row, Some("b"))?);
+        }
+        Ok(Some(buckets))
+    }
     async fn commit(self: Box<Self>) -> Result<(), EngineError> {
         self.conn.execute("COMMIT", ()).await.map_err(map_error)?;
         Ok(())
@@ -333,6 +408,56 @@ impl BackendTransaction for TursoTransaction {
         self.conn.execute("ROLLBACK", ()).await.map_err(map_error)?;
         Ok(())
     }
+}
+
+async fn read_projected_raw(
+    conn: &Connection,
+    r: &Resource,
+    op: &Operation,
+) -> Result<BackendResult, EngineError> {
+    check_bind_count(
+        op.identity
+            .len()
+            .saturating_add(op.values.len())
+            .saturating_add(2),
+        &[&op.query.filters],
+        MAX_STATEMENT_PARAMS,
+    )?;
+    let mut projected_cols = Vec::with_capacity(op.query.projection.len());
+    for path in &op.query.projection {
+        let col = r
+            .column(&path[0])
+            .ok_or_else(|| bad("Unknown projection column"))?;
+        projected_cols.push(col);
+    }
+    let select_list = projected_cols
+        .iter()
+        .map(|c| ident(&c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut q = SqlBuilder::new(format!("SELECT {select_list} FROM {}", table(r)));
+    predicate(&mut q, r, &op.identity, &op.query.filters, "", " WHERE ")?;
+    seek(&mut q, r, op)?;
+    order(&mut q, r, None, &op.query, "");
+    page(&mut q, &op.query)?;
+    let (sql, params) = q.into_parts();
+    let (_, rows) = collect_rows(conn, &sql, params).await?;
+    let mut decoded = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut out = Map::with_capacity(projected_cols.len());
+        for (idx, col) in projected_cols.iter().enumerate() {
+            let val = row
+                .get(idx)
+                .map(|cell| decode_value(cell, &col.logical_type))
+                .transpose()?
+                .unwrap_or(Value::Null);
+            out.insert(col.name.clone(), val);
+        }
+        decoded.push(Value::Object(out));
+    }
+    let json_str = serde_json::to_string(&decoded)
+        .map_err(|_| EngineError::InvalidRecord("Failed to serialize projected rows".into()))?;
+    Ok(BackendResult::RawJson(json_str))
 }
 
 async fn read_rows(
@@ -346,9 +471,11 @@ async fn read_rows(
             .saturating_add(op.values.len())
             .saturating_add(2),
         &[&op.query.filters],
+        MAX_STATEMENT_PARAMS,
     )?;
     let mut q = SqlBuilder::new(format!("SELECT * FROM {}", table(r)));
     predicate(&mut q, r, &op.identity, &op.query.filters, "", " WHERE ")?;
+    seek(&mut q, r, op)?;
     order(&mut q, r, None, &op.query, "");
     page(&mut q, &op.query)?;
     let (sql, params) = q.into_parts();
@@ -448,6 +575,132 @@ impl SqlBuilder {
     }
 }
 
+/// Bind budget of one batched traversal; beyond it the engine falls back to per-parent reads.
+const MAX_SQLITE_PARAMS: usize = 900;
+
+/// One statement for the children of every parent: the parent keys become a `VALUES` CTE and
+/// `ROW_NUMBER()` applies the per-parent offset and limit. `None` when this shape is unsupported.
+fn traverse_batch_query(
+    source: &Resource,
+    target: &Resource,
+    backing: Option<&Resource>,
+    rel: &Relationship,
+    parent_keys: &[Vec<(String, Value)>],
+    op: &Traverse,
+) -> Result<Option<SqlBuilder>, EngineError> {
+    if rel.kind != "foreign_key" || backing.is_some() || op.with_edge || !op.edge_filters.is_empty()
+    {
+        return Ok(None);
+    }
+    let (from, to) = match op.direction.as_str() {
+        "out" => (&rel.source_fields, &rel.target_fields),
+        "in" => (&rel.target_fields, &rel.source_fields),
+        _ => return Err(bad("Invalid traversal direction")),
+    };
+    if from.is_empty()
+        || from.len() != to.len()
+        || from.iter().any(|f| source.column(f).is_none())
+        || to.iter().any(|f| target.column(f).is_none())
+    {
+        return Err(bad("Invalid relationship join fields"));
+    }
+    if source.primary_key_columns.is_empty() {
+        return Ok(None);
+    }
+    // Join keys that are part of the parent identity come straight from VALUES; otherwise
+    // the parent table is joined on its primary key to read them.
+    let direct = from.iter().all(|f| source.primary_key_columns.contains(f));
+    let keys: &[String] = if direct {
+        from
+    } else {
+        &source.primary_key_columns
+    };
+    let binds = parent_keys.len().saturating_mul(keys.len() + 1) + 2;
+    if check_bind_count(binds, &[&op.query.filters], MAX_SQLITE_PARAMS).is_err() {
+        return Ok(None);
+    }
+
+    let key_names = (0..keys.len())
+        .map(|i| format!("__axion_k{i}"))
+        .collect::<Vec<_>>();
+    let mut q = SqlBuilder::new("WITH __axion_parents(__axion_parent_idx,");
+    q.push(&key_names.join(",")).push(") AS (VALUES ");
+    for (index, identity) in parent_keys.iter().enumerate() {
+        axion_db::driver::complete_identity(source, identity)?;
+        q.push(if index == 0 { "(" } else { ",(" });
+        q.push_bind(TursoValue::Integer(
+            i64::try_from(index).map_err(|_| bad("Batch too large"))?,
+        ));
+        for key in keys {
+            let (_, value) = identity
+                .iter()
+                .find(|(name, _)| name == key)
+                .ok_or_else(|| bad("Complete identity required"))?;
+            q.push(",");
+            bind_value(&mut q, source, key, value)?;
+        }
+        q.push(")");
+    }
+
+    let columns = target
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("b.{} AS b{i}", ident(&c.name)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let order = order_keys(target, None, &op.query, "b");
+    let order = if order.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", order.join(","))
+    };
+    q.push(") SELECT * FROM (SELECT p.__axion_parent_idx AS __axion_parent_idx,")
+        .push(&columns)
+        .push(",ROW_NUMBER() OVER (PARTITION BY p.__axion_parent_idx")
+        .push(&order)
+        .push(") AS __axion_rn FROM __axion_parents p");
+    let on = |alias: &str, fields: &[String]| {
+        key_names
+            .iter()
+            .zip(fields)
+            .map(|(key, field)| format!("{alias}.{}=p.{key}", ident(field)))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    };
+    if direct {
+        q.push(" JOIN ")
+            .push(&table(target))
+            .push(" b ON ")
+            .push(&on("b", to));
+    } else {
+        let join = from
+            .iter()
+            .zip(to)
+            .map(|(a, b)| format!("a.{}=b.{}", ident(a), ident(b)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        q.push(" JOIN ")
+            .push(&table(source))
+            .push(" a ON ")
+            .push(&on("a", keys));
+        q.push(" JOIN ")
+            .push(&table(target))
+            .push(" b ON ")
+            .push(&join);
+    }
+    predicate(&mut q, target, &[], &op.query.filters, "b", " WHERE ")?;
+
+    let offset = i64::try_from(op.query.offset).map_err(|_| bad("Invalid offset"))?;
+    let limit = i64::try_from(op.query.limit).map_err(|_| bad("Invalid limit"))?;
+    q.push(") WHERE __axion_rn > ");
+    q.push_bind(TursoValue::Integer(offset));
+    q.push(" AND __axion_rn <= ");
+    q.push_bind(TursoValue::Integer(offset.saturating_add(limit)));
+    q.push(" ORDER BY __axion_parent_idx ASC, __axion_rn ASC");
+    Ok(Some(q))
+}
+
 pub(crate) fn bad(s: impl Into<String>) -> EngineError {
     EngineError::Invalid(s.into())
 }
@@ -469,6 +722,12 @@ fn field(alias: &str, name: &str) -> String {
 }
 
 fn order(q: &mut SqlBuilder, r: &Resource, b: Option<&Resource>, spec: &QuerySpec, alias: &str) {
+    let keys = order_keys(r, b, spec, alias);
+    if !keys.is_empty() {
+        q.push(" ORDER BY ").push(&keys.join(","));
+    }
+}
+fn order_keys(r: &Resource, b: Option<&Resource>, spec: &QuerySpec, alias: &str) -> Vec<String> {
     let mut keys = b
         .into_iter()
         .flat_map(|e| e.primary_key_columns.iter())
@@ -485,11 +744,8 @@ fn order(q: &mut SqlBuilder, r: &Resource, b: Option<&Resource>, spec: &QuerySpe
             )
         }));
     }
-    if !keys.is_empty() {
-        q.push(" ORDER BY ").push(&keys.join(","));
-    }
+    keys
 }
-
 fn page(q: &mut SqlBuilder, spec: &QuerySpec) -> Result<(), EngineError> {
     let limit = i64::try_from(spec.limit).map_err(|_| bad("Invalid limit"))?;
     let offset = i64::try_from(spec.offset).map_err(|_| bad("Invalid offset"))?;
@@ -500,7 +756,9 @@ fn page(q: &mut SqlBuilder, spec: &QuerySpec) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn check_bind_count(initial: usize, filters: &[&[Filter]]) -> Result<(), EngineError> {
+/// SQLite's default bound-parameter ceiling for one statement.
+const MAX_STATEMENT_PARAMS: usize = 32_766;
+fn check_bind_count(initial: usize, filters: &[&[Filter]], max: usize) -> Result<(), EngineError> {
     let count = filters
         .iter()
         .flat_map(|f| f.iter())
@@ -511,12 +769,28 @@ fn check_bind_count(initial: usize, filters: &[&[Filter]]) -> Result<(), EngineE
                 _ => 1,
             })
         });
-    if count > 32_766 {
+    if count > max {
         return Err(bad("Too many query arguments"));
     }
     Ok(())
 }
 
+/// Restrict a collection read to the rows after its keyset cursor.
+fn seek(q: &mut SqlBuilder, r: &Resource, op: &Operation) -> Result<(), EngineError> {
+    let groups = op.query.keyset();
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let filtered = !op.identity.is_empty() || !op.query.filters.is_empty();
+    q.push(if filtered { " AND (" } else { " WHERE (" });
+    for (i, group) in groups.iter().enumerate() {
+        q.push(if i == 0 { "(" } else { " OR (" });
+        predicate(q, r, &[], group, "", "")?;
+        q.push(")");
+    }
+    q.push(")");
+    Ok(())
+}
 fn predicate(
     q: &mut SqlBuilder,
     r: &Resource,
@@ -659,13 +933,53 @@ fn json_to_params(params: Value) -> Result<Params, EngineError> {
     }
 }
 
+fn decode_value(
+    raw: &TursoValue,
+    ty: &axion_db::contract::LogicalType,
+) -> Result<Value, EngineError> {
+    let k = ty.kind.as_str();
+    let v = match raw {
+        TursoValue::Null => Value::Null,
+        TursoValue::Integer(n) => {
+            if k == "boolean" {
+                json!(*n != 0)
+            } else if k == "decimal" {
+                Value::String(n.to_string())
+            } else {
+                json!(n)
+            }
+        }
+        TursoValue::Real(f) => {
+            if k == "decimal" {
+                json!(format!(
+                    "{:.*}",
+                    ty.scale.unwrap_or(10).clamp(0, 64) as usize,
+                    f
+                ))
+            } else {
+                json!(f)
+            }
+        }
+        TursoValue::Blob(bytes) => json!(URL_SAFE.encode(bytes)),
+        TursoValue::Text(s) => {
+            if k == "json" {
+                serde_json::from_str(s)
+                    .map_err(|_| EngineError::InvalidRecord("Invalid JSON value".into()))?
+            } else {
+                json!(s)
+            }
+        }
+    };
+    Ok(v)
+}
+
 fn decode_row(
     r: &Resource,
     col_names: &[String],
     row: &[TursoValue],
     alias: Option<&str>,
 ) -> Result<Value, EngineError> {
-    let mut out = Map::new();
+    let mut out = Map::with_capacity(r.columns.len());
     for (i, col) in r.columns.iter().enumerate() {
         let slot = alias.map(|a| format!("{a}{i}"));
         let target = slot.as_deref().unwrap_or(&col.name);
@@ -683,43 +997,7 @@ fn decode_row(
         let raw = row.get(idx).ok_or_else(|| {
             EngineError::InvalidRecord(format!("Row missing value at index {idx}"))
         })?;
-        let k = col.logical_type.kind.as_str();
-        let decimal = |f: f64| {
-            json!(format!(
-                "{:.*}",
-                col.logical_type.scale.unwrap_or(10).clamp(0, 64) as usize,
-                f
-            ))
-        };
-        let v = match raw {
-            TursoValue::Null => Value::Null,
-            TursoValue::Integer(n) => {
-                if k == "boolean" {
-                    json!(*n != 0)
-                } else if k == "decimal" {
-                    Value::String(n.to_string())
-                } else {
-                    json!(n)
-                }
-            }
-            TursoValue::Real(f) => {
-                if k == "decimal" {
-                    decimal(*f)
-                } else {
-                    json!(f)
-                }
-            }
-            TursoValue::Blob(bytes) => json!(URL_SAFE.encode(bytes)),
-            TursoValue::Text(s) => {
-                if k == "json" {
-                    serde_json::from_str(s)
-                        .map_err(|_| EngineError::InvalidRecord("Invalid JSON value".into()))?
-                } else {
-                    json!(s)
-                }
-            }
-        };
-        out.insert(col.name.clone(), v);
+        out.insert(col.name.clone(), decode_value(raw, &col.logical_type)?);
     }
     Ok(Value::Object(out))
 }
@@ -1299,5 +1577,127 @@ mod tests {
             map_error(turso::Error::Error("syntax error".into())),
             EngineError::Backend(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use axion_db::contract::Sort;
+
+    const SCHEMA: [&str; 4] = [
+        "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES authors(id), title TEXT NOT NULL)",
+        "INSERT INTO authors VALUES (1, 'a'), (2, 'b'), (3, 'none')",
+        "INSERT INTO books VALUES (1, 1, 'e'), (2, 1, 'd'), (3, 2, 'c'), (4, 1, 'b'), (5, 2, 'a'), (6, NULL, 'z')",
+    ];
+
+    fn request(relation: &Relationship, direction: &str, offset: u64, limit: u64) -> Traverse {
+        Traverse {
+            relationship: relation.id.clone(),
+            query: QuerySpec {
+                filters: vec![Filter {
+                    field: if direction == "in" { "title" } else { "name" }.into(),
+                    operator: "ne".into(),
+                    value: json!("c"),
+                }],
+                sort: vec![Sort {
+                    field: "id".into(),
+                    descending: true,
+                }],
+                offset,
+                limit,
+                ..QuerySpec::default()
+            },
+            identity: Vec::new(),
+            direction: direction.into(),
+            edge_filters: Vec::new(),
+            with_edge: false,
+        }
+    }
+
+    fn keys(ids: &[i64]) -> Vec<Vec<(String, Value)>> {
+        ids.iter()
+            .map(|id| vec![("id".to_owned(), json!(id))])
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn batched_traversal_matches_per_parent_traversal() {
+        let adapter = adapter_with(&SCHEMA).await;
+        let graph = adapter.discover(&[], "default").await.unwrap();
+        let table = |name: &str| graph.resources.iter().find(|r| r.name == name).unwrap();
+        let relation = &graph.relationships[0];
+        let mut tx = adapter.begin().await.unwrap();
+        // "in" reads join keys from the parent identity; "out" has to join the parent table.
+        for (direction, source, target, parents) in [
+            ("in", table("authors"), table("books"), keys(&[1, 2, 3])),
+            ("out", table("books"), table("authors"), keys(&[1, 3, 6])),
+        ] {
+            for (offset, limit) in [(0, 10), (1, 1), (5, 2)] {
+                let mut op = request(relation, direction, offset, limit);
+                let batched = tx
+                    .traverse_batch(source, target, None, relation, &parents, &op)
+                    .await
+                    .unwrap()
+                    .expect("foreign keys batch");
+                let mut single = Vec::new();
+                for parent in &parents {
+                    op.identity = parent.clone();
+                    single.push(
+                        tx.traverse(source, target, None, relation, &op)
+                            .await
+                            .unwrap(),
+                    );
+                }
+                assert_eq!(batched, single, "{direction} offset {offset} limit {limit}");
+            }
+        }
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batched_query_shape_and_fallbacks() {
+        let adapter = adapter_with(&SCHEMA).await;
+        let graph = adapter.discover(&[], "default").await.unwrap();
+        let table = |name: &str| graph.resources.iter().find(|r| r.name == name).unwrap();
+        let (authors, books) = (table("authors"), table("books"));
+        let relation = &graph.relationships[0];
+        let mut op = request(relation, "in", 0, 5);
+        let build = |op: &Traverse, parents: &[Vec<(String, Value)>]| {
+            traverse_batch_query(authors, books, None, relation, parents, op).unwrap()
+        };
+
+        let sql = sql_text(build(&op, &keys(&[1, 2])).unwrap());
+        assert!(
+            sql.starts_with("WITH __axion_parents(__axion_parent_idx,__axion_k0) AS (VALUES (")
+        );
+        assert!(sql.contains(
+            "ROW_NUMBER() OVER (PARTITION BY p.__axion_parent_idx ORDER BY b.\"id\" DESC)"
+        ));
+        assert!(sql.contains("JOIN \"main\".\"books\" b ON b.\"author_id\"=p.__axion_k0"));
+        assert!(
+            !sql.contains("\"authors\""),
+            "direct keys skip the parent table"
+        );
+        assert!(sql.ends_with("ORDER BY __axion_parent_idx ASC, __axion_rn ASC"));
+
+        // Two binds per parent: 450 parents no longer fit the 900 parameter budget.
+        let many: Vec<i64> = (0..450).collect();
+        assert!(build(&op, &keys(&many)).is_none());
+        op.with_edge = true;
+        assert!(build(&op, &keys(&[1])).is_none());
+    }
+
+    async fn adapter_with(statements: &[&str]) -> Arc<dyn BackendAdapter> {
+        let adapter = TursoDriver.connect(":memory:").await.unwrap();
+        for statement in statements {
+            adapter.exec_raw(statement, Value::Null).await.unwrap();
+        }
+        adapter
+    }
+
+    fn sql_text(q: SqlBuilder) -> String {
+        q.into_parts().0
     }
 }

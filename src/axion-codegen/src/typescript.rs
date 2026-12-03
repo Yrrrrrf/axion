@@ -106,15 +106,24 @@ fn stable_hex_tag(input: &str) -> String {
     format!("{:08x}", (hash >> 32) as u32 ^ (hash as u32))
 }
 
-struct EmittedResource {
-    id: ResourceId,
-    row: String,
-    create: Option<String>,
-    update: Option<String>,
-    identity: Option<String>,
+pub(crate) struct EmittedRoutine {
+    pub(crate) schema: String,
+    pub(crate) name: String,
+    pub(crate) object_type: String,
+    pub(crate) signature_id: String,
+    pub(crate) args: String,
+    pub(crate) result: String,
 }
 
-pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
+pub(crate) struct EmittedResource {
+    pub(crate) id: ResourceId,
+    pub(crate) row: String,
+    pub(crate) create: Option<String>,
+    pub(crate) update: Option<String>,
+    pub(crate) identity: Option<String>,
+}
+
+pub(crate) fn emit(graph: &SchemaGraph, client: bool) -> Result<String, CodegenError> {
     let mut helpers = HelperUsage::default();
     let mut allocator = SymbolAllocator::new();
     let mut body = String::new();
@@ -185,6 +194,8 @@ pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
         });
     }
 
+    let mut emitted_routines = Vec::new();
+
     // Routines: emit only when graph advertises `invoke`.
     if graph
         .capabilities
@@ -246,6 +257,14 @@ pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
                 allocator.allocate_group(&base_sanitized, &["Args", "Result"], &canonical_key);
 
             write_routine(&mut body, &prefix, routine, &mut helpers);
+            emitted_routines.push(EmittedRoutine {
+                schema: routine.schema.clone(),
+                name: routine.name.clone(),
+                object_type: routine.object_type.clone(),
+                signature_id: routine.signature_id.clone(),
+                args: format!("{prefix}Args"),
+                result: format!("{prefix}Result"),
+            });
         }
     }
 
@@ -271,6 +290,10 @@ pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
     out.push('\n');
     write_schema_registry(&mut out, &emitted_resources);
 
+    if client {
+        crate::client::write_client(&mut out, graph, &emitted_resources, &emitted_routines);
+    }
+
     // Guarantee LF endings and a single trailing newline.
     if !out.ends_with('\n') {
         out.push('\n');
@@ -278,7 +301,7 @@ pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
     Ok(out)
 }
 
-fn supports_op(graph: &SchemaGraph, resource: &Resource, op: &str) -> bool {
+pub(crate) fn supports_op(graph: &SchemaGraph, resource: &Resource, op: &str) -> bool {
     graph.capabilities.operations.iter().any(|o| o == op)
         && resource.supported_operations.iter().any(|o| o == op)
 }

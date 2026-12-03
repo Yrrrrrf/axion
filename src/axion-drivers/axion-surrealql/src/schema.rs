@@ -55,6 +55,8 @@ pub(crate) fn capabilities() -> Capabilities {
         projection: true,
         expansion: true,
         unset_fields: true,
+        // Record ids are not comparable through the shared filter path yet.
+        keyset_types: Vec::new(),
     }
 }
 

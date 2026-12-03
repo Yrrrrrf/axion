@@ -101,7 +101,8 @@ flowchart TD
 axion-server/src/api/
 ├── mod.rs
 ├── docs/
-│   ├── mod.rs          # DocsConfig { openapi, scalar, swagger, redoc } (all / none / scalar_only / swagger_only)
+│   ├── mod.rs          # DocsConfig { openapi, scalar, swagger, redoc, studio } (all / none / scalar_only / swagger_only)
+│   ├── studio.html     # /studio: single-file schema diagram + $prism/query playground
 │   ├── openapi.rs      # OpenAPI 3.1.0 JSON builder (Cargo.toml metadata + components.securitySchemes)
 │   ├── scalar.rs       # /scalar (@scalar/api-reference)
 │   ├── swagger.rs      # /docs + /docs/oauth2-redirect
@@ -120,7 +121,13 @@ axion-server/src/api/
 - **Routines (Postgres):** `POST /{ns}/fn/{name}`, `POST /{ns}/proc/{name}`, `POST /{ns}/{fn|proc}/{name}/{signature_id}` (ambiguous base returns `409` with choices)
 - **Metadata (`enable_metadata`, zero-copy `Bytes`):** `GET /dt/graph`, `GET /dt/schemas`, `GET /dt/{ns}/{tables|views|enums|functions|procedures|triggers}`
 - **Health (`enable_health`):** `GET /health/` (`503` when DB down), `GET /health/ping`, `GET /health/cache`, `POST /health/clear-cache` (atomic staged generation reload; failed reload retains previous snapshot)
-- **Docs (`DocsConfig`):** `GET /openapi.json` (zero-copy `Bytes`, with optional `components.securitySchemes`), `GET /scalar`, `GET /docs`, `GET /redoc`
+- **Docs (`DocsConfig`):** `GET /openapi.json` (zero-copy `Bytes`, with optional `components.securitySchemes`), `GET /scalar`, `GET /docs`, `GET /redoc`, `GET /studio` (needs metadata)
+- **Pagination:** `?cursor=` (empty for the first page) returns `x-next-cursor`; keys must be non-null and of a type the driver lists in `Capabilities::keyset_types` (SurrealDB lists none)
+- **Conditional requests (`.with_etag`, off by default):** `ETag` on single records, `If-None-Match` → `304`, `If-Match` on update/delete → `412` (SurrealDB: `501`)
+- **Compression (`.with_compression`, cargo feature `compression`):** br/zstd/gzip for bodies over 1 KiB
+- **Metrics (`.with_metrics`, cargo feature `metrics`):** `GET /metrics`, behind the authorizer
+- **Typed client:** `axion generate --target client`
+- **CLI `[api]` keys:** `compression`, `etag`, `metrics` (all default `false`)
 
 ### Hot-Path Engineering
 1. **`O(path_len)` Radix Routing:** Per-method `matchit::Router<usize>` built once per generation; `405 Allow` check only runs on miss.

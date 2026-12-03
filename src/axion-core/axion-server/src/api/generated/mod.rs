@@ -1,5 +1,9 @@
 //! Runtime Prism HTTP bindings. A request sees one atomic graph and route generation.
+mod cursor;
 mod dispatch;
+mod etag;
+#[cfg(feature = "metrics")]
+mod metrics;
 mod options;
 mod router;
 mod transport;
@@ -41,6 +45,8 @@ struct Published {
     current: ArcSwap<Generation>,
     refresh: Mutex<()>,
     started: Instant,
+    #[cfg(feature = "metrics")]
+    metrics: metrics::Registry,
     options: GeneratedOptions,
 }
 
@@ -48,6 +54,9 @@ struct Generation {
     engine: Engine,
     routes: Vec<Route>,
     router: RouteTable,
+    /// Parallel to `routes`.
+    #[cfg(feature = "metrics")]
+    route_stats: Vec<Arc<metrics::RouteStats>>,
     resource_index: HashMap<ResourceId, usize>,
     openapi_bytes: Bytes,
     graph_bytes: Bytes,
@@ -70,12 +79,28 @@ impl GeneratedApi {
                 "Invalid pagination or request body limits".into(),
             ));
         }
-        let generation = Generation::build(engine, &options)?;
+        if cfg!(not(feature = "compression")) && options.enable_compression
+            || cfg!(not(feature = "metrics")) && options.enable_metrics
+        {
+            return Err(EngineError::Unsupported(
+                "Compression and metrics need their axion-server cargo features".into(),
+            ));
+        }
+        #[cfg(feature = "metrics")]
+        let registry = metrics::Registry::default();
+        let generation = Generation::build(
+            engine,
+            &options,
+            #[cfg(feature = "metrics")]
+            &registry,
+        )?;
         Ok(Self {
             state: Arc::new(Published {
                 current: ArcSwap::from_pointee(generation),
                 refresh: Mutex::new(()),
                 started: Instant::now(),
+                #[cfg(feature = "metrics")]
+                metrics: registry,
                 options,
             }),
         })
@@ -98,6 +123,17 @@ impl GeneratedApi {
         let router = Router::new()
             .fallback(dispatch::dispatch)
             .with_state(self.state.clone());
+        #[cfg(feature = "compression")]
+        let router = if self.state.options.enable_compression {
+            use tower_http::compression::{
+                CompressionLayer, DefaultPredicate, Predicate, predicate::SizeAbove,
+            };
+            // Small bodies grow or barely shrink; they are not worth the CPU.
+            let predicate = DefaultPredicate::new().and(SizeAbove::new(1024));
+            router.layer(CompressionLayer::new().compress_when(predicate))
+        } else {
+            router
+        };
         if self.state.options.enable_cors {
             router.layer(CorsLayer::permissive())
         } else {
@@ -221,7 +257,12 @@ impl Published {
     async fn reload(&self) -> Result<String, EngineError> {
         let _gate = self.refresh.lock().await;
         let engine = self.snapshot().engine.rediscover().await?;
-        let candidate = Arc::new(Generation::build(engine, &self.options)?);
+        let candidate = Arc::new(Generation::build(
+            engine,
+            &self.options,
+            #[cfg(feature = "metrics")]
+            &self.metrics,
+        )?);
         let revision = candidate.revision.clone();
         self.current.store(candidate);
         Ok(revision)
@@ -261,7 +302,11 @@ fn to_json_bytes(value: &Value) -> Result<Bytes, EngineError> {
 }
 
 impl Generation {
-    fn build(engine: Engine, options: &GeneratedOptions) -> Result<Self, EngineError> {
+    fn build(
+        engine: Engine,
+        options: &GeneratedOptions,
+        #[cfg(feature = "metrics")] registry: &metrics::Registry,
+    ) -> Result<Self, EngineError> {
         let mut graph = engine.graph().clone();
         graph
             .relationships
@@ -302,6 +347,11 @@ impl Generation {
         let graph = engine.graph();
         let routes = compile_routes(graph, options)?;
         let router = RouteTable::build(&routes);
+        #[cfg(feature = "metrics")]
+        let route_stats = routes
+            .iter()
+            .map(|route| registry.route(route.method.as_str(), &route.path))
+            .collect();
         let resource_index: HashMap<ResourceId, usize> = graph
             .resources
             .iter()
@@ -337,6 +387,8 @@ impl Generation {
             engine,
             routes,
             router,
+            #[cfg(feature = "metrics")]
+            route_stats,
             resource_index,
             openapi_bytes,
             graph_bytes,

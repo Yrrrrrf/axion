@@ -43,6 +43,9 @@ pub(crate) fn relational_capabilities(postgres: bool) -> Capabilities {
         projection: true,
         expansion: true,
         unset_fields: false,
+        keyset_types: names(&[
+            "integer", "string", "enum", "uuid", "decimal", "date", "datetime", "time", "boolean",
+        ]),
     }
 }
 

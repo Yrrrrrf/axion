@@ -3,6 +3,7 @@
 pub(crate) mod openapi;
 pub(crate) mod redoc;
 pub(crate) mod scalar;
+pub(crate) mod studio;
 pub(crate) mod swagger;
 
 /// Controls which documentation endpoints are mounted by [`crate::api::GeneratedApi`].
@@ -19,6 +20,9 @@ pub struct DocsConfig {
     pub swagger: bool,
     /// Serve ReDoc UI at `/redoc`.
     pub redoc: bool,
+    /// Serve the schema explorer and query playground at `/studio`. It reads `/dt/graph`, so it
+    /// is only mounted while metadata is enabled.
+    pub studio: bool,
 }
 
 impl Default for DocsConfig {
@@ -35,6 +39,7 @@ impl DocsConfig {
             scalar: true,
             swagger: true,
             redoc: true,
+            studio: true,
         }
     }
 
@@ -45,6 +50,7 @@ impl DocsConfig {
             scalar: false,
             swagger: false,
             redoc: false,
+            studio: false,
         }
     }
 
@@ -55,6 +61,7 @@ impl DocsConfig {
             scalar: true,
             swagger: false,
             redoc: false,
+            studio: false,
         }
     }
 
@@ -65,6 +72,7 @@ impl DocsConfig {
             scalar: false,
             swagger: true,
             redoc: false,
+            studio: false,
         }
     }
 
@@ -85,6 +93,11 @@ impl DocsConfig {
 
     pub const fn with_redoc(mut self, enabled: bool) -> Self {
         self.redoc = enabled;
+        self
+    }
+
+    pub const fn with_studio(mut self, enabled: bool) -> Self {
+        self.studio = enabled;
         self
     }
 

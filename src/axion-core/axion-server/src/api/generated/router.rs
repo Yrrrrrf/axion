@@ -32,6 +32,8 @@ pub(crate) enum Action {
     Docs,
     Redoc,
     Scalar,
+    Studio,
+    Metrics,
     OAuthRedirect,
     Collection(ResourceId),
     ItemRead(ResourceId),
@@ -185,7 +187,12 @@ impl RouteTable {
 pub(super) fn docs_action(action: &Action) -> bool {
     matches!(
         action,
-        Action::Docs | Action::Redoc | Action::Scalar | Action::OpenApi | Action::OAuthRedirect
+        Action::Docs
+            | Action::Redoc
+            | Action::Scalar
+            | Action::Studio
+            | Action::OpenApi
+            | Action::OAuthRedirect
     )
 }
 
@@ -285,6 +292,12 @@ pub(super) fn compile_routes(
     }
     if options.docs.redoc {
         add(Method::GET, "/redoc".into(), Redoc);
+    }
+    if options.docs.studio && options.enable_metadata {
+        add(Method::GET, "/studio".into(), Studio);
+    }
+    if options.enable_metrics {
+        add(Method::GET, "/metrics".into(), Metrics);
     }
     if options.docs.scalar {
         add(Method::GET, "/scalar".into(), Scalar);

@@ -143,6 +143,12 @@ pub struct GeneratedOptions {
     pub enable_prism_routes: bool,
     /// Attach permissive CORS headers to `GeneratedApi::router()`.
     pub enable_cors: bool,
+    /// Compress responses (br, zstd or gzip). Needs the `compression` feature.
+    pub enable_compression: bool,
+    /// Tag single records with `ETag` and honor `If-None-Match` and `If-Match`.
+    pub enable_etag: bool,
+    /// Serve Prometheus metrics at `/metrics`. Needs the `metrics` feature.
+    pub enable_metrics: bool,
     /// OpenAPI 3.1 `components.securitySchemes` entries (enables the Authorize UI in Scalar/Swagger).
     pub security_schemes: Vec<OpenApiSecurityScheme>,
 }
@@ -170,6 +176,9 @@ impl Default for GeneratedOptions {
             enable_health: true,
             enable_prism_routes: true,
             enable_cors: false,
+            enable_compression: false,
+            enable_etag: false,
+            enable_metrics: false,
             security_schemes: Vec::new(),
         }
     }
@@ -227,6 +236,18 @@ impl GeneratedOptions {
     }
     pub fn with_prism_routes(mut self, enabled: bool) -> Self {
         self.enable_prism_routes = enabled;
+        self
+    }
+    pub fn with_compression(mut self, enabled: bool) -> Self {
+        self.enable_compression = enabled;
+        self
+    }
+    pub fn with_etag(mut self, enabled: bool) -> Self {
+        self.enable_etag = enabled;
+        self
+    }
+    pub fn with_metrics(mut self, enabled: bool) -> Self {
+        self.enable_metrics = enabled;
         self
     }
     pub fn with_cors(mut self, enabled: bool) -> Self {

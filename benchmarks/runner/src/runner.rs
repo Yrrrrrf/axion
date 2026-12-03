@@ -596,9 +596,6 @@ fn execute_workload(
             )?))
         }
         WorkloadId::ExpandD2 => {
-            if !matches!(engine, EngineId::Pgsql | EngineId::Surql) {
-                return Ok(None);
-            }
             let (Some(rel_pp), Some(rel_pc)) = (&t.rel_pc_program, &t.rel_pc_course) else {
                 return Ok(None);
             };

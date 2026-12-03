@@ -19,6 +19,23 @@ pub trait AxionResource: Serialize + DeserializeOwned + Sized {
     const PRIMARY_KEY: &'static [&'static str];
     /// Read-only / generated column names stripped on create/update writes.
     const READONLY_FIELDS: &'static [&'static str];
+    /// All mapped column names in declaration order (populated by `#[derive(AxionResource)]`).
+    const COLUMNS: &'static [&'static str] = &[];
+
+    /// Start a default [`QuerySpec`] for this resource.
+    fn query() -> QuerySpec {
+        QuerySpec::new()
+    }
+
+    /// Start a [`QuerySpec`] projecting only [`Self::COLUMNS`] (SQL-side projection pushdown).
+    fn query_projected() -> QuerySpec {
+        let mut spec = QuerySpec::new();
+        spec.projection = Self::COLUMNS
+            .iter()
+            .map(|col| vec![(*col).to_owned()])
+            .collect();
+        spec
+    }
 
     /// Build the default [`ResourceId`] (`source = "default"`, `kind = "table"`).
     fn resource_id() -> ResourceId {
@@ -242,5 +259,25 @@ impl Engine {
         };
         self.execute_with(op, ctx).await?;
         Ok(())
+    }
+
+    /// Invoke a discovered SQL routine by `(schema, name)` with typed JSON arguments
+    /// and deserialize the return value.
+    pub async fn invoke_named_typed<R: DeserializeOwned>(
+        &self,
+        schema: &str,
+        name: &str,
+        arguments: Value,
+        ctx: &ExecutionContext,
+    ) -> Result<R, EngineError> {
+        let routine = self
+            .graph()
+            .routines
+            .iter()
+            .find(|r| r.schema == schema && r.name == name)
+            .ok_or(EngineError::Missing)?
+            .clone();
+        let value = self.invoke_with(&routine, arguments, ctx).await?;
+        serde_json::from_value(value).map_err(|e| EngineError::InvalidRecord(e.to_string()))
     }
 }

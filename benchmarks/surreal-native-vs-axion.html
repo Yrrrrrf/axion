@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Axion (axion-surrealql) vs. SurrealDB Native /sql — Head-to-Head Benchmark</title>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #facc15;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 20px 64px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      line-height: 1.5;
+    }
+    .container { max-width: 1200px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      margin-bottom: 24px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 { margin: 0 0 6px; font-size: 28px; letter-spacing: -0.02em; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 13.5px; }
+    .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      text-decoration: none;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .btn:hover { border-color: var(--accent); background: #1c2430; }
+
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .kpi-label { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .kpi-value { font-size: 26px; font-weight: 800; margin: 6px 0 4px; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 12.5px; color: var(--muted); }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 20px;
+      page-break-inside: avoid;
+    }
+    .chart { width: 100%; }
+
+    .note {
+      background: rgba(250, 204, 21, 0.07);
+      border: 1px solid rgba(250, 204, 21, 0.28);
+      border-radius: 10px;
+      padding: 12px 16px;
+      margin-bottom: 20px;
+      font-size: 13px;
+      color: var(--text);
+    }
+
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+    th, td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: right;
+      white-space: nowrap;
+    }
+    th:first-child, td:first-child { text-align: left; }
+    th {
+      color: var(--muted);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      background: #121720;
+    }
+    tr:hover td { background: rgba(250, 204, 21, 0.04); }
+    .best { color: #34d399; font-weight: 700; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+    .table-title { font-size: 16px; font-weight: 700; margin: 4px 0 12px 4px; }
+
+    @media print {
+      body { background: #0d1117; -webkit-print-color-adjust: exact; print-color-adjust: exact; padding: 10px; }
+      .actions { display: none; }
+      .card { break-inside: avoid; }
+    }
+  </style>
+  <script>
+    window.AXION_BENCH = {
+      engines: [],
+      register(entry) { this.engines.push(entry); }
+    };
+  </script>
+  <script src="data/surql.js"></script>
+  <script src="data/surql-native.js"></script>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Axion (<code>axion-surrealql</code>) vs. SurrealDB 4.0.1 Native <code>/sql</code></h1>
+        <p class="subtitle">
+          Direct SurrealDB HTTP <code>POST /sql</code> (JWT Bearer) vs. Axion REST/Prism over persistent WS pool=8 ·
+          <code>C = 16</code> · <code>a_hub</code> fixture · <code>0</code> HTTP errors
+        </p>
+      </div>
+      <div class="actions">
+        <a class="btn" href="index.html">← 5-Engine Dashboard</a>
+        <a class="btn" href="prism-vs-axion.html">Axion vs prism-py</a>
+        <button class="btn" onclick="window.print()">Print / Save PDF</button>
+      </div>
+    </header>
+
+    <section class="kpis" id="kpis"></section>
+
+    <div class="note">
+      <b>Why Axion matches or beats native <code>/sql</code> on multi-row pages:</b>
+      Axion keeps 8 pre-authenticated binary WebSocket/CBOR sessions open and serializes responses via Axum + <code>serde_json</code>,
+      avoiding per-request HTTP JWT verification and SurrealDB's HTTP JSON encoder.
+      (Note: calling native <code>/sql</code> with Basic Auth instead of JWT capped at <b>~270 req/s / 58 ms p50</b> due to per-request Argon2 hashing.)
+    </div>
+
+    <section class="card"><div id="chart-throughput" class="chart"></div></section>
+    <section class="card"><div id="chart-ratio" class="chart"></div></section>
+    <section class="card"><div id="chart-latency" class="chart"></div></section>
+
+    <section class="card">
+      <div class="table-title">Head-to-Head Comparison Table (SurrealDB 4.0.1 · C = 16 · 0 HTTP errors)</div>
+      <div class="table-wrap"><table id="compareTable"></table></div>
+    </section>
+  </div>
+
+  <script>
+    const axion = window.AXION_BENCH.engines.find((e) => e.id === "surql");
+    const native = window.AXION_BENCH.engines.find((e) => e.id === "surql-native");
+
+    const BG_PAPER = "#161b22";
+    const BG_PLOT = "#0d1117";
+    const GRID = "rgba(148, 163, 184, 0.14)";
+    const TEXT = "#e2e8f0";
+    const MUTED = "#94a3b8";
+    const PLOT_CFG = { responsive: true, displaylogo: false, modeBarButtonsToRemove: ["lasso2d", "select2d"] };
+
+    const WORKLOADS = [
+      { key: "pk_lookup", label: "UUID PK Lookup<br>(course/{id})", short: "UUID PK Lookup" },
+      { key: "room_proj", label: "Projected Page<br>(144 rooms, 3 cols)", short: "Projected Page (144 rooms)" },
+      { key: "room_full", label: "Full Page<br>(144 rooms)", short: "Full Page (144 rooms)" },
+      { key: "course_decimal", label: "Decimal Page<br>(123 courses)", short: "Decimal Page (123 courses)" },
+      { key: "expand_d1", label: "Expand Depth 1<br>(11 bldgs -> rooms)", short: "Expand Depth 1" },
+      { key: "expand_d2", label: "Expand Depth 2<br>(2 progs -> courses)", short: "Expand Depth 2" },
+    ];
+
+    function fmt(n) { return n == null ? "—" : Number(n).toLocaleString("en-US"); }
+    function pct(a, b) { return ((a / b) * 100).toFixed(1) + "%"; }
+
+    function baseLayout(title, subtitle, height = 450) {
+      return {
+        title: {
+          text: `<b>${title}</b><br><span style="font-size:12px;color:${MUTED}">${subtitle}</span>`,
+          x: 0.01,
+          y: 0.96,
+          xanchor: "left",
+          yanchor: "top",
+          font: { size: 17, color: TEXT },
+        },
+        paper_bgcolor: BG_PAPER,
+        plot_bgcolor: BG_PLOT,
+        font: { family: "Inter, system-ui, sans-serif", color: TEXT, size: 12 },
+        height,
+        margin: { l: 64, r: 40, t: 104, b: 68 },
+        legend: { orientation: "h", yanchor: "bottom", y: 1.01, xanchor: "right", x: 1, bgcolor: "rgba(0,0,0,0)" },
+        hoverlabel: { bgcolor: "#1e293b", bordercolor: "#334155", font: { color: TEXT } },
+        xaxis: { gridcolor: GRID, zerolinecolor: GRID },
+        yaxis: { gridcolor: GRID, zerolinecolor: GRID },
+      };
+    }
+
+    // KPIs
+    const kpiCards = [
+      { label: "144-Row Full Page Parity", val: pct(axion.workloads.room_full.rps, native.workloads.room_full.rps), sub: `${fmt(axion.workloads.room_full.rps)} vs ${fmt(native.workloads.room_full.rps)} req/s`, color: "#34d399" },
+      { label: "144-Row Projected Page", val: pct(axion.workloads.room_proj.rps, native.workloads.room_proj.rps), sub: `${fmt(axion.workloads.room_proj.rps)} vs ${fmt(native.workloads.room_proj.rps)} req/s (Axion wins)`, color: "#facc15" },
+      { label: "123-Row Decimal Page", val: pct(axion.workloads.course_decimal.rps, native.workloads.course_decimal.rps), sub: `${fmt(axion.workloads.course_decimal.rps)} vs ${fmt(native.workloads.course_decimal.rps)} req/s (+17.4%)`, color: "#38bdf8" },
+      { label: "vs. Native Basic Auth", val: `${(axion.workloads.pk_lookup.rps / native.basicAuthRps).toFixed(0)}x faster`, sub: `Persistent WS pool vs ${native.basicAuthRps} req/s Argon2/req`, color: "#a855f7" },
+    ];
+    document.getElementById("kpis").innerHTML = kpiCards.map((c) => `
+      <div class="kpi">
+        <div class="kpi-label">${c.label}</div>
+        <div class="kpi-value" style="color:${c.color}">${c.val}</div>
+        <div class="kpi-sub">${c.sub}</div>
+      </div>
+    `).join("");
+
+    // 1. Throughput comparison
+    Plotly.newPlot("chart-throughput", [
+      {
+        type: "bar",
+        name: "SurrealDB Native /sql (JWT)",
+        x: WORKLOADS.map((w) => w.label),
+        y: WORKLOADS.map((w) => native.workloads[w.key].rps),
+        marker: { color: native.color },
+        text: WORKLOADS.map((w) => fmt(native.workloads[w.key].rps)),
+        textposition: "outside",
+      },
+      {
+        type: "bar",
+        name: "Axion (axion-surrealql, ws pool=8)",
+        x: WORKLOADS.map((w) => w.label),
+        y: WORKLOADS.map((w) => axion.workloads[w.key].rps),
+        marker: { color: axion.color },
+        text: WORKLOADS.map((w) => fmt(axion.workloads[w.key].rps)),
+        textposition: "outside",
+      },
+    ], {
+      ...baseLayout("1. Throughput: Native SurrealDB /sql (JWT) vs. Axion", "Requests per second at C = 16 (higher is better)", 470),
+      barmode: "group",
+      bargap: 0.25,
+      yaxis: { title: "Requests / sec", gridcolor: GRID },
+    }, PLOT_CFG);
+
+    // 2. Efficiency ratio (% of native /sql speed)
+    const ratios = WORKLOADS.map((w) => (axion.workloads[w.key].rps / native.workloads[w.key].rps) * 100);
+    Plotly.newPlot("chart-ratio", [{
+      type: "bar",
+      orientation: "h",
+      y: WORKLOADS.map((w) => w.short),
+      x: ratios,
+      marker: { color: ratios.map((r) => r >= 98 ? "#34d399" : "#facc15") },
+      text: ratios.map((r) => `<b>${r.toFixed(1)}%</b>`),
+      textposition: "outside",
+      hovertemplate: "<b>%{y}</b><br>Axion = <b>%{x:.1f}%</b> of Native /sql<extra></extra>",
+    }], {
+      ...baseLayout("2. Axion Throughput as % of Native SurrealDB /sql (100% = Native Parity)", "Multi-row pages run at 99%–117% of native; expansions issue 2–3 driver-agnostic WS queries vs 1 correlated subquery", 410),
+      xaxis: { title: "% of Native /sql Throughput", range: [0, 132], gridcolor: GRID },
+      yaxis: { automargin: true, gridcolor: GRID },
+      shapes: [{
+        type: "line", x0: 100, x1: 100, y0: -0.5, y1: WORKLOADS.length - 0.5,
+        line: { color: "#94a3b8", width: 1.5, dash: "dot" },
+      }],
+    }, PLOT_CFG);
+
+    // 3. Tail Latency (p99)
+    Plotly.newPlot("chart-latency", [
+      {
+        type: "bar",
+        name: "Native /sql p99 (ms)",
+        x: WORKLOADS.map((w) => w.label),
+        y: WORKLOADS.map((w) => native.workloads[w.key].p99),
+        marker: { color: native.color },
+        text: WORKLOADS.map((w) => `${native.workloads[w.key].p99}ms`),
+        textposition: "outside",
+      },
+      {
+        type: "bar",
+        name: "Axion p99 (ms)",
+        x: WORKLOADS.map((w) => w.label),
+        y: WORKLOADS.map((w) => axion.workloads[w.key].p99),
+        marker: { color: axion.color },
+        text: WORKLOADS.map((w) => `${axion.workloads[w.key].p99}ms`),
+        textposition: "outside",
+      },
+    ], {
+      ...baseLayout("3. Tail Latency Comparison (p99 in ms — Lower Is Better)", "Axion delivers lower p99 than native /sql on all three multi-row page workloads", 460),
+      barmode: "group",
+      bargap: 0.25,
+      yaxis: { title: "p99 Latency (ms)", gridcolor: GRID },
+    }, PLOT_CFG);
+
+    // Table
+    const rows = WORKLOADS.map((w) => {
+      const a = axion.workloads[w.key];
+      const n = native.workloads[w.key];
+      const aWins = a.rps >= n.rps;
+      return `
+        <tr>
+          <td>${w.short}</td>
+          <td class="${!aWins ? "best" : ""}">${fmt(n.rps)} req/s (${n.p50} / ${n.p99} ms)</td>
+          <td class="${aWins ? "best" : ""}">${fmt(a.rps)} req/s (${a.p50} / ${a.p99} ms)</td>
+          <td class="${aWins ? "best" : ""}">${pct(a.rps, n.rps)}</td>
+        </tr>
+      `;
+    }).join("");
+
+    document.getElementById("compareTable").innerHTML = `
+      <thead>
+        <tr>
+          <th>Workload</th>
+          <th><span class="dot" style="background:${native.color}"></span>Native /sql (JWT)</th>
+          <th><span class="dot" style="background:${axion.color}"></span>Axion (ws pool=8)</th>
+          <th>Axion / Native</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    `;
+  </script>
+</body>
+</html>

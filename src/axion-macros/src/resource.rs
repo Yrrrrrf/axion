@@ -95,6 +95,7 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream> {
 
     let mut pk_fields = Vec::new();
     let mut readonly_cols = Vec::new();
+    let mut all_cols = Vec::new();
 
     if let Some(fields) = named_fields {
         for field in fields {
@@ -161,8 +162,9 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream> {
                 });
             }
             if is_readonly {
-                readonly_cols.push(column);
+                readonly_cols.push(column.clone());
             }
+            all_cols.push(column);
         }
 
         if pk_fields.is_empty() {
@@ -219,6 +221,7 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream> {
             const TABLE: &'static str = #table_lit;
             const PRIMARY_KEY: &'static [&'static str] = &[#(#pk_cols),*];
             const READONLY_FIELDS: &'static [&'static str] = &[#(#readonly_cols),*];
+            const COLUMNS: &'static [&'static str] = &[#(#all_cols),*];
 
             fn record_ref(
                 &self,

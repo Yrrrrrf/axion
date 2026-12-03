@@ -1,6 +1,6 @@
 //! Request dispatch using the `matchit` radix router, pre-serialized `Bytes` snapshots, and `O(1)` resource lookup.
 use super::{
-    Published,
+    Published, cursor, etag,
     router::{Action, docs_action, scalar_key},
     transport::{self, ApiError, Pairs},
 };
@@ -19,6 +19,7 @@ use axum::{
 use bytes::Bytes;
 use serde_json::json;
 use std::sync::Arc;
+use tracing::Instrument;
 
 fn json_bytes(body: Bytes) -> Response {
     (
@@ -32,14 +33,51 @@ fn json_bytes(body: Bytes) -> Response {
         .into_response()
 }
 
+fn precondition_failed() -> ApiError {
+    ApiError::detail(StatusCode::PRECONDITION_FAILED, "Precondition failed")
+}
+
 pub(super) async fn dispatch(State(state): State<Arc<Published>>, request: Request) -> Response {
-    match handle(&state, request).await {
+    let mut observer = Observer::default();
+    let response = match handle(&state, request, &mut observer).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
+    };
+    observer.finish(&response);
+    response
+}
+
+/// Records the matched route's metrics; empty when metrics are off.
+#[derive(Default)]
+struct Observer {
+    #[cfg(feature = "metrics")]
+    route: Option<(Arc<super::metrics::RouteStats>, std::time::Instant)>,
+}
+
+impl Observer {
+    fn finish(&self, response: &Response) {
+        #[cfg(feature = "metrics")]
+        if let Some((stats, started)) = &self.route {
+            stats.record(response.status(), started.elapsed());
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = response;
+    }
+    fn read(&self, result: &HttpResult) {
+        #[cfg(feature = "metrics")]
+        if let Some((stats, _)) = &self.route {
+            stats.record_read(matches!(result, HttpResult::RawJson(_)));
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = result;
     }
 }
 
-async fn handle(state: &Published, request: Request) -> Result<Response, ApiError> {
+async fn handle(
+    state: &Published,
+    request: Request,
+    observer: &mut Observer,
+) -> Result<Response, ApiError> {
     let snapshot = state.snapshot();
     let (parts, body) = request.into_parts();
     let path = transport::decode_path(parts.uri.path());
@@ -64,6 +102,15 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
     };
 
     let route = &snapshot.routes[route_idx];
+    #[cfg(feature = "metrics")]
+    if state.options.enable_metrics {
+        observer.route = Some((
+            snapshot.route_stats[route_idx].clone(),
+            std::time::Instant::now(),
+        ));
+    }
+    #[cfg(not(feature = "metrics"))]
+    let _ = &observer;
     if !docs_action(&route.action) {
         if let Some(hook) = &state.options.authorize
             && let Err(response) = hook(&parts).await
@@ -161,6 +208,18 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
         Action::Redoc => Html(docs::redoc::html(&state.options.title)).into_response(),
         Action::Scalar => Html(docs::scalar::html(&state.options.title)).into_response(),
         Action::OAuthRedirect => Html(docs::swagger::OAUTH_REDIRECT).into_response(),
+        Action::Studio => Html(docs::studio::HTML).into_response(),
+        Action::Metrics => {
+            #[cfg(feature = "metrics")]
+            let response = (
+                [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+                state.metrics.render(snapshot.engine.pool_status()),
+            )
+                .into_response();
+            #[cfg(not(feature = "metrics"))]
+            let response = ApiError::not_found().into_response();
+            response
+        }
         Action::Overloaded(signatures) => {
             return Err(ApiError::value(
                 StatusCode::CONFLICT,
@@ -229,6 +288,8 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
                 unset: Vec::new(),
             };
             let mut single = false;
+            // Set when this read is keyset-paginated: (sort, limit).
+            let mut page = None;
             match action {
                 Action::Collection(_) => {
                     let params = Pairs::parse(&parts.uri)?;
@@ -257,6 +318,14 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
                         &state.options,
                         &ignored,
                     )?;
+                    // A column named `cursor` keeps its meaning as a filter.
+                    if !single
+                        && resource.column(cursor::PARAM).is_none()
+                        && let Some(token) = params.get(cursor::PARAM)
+                    {
+                        cursor::apply(&snapshot.engine, resource, &mut op.query, token)?;
+                        page = Some((op.query.sort.clone(), op.query.limit));
+                    }
                     if single {
                         op.query.limit = 2;
                         op.query.result = ResultSpec {
@@ -345,7 +414,52 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
                 }
                 _ => unreachable!(),
             }
-            match snapshot.engine.execute_http_raw_with(op, &ctx).await? {
+            let engine = &snapshot.engine;
+            let tagging = state.options.enable_etag;
+            let if_match = matches!(kind, "update" | "delete")
+                .then(|| etag::header_value(&parts.headers, header::IF_MATCH))
+                .flatten();
+            // Debug level: free unless asked for.
+            let span = tracing::debug_span!(
+                "axion",
+                axion.source = %id.source,
+                axion.resource = %id.name,
+                axion.op = kind,
+                axion.fast_path = tracing::field::Empty,
+            );
+            let result = async {
+                match if_match.as_deref() {
+                    Some(candidates) if tagging => engine
+                        .execute_http_if_with(op, &ctx, |current| {
+                            etag::if_match(candidates, &etag::of_bytes(current))
+                        })
+                        .await?
+                        .map(HttpResult::Json)
+                        .ok_or_else(precondition_failed),
+                    // Without tags no specific condition can hold, so the write must not run.
+                    Some(candidates) if candidates.trim() != "*" => Err(precondition_failed()),
+                    _ => Ok(engine.execute_http_raw_with(op, &ctx).await?),
+                }
+            }
+            .instrument(span.clone())
+            .await?;
+            if kind == "read" {
+                span.record("axion.fast_path", matches!(result, HttpResult::RawJson(_)));
+                observer.read(&result);
+            }
+            let tagged_read = single && parts.method == Method::GET;
+            let tag = (tagging && (tagged_read || kind == "update"))
+                .then(|| etag::of_result(engine, id, &result))
+                .flatten();
+            if tagged_read
+                && let Some(tag) = &tag
+                && let Some(candidates) = etag::header_value(&parts.headers, header::IF_NONE_MATCH)
+                && etag::if_none_match(&candidates, tag)
+            {
+                return Ok(etag::not_modified(tag));
+            }
+            let next = page.and_then(|(sort, limit)| cursor::next(&result, &sort, limit));
+            let mut response = match result {
                 HttpResult::RawJson(raw) => json_bytes(Bytes::from(raw)),
                 HttpResult::Json(result) => {
                     if single && result.is_null() {
@@ -357,7 +471,14 @@ async fn handle(state: &Published, request: Request) -> Result<Response, ApiErro
                         _ => Json(result).into_response(),
                     }
                 }
+            };
+            if let Some(tag) = &tag {
+                etag::attach(&mut response, tag);
             }
+            if let Some(next) = next {
+                response.headers_mut().insert(cursor::HEADER, next);
+            }
+            response
         }
     };
     if parts.method == Method::HEAD {

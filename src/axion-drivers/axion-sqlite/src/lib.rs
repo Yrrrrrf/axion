@@ -4,7 +4,7 @@ use axion_db::{
         Capabilities, Column, ColumnReference, Constraint, FieldBehavior, Filter, LogicalType,
         Operation, QuerySpec, Relationship, Resource, SchemaGraph, Traverse,
     },
-    driver::Driver,
+    driver::{Driver, FlatReadPlan, PoolConfig},
     engine::{
         BackendAdapter, BackendResult, BackendTransaction, Engine, EngineError, ExecutionContext,
     },
@@ -17,7 +17,7 @@ use sqlx::{
     QueryBuilder, Row, Sqlite, SqlitePool, Transaction, TypeInfo, ValueRef,
     sqlite::{SqlitePoolOptions, SqliteRow},
 };
-use std::{any::Any, collections::BTreeMap, sync::Arc, time::Duration};
+use std::{any::Any, collections::BTreeMap, sync::Arc};
 
 /// Map a [`sqlx::Error`] into [`EngineError`] (detecting SQLite constraint violations and
 /// retryable busy/locked/pool failures).
@@ -55,33 +55,18 @@ pub struct SqliteAdapter(pub SqlitePool);
 /// Pluggable [`Driver`] factory for SQLite (`sqlite://`).
 #[derive(Debug, Clone, Default)]
 pub struct SqliteDriver {
-    max_connections: Option<u32>,
-    acquire_timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-    max_lifetime: Option<Duration>,
+    pool: PoolConfig,
 }
 
 impl SqliteDriver {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn max_connections(mut self, max: u32) -> Self {
-        self.max_connections = Some(max);
-        self
-    }
-    pub fn acquire_timeout(mut self, timeout: Duration) -> Self {
-        self.acquire_timeout = Some(timeout);
-        self
-    }
-    pub fn idle_timeout(mut self, timeout: Duration) -> Self {
-        self.idle_timeout = Some(timeout);
-        self
-    }
-    pub fn max_lifetime(mut self, lifetime: Duration) -> Self {
-        self.max_lifetime = Some(lifetime);
-        self
-    }
 }
+
+// An in-memory database always uses exactly one long-lived connection; only
+// `acquire_timeout` applies to it.
+axion_db::impl_pool_config_builders!(SqliteDriver, pool);
 
 #[async_trait]
 impl Driver for SqliteDriver {
@@ -93,29 +78,42 @@ impl Driver for SqliteDriver {
     }
     async fn connect(&self, url: &str) -> Result<Arc<dyn BackendAdapter>, EngineError> {
         let mut opts = SqlitePoolOptions::new();
-        if url.contains(":memory:") {
+        let pool = if url.contains(":memory:") {
             opts = opts
                 .max_connections(1)
                 .idle_timeout(None)
                 .max_lifetime(None);
-            if let Some(timeout) = self.acquire_timeout {
+            if let Some(timeout) = self.pool.acquire_timeout {
                 opts = opts.acquire_timeout(timeout);
             }
+            opts.connect(url).await.map_err(sqlx_err)?
         } else {
-            if let Some(max) = self.max_connections {
-                opts = opts.max_connections(max);
+            opts = opts.max_connections(self.pool.max_connections.unwrap_or(16));
+            if let Some(min) = self.pool.min_connections {
+                opts = opts.min_connections(min);
             }
-            if let Some(timeout) = self.acquire_timeout {
+            if let Some(test) = self.pool.test_before_acquire {
+                opts = opts.test_before_acquire(test);
+            }
+            if let Some(timeout) = self.pool.acquire_timeout {
                 opts = opts.acquire_timeout(timeout);
             }
-            if let Some(timeout) = self.idle_timeout {
+            if let Some(timeout) = self.pool.idle_timeout {
                 opts = opts.idle_timeout(timeout);
             }
-            if let Some(lifetime) = self.max_lifetime {
+            if let Some(lifetime) = self.pool.max_lifetime {
                 opts = opts.max_lifetime(lifetime);
             }
-        }
-        let pool = opts.connect(url).await.map_err(sqlx_err)?;
+            let pool = opts.connect(url).await.map_err(sqlx_err)?;
+            // Enable WAL + NORMAL sync on file-backed SQLite so concurrent readers don't block.
+            let _ = sqlx::query("PRAGMA journal_mode = WAL;")
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("PRAGMA synchronous = NORMAL;")
+                .execute(&pool)
+                .await;
+            pool
+        };
         Ok(Arc::new(SqliteAdapter(pool)))
     }
 }
@@ -168,6 +166,11 @@ impl SqliteEngineExt for Engine {
 struct Unit(Transaction<'static, Sqlite>);
 #[async_trait]
 impl BackendAdapter for SqliteAdapter {
+    fn pool_status(&self) -> Option<(u64, u64)> {
+        let total = u64::from(self.0.size());
+        let idle = u64::try_from(self.0.num_idle()).unwrap_or(total).min(total);
+        Some((total - idle, idle))
+    }
     async fn discover(
         &self,
         namespaces: &[String],
@@ -193,6 +196,30 @@ impl BackendAdapter for SqliteAdapter {
         };
         Some(read_rows(&mut conn, resource, operation).await)
     }
+    async fn execute_direct_raw(
+        &self,
+        resource: &Resource,
+        operation: &Operation,
+        ctx: &ExecutionContext,
+    ) -> Option<Result<BackendResult, EngineError>> {
+        if operation.kind != "read" {
+            return None;
+        }
+        let mut conn = match self.0.acquire().await {
+            Ok(conn) => conn,
+            Err(err) => return Some(Err(sqlx_err(err))),
+        };
+        match FlatReadPlan::try_new(resource, operation, ctx, false) {
+            Some(Ok(plan)) => {
+                if let Some(res) = try_read_raw_json(&mut conn, resource, operation, &plan).await {
+                    return Some(res);
+                }
+            }
+            Some(Err(err)) => return Some(Err(err)),
+            None => (),
+        }
+        Some(read_rows(&mut conn, resource, operation).await)
+    }
     async fn exec_raw(&self, query: &str, _params: Value) -> Result<Value, EngineError> {
         let rows_affected = sqlx::query(query)
             .execute(&self.0)
@@ -211,6 +238,119 @@ impl BackendAdapter for SqliteAdapter {
         Some(self)
     }
 }
+fn sqlite_json_safe_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "string"
+            | "integer"
+            | "number"
+            | "uuid"
+            | "date"
+            | "time"
+            | "datetime"
+            | "duration"
+            | "enum"
+    )
+}
+
+fn sql_str_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Fast-path SQLite JSON aggregation (`json_group_array(json_object(...))`) returning a single
+/// `RawJson` string across `sqlx-sqlite`'s worker channel instead of N individual `SqliteRow`s.
+async fn try_read_raw_json(
+    conn: &mut sqlx::SqliteConnection,
+    r: &Resource,
+    op: &Operation,
+    plan: &FlatReadPlan<'_>,
+) -> Option<Result<BackendResult, EngineError>> {
+    let is_one = plan.is_single;
+    if is_one && (op.query.offset != 0 || !op.query.sort.is_empty()) {
+        return None;
+    }
+
+    // Resolve projected columns (or the full column list) and require each to be JSON-safe.
+    let cols: Vec<&Column> = if plan.columns.is_empty() {
+        r.columns.iter().collect()
+    } else {
+        plan.columns
+            .iter()
+            .map(|name| r.column(name))
+            .collect::<Option<_>>()?
+    };
+    if cols.is_empty()
+        || cols
+            .iter()
+            .any(|c| !sqlite_json_safe_kind(&c.logical_type.kind))
+    {
+        return None;
+    }
+
+    if let Err(err) = check_bind_count(
+        op.identity
+            .len()
+            .saturating_add(op.values.len())
+            .saturating_add(2),
+        &[&op.query.filters],
+        MAX_STATEMENT_PARAMS,
+    ) {
+        return Some(Err(err));
+    }
+
+    let select_cols = cols
+        .iter()
+        .map(|c| ident(&c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let json_obj_args = cols
+        .iter()
+        .map(|c| format!("{}, {}", sql_str_literal(&c.name), ident(&c.name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if is_one {
+        let mut q = QueryBuilder::new(format!(
+            "SELECT json_object({json_obj_args}) FROM {}",
+            table(r)
+        ));
+        if let Err(err) = predicate(&mut q, r, &op.identity, &op.query.filters, "", " WHERE ") {
+            return Some(Err(err));
+        }
+        q.push(" LIMIT 1");
+        let row: Option<(String,)> = match q.build_query_as().fetch_optional(conn).await {
+            Ok(row) => row,
+            Err(err) => return Some(Err(sqlx_err(err))),
+        };
+        return match row {
+            Some((json_str,)) => Some(Ok(BackendResult::RawJson(json_str))),
+            None => Some(Ok(BackendResult::Record(None))),
+        };
+    }
+
+    let mut q = QueryBuilder::new(format!(
+        "SELECT COALESCE(json_group_array(json_object({json_obj_args})), '[]') FROM (SELECT {select_cols} FROM {}",
+        table(r)
+    ));
+    if let Err(err) = predicate(&mut q, r, &op.identity, &op.query.filters, "", " WHERE ") {
+        return Some(Err(err));
+    }
+    if let Err(err) = seek(&mut q, r, op) {
+        return Some(Err(err));
+    }
+    order(&mut q, r, None, &op.query, "");
+    if let Err(err) = page(&mut q, &op.query) {
+        return Some(Err(err));
+    }
+    q.push(")");
+
+    let (json_str,): (String,) = match q.build_query_as().fetch_one(conn).await {
+        Ok(row) => row,
+        Err(err) => return Some(Err(sqlx_err(err))),
+    };
+    Some(Ok(BackendResult::RawJson(json_str)))
+}
+
 async fn read_rows(
     conn: &mut sqlx::SqliteConnection,
     r: &Resource,
@@ -222,9 +362,11 @@ async fn read_rows(
             .saturating_add(op.values.len())
             .saturating_add(2),
         &[&op.query.filters],
+        MAX_STATEMENT_PARAMS,
     )?;
     let mut q = QueryBuilder::new(format!("SELECT * FROM {}", table(r)));
     predicate(&mut q, r, &op.identity, &op.query.filters, "", " WHERE ")?;
+    seek(&mut q, r, op)?;
     order(&mut q, r, None, &op.query, "");
     page(&mut q, &op.query)?;
     Ok(BackendResult::Rows(
@@ -240,6 +382,25 @@ async fn read_rows(
 
 #[async_trait]
 impl BackendTransaction for Unit {
+    async fn lock(&mut self, r: &Resource, _: &[(String, Value)]) -> Result<(), EngineError> {
+        // SQLite locks the whole database: a write matching no row takes that lock, so a
+        // concurrent writer waits here instead of reading a record about to change.
+        let Some(key) = r.primary_key_columns.first() else {
+            return Err(EngineError::Unsupported(
+                "Resource has no primary key".into(),
+            ));
+        };
+        let sql = format!(
+            "UPDATE {} SET {key} = {key} WHERE 0",
+            table(r),
+            key = ident(key)
+        );
+        sqlx::query(&sql)
+            .execute(&mut *self.0)
+            .await
+            .map_err(sqlx_err)?;
+        Ok(())
+    }
     async fn execute(
         &mut self,
         r: &Resource,
@@ -254,6 +415,7 @@ impl BackendTransaction for Unit {
                 .saturating_add(op.values.len())
                 .saturating_add(2),
             &[&op.query.filters],
+            MAX_STATEMENT_PARAMS,
         )?;
         let mut q = QueryBuilder::new(match op.kind.as_str() {
             "create" => format!("INSERT INTO {}", table(r)),
@@ -333,6 +495,7 @@ impl BackendTransaction for Unit {
         check_bind_count(
             op.identity.len().saturating_add(2),
             &[&op.query.filters, &op.edge_filters],
+            MAX_STATEMENT_PARAMS,
         )?;
         if !matches!(rel.kind.as_str(), "foreign_key" | "edge") {
             return Err(EngineError::Unsupported(
@@ -423,12 +586,166 @@ impl BackendTransaction for Unit {
             })
             .collect()
     }
+    async fn traverse_batch(
+        &mut self,
+        source: &Resource,
+        target: &Resource,
+        backing: Option<&Resource>,
+        rel: &Relationship,
+        parent_keys: &[Vec<(String, Value)>],
+        op: &Traverse,
+    ) -> Result<Option<Vec<Vec<Value>>>, EngineError> {
+        if parent_keys.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let Some(q) = traverse_batch_query(source, target, backing, rel, parent_keys, op)? else {
+            return Ok(None);
+        };
+        let mut buckets: Vec<Vec<Value>> = parent_keys.iter().map(|_| Vec::new()).collect();
+        let rows = { q }
+            .build()
+            .fetch_all(&mut *self.0)
+            .await
+            .map_err(sqlx_err)?;
+        for row in &rows {
+            let parent: i64 = row.try_get("__axion_parent_idx").map_err(sqlx_err)?;
+            usize::try_from(parent)
+                .ok()
+                .and_then(|i| buckets.get_mut(i))
+                .ok_or_else(|| bad("Batched traversal parent index out of range"))?
+                .push(decode(target, row, Some("b"))?);
+        }
+        Ok(Some(buckets))
+    }
     async fn commit(self: Box<Self>) -> Result<(), EngineError> {
         Ok(self.0.commit().await.map_err(sqlx_err)?)
     }
     async fn rollback(self: Box<Self>) -> Result<(), EngineError> {
         Ok(self.0.rollback().await.map_err(sqlx_err)?)
     }
+}
+/// Bind budget of one batched traversal; beyond it the engine falls back to per-parent reads.
+const MAX_SQLITE_PARAMS: usize = 900;
+
+/// One statement for the children of every parent: the parent keys become a `VALUES` CTE and
+/// `ROW_NUMBER()` applies the per-parent offset and limit. `None` when this shape is unsupported.
+fn traverse_batch_query(
+    source: &Resource,
+    target: &Resource,
+    backing: Option<&Resource>,
+    rel: &Relationship,
+    parent_keys: &[Vec<(String, Value)>],
+    op: &Traverse,
+) -> Result<Option<QueryBuilder<'static, Sqlite>>, EngineError> {
+    if rel.kind != "foreign_key" || backing.is_some() || op.with_edge || !op.edge_filters.is_empty()
+    {
+        return Ok(None);
+    }
+    let (from, to) = match op.direction.as_str() {
+        "out" => (&rel.source_fields, &rel.target_fields),
+        "in" => (&rel.target_fields, &rel.source_fields),
+        _ => return Err(bad("Invalid traversal direction")),
+    };
+    if from.is_empty()
+        || from.len() != to.len()
+        || from.iter().any(|f| source.column(f).is_none())
+        || to.iter().any(|f| target.column(f).is_none())
+    {
+        return Err(bad("Invalid relationship join fields"));
+    }
+    if source.primary_key_columns.is_empty() {
+        return Ok(None);
+    }
+    // Join keys that are part of the parent identity come straight from VALUES; otherwise
+    // the parent table is joined on its primary key to read them.
+    let direct = from.iter().all(|f| source.primary_key_columns.contains(f));
+    let keys: &[String] = if direct {
+        from
+    } else {
+        &source.primary_key_columns
+    };
+    let binds = parent_keys.len().saturating_mul(keys.len() + 1) + 2;
+    if check_bind_count(binds, &[&op.query.filters], MAX_SQLITE_PARAMS).is_err() {
+        return Ok(None);
+    }
+
+    let key_names = (0..keys.len())
+        .map(|i| format!("__axion_k{i}"))
+        .collect::<Vec<_>>();
+    let mut q = QueryBuilder::<Sqlite>::new("WITH __axion_parents(__axion_parent_idx,");
+    q.push(key_names.join(",")).push(") AS (VALUES ");
+    for (index, identity) in parent_keys.iter().enumerate() {
+        axion_db::driver::complete_identity(source, identity)?;
+        q.push(if index == 0 { "(" } else { ",(" });
+        q.push_bind(i64::try_from(index).map_err(|_| bad("Batch too large"))?);
+        for key in keys {
+            let (_, value) = identity
+                .iter()
+                .find(|(name, _)| name == key)
+                .ok_or_else(|| bad("Complete identity required"))?;
+            q.push(",");
+            bind(&mut q, source, key, value)?;
+        }
+        q.push(")");
+    }
+
+    let columns = target
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("b.{} AS b{i}", ident(&c.name)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let order = order_keys(target, None, &op.query, "b");
+    let order = if order.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", order.join(","))
+    };
+    q.push(") SELECT * FROM (SELECT p.__axion_parent_idx AS __axion_parent_idx,")
+        .push(columns)
+        .push(",ROW_NUMBER() OVER (PARTITION BY p.__axion_parent_idx")
+        .push(order)
+        .push(") AS __axion_rn FROM __axion_parents p");
+    let on = |alias: &str, fields: &[String]| {
+        key_names
+            .iter()
+            .zip(fields)
+            .map(|(key, field)| format!("{alias}.{}=p.{key}", ident(field)))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    };
+    if direct {
+        q.push(" JOIN ")
+            .push(table(target))
+            .push(" b ON ")
+            .push(on("b", to));
+    } else {
+        let join = from
+            .iter()
+            .zip(to)
+            .map(|(a, b)| format!("a.{}=b.{}", ident(a), ident(b)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        q.push(" JOIN ")
+            .push(table(source))
+            .push(" a ON ")
+            .push(on("a", keys));
+        q.push(" JOIN ")
+            .push(table(target))
+            .push(" b ON ")
+            .push(join);
+    }
+    predicate(&mut q, target, &[], &op.query.filters, "b", " WHERE ")?;
+
+    let offset = i64::try_from(op.query.offset).map_err(|_| bad("Invalid offset"))?;
+    let limit = i64::try_from(op.query.limit).map_err(|_| bad("Invalid limit"))?;
+    q.push(") WHERE __axion_rn > ");
+    q.push_bind(offset);
+    q.push(" AND __axion_rn <= ");
+    q.push_bind(offset.saturating_add(limit));
+    q.push(" ORDER BY __axion_parent_idx ASC, __axion_rn ASC");
+    Ok(Some(q))
 }
 fn bad(s: impl Into<String>) -> EngineError {
     EngineError::Invalid(s.into())
@@ -453,6 +770,12 @@ fn order(
     spec: &QuerySpec,
     alias: &str,
 ) {
+    let keys = order_keys(r, b, spec, alias);
+    if !keys.is_empty() {
+        q.push(" ORDER BY ").push(keys.join(","));
+    }
+}
+fn order_keys(r: &Resource, b: Option<&Resource>, spec: &QuerySpec, alias: &str) -> Vec<String> {
     let mut keys = b
         .into_iter()
         .flat_map(|e| e.primary_key_columns.iter())
@@ -469,9 +792,7 @@ fn order(
             )
         }));
     }
-    if !keys.is_empty() {
-        q.push(" ORDER BY ").push(keys.join(","));
-    }
+    keys
 }
 fn page(q: &mut QueryBuilder<'_, Sqlite>, spec: &QuerySpec) -> Result<(), EngineError> {
     q.push(" LIMIT ")
@@ -480,7 +801,9 @@ fn page(q: &mut QueryBuilder<'_, Sqlite>, spec: &QuerySpec) -> Result<(), Engine
         .push_bind(i64::try_from(spec.offset).map_err(|_| bad("Invalid offset"))?);
     Ok(())
 }
-fn check_bind_count(initial: usize, filters: &[&[Filter]]) -> Result<(), EngineError> {
+/// SQLite's default bound-parameter ceiling for one statement.
+const MAX_STATEMENT_PARAMS: usize = 32_766;
+fn check_bind_count(initial: usize, filters: &[&[Filter]], max: usize) -> Result<(), EngineError> {
     let count = filters
         .iter()
         .flat_map(|f| f.iter())
@@ -491,9 +814,25 @@ fn check_bind_count(initial: usize, filters: &[&[Filter]]) -> Result<(), EngineE
                 _ => 1,
             })
         });
-    if count > 32_766 {
+    if count > max {
         return Err(bad("Too many query arguments"));
     }
+    Ok(())
+}
+/// Restrict a collection read to the rows after its keyset cursor.
+fn seek(q: &mut QueryBuilder<'_, Sqlite>, r: &Resource, op: &Operation) -> Result<(), EngineError> {
+    let groups = op.query.keyset();
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let filtered = !op.identity.is_empty() || !op.query.filters.is_empty();
+    q.push(if filtered { " AND (" } else { " WHERE (" });
+    for (i, group) in groups.iter().enumerate() {
+        q.push(if i == 0 { "(" } else { " OR (" });
+        predicate(q, r, &[], group, "", "")?;
+        q.push(")");
+    }
+    q.push(")");
     Ok(())
 }
 fn predicate(
@@ -613,11 +952,8 @@ fn bind(
     Ok(())
 }
 fn decode(r: &Resource, row: &SqliteRow, alias: Option<&str>) -> Result<Value, EngineError> {
-    let mut out = Map::new();
+    let mut out = Map::with_capacity(r.columns.len());
     for (i, col) in r.columns.iter().enumerate() {
-        let slot = alias.map(|a| format!("{a}{i}"));
-        let name = slot.as_deref().unwrap_or(&col.name);
-        let raw = row.try_get_raw(name).map_err(sqlx_err)?;
         let k = col.logical_type.kind.as_str();
         let decimal = |f: f64| {
             json!(format!(
@@ -626,35 +962,78 @@ fn decode(r: &Resource, row: &SqliteRow, alias: Option<&str>) -> Result<Value, E
                 f
             ))
         };
-        let v = if raw.is_null() {
-            Value::Null
-        } else {
-            match raw.type_info().name() {
-                "INTEGER" | "INT" | "BOOLEAN" => {
-                    let n: i64 = row.try_get_unchecked(name).map_err(sqlx_err)?;
-                    if k == "boolean" {
-                        json!(n != 0)
-                    } else if k == "decimal" {
-                        Value::String(n.to_string())
-                    } else {
-                        json!(n)
+        let v = if let Some(a) = alias {
+            let slot = format!("{a}{i}");
+            let raw = row.try_get_raw(slot.as_str()).map_err(sqlx_err)?;
+            if raw.is_null() {
+                Value::Null
+            } else {
+                match raw.type_info().name() {
+                    "INTEGER" | "INT" | "BOOLEAN" => {
+                        let n: i64 = row.try_get_unchecked(slot.as_str()).map_err(sqlx_err)?;
+                        if k == "boolean" {
+                            json!(n != 0)
+                        } else if k == "decimal" {
+                            Value::String(n.to_string())
+                        } else {
+                            json!(n)
+                        }
+                    }
+                    "REAL" | "FLOAT" => {
+                        let f: f64 = row.try_get_unchecked(slot.as_str()).map_err(sqlx_err)?;
+                        if k == "decimal" { decimal(f) } else { json!(f) }
+                    }
+                    "BLOB" => {
+                        let bytes: Vec<u8> =
+                            row.try_get_unchecked(slot.as_str()).map_err(sqlx_err)?;
+                        json!(URL_SAFE.encode(bytes))
+                    }
+                    _ => {
+                        let s: String = row.try_get_unchecked(slot.as_str()).map_err(sqlx_err)?;
+                        if k == "json" {
+                            serde_json::from_str(&s).map_err(|_| {
+                                EngineError::InvalidRecord("Invalid JSON value".into())
+                            })?
+                        } else {
+                            json!(s)
+                        }
                     }
                 }
-                "REAL" | "FLOAT" => {
-                    let f: f64 = row.try_get_unchecked(name).map_err(sqlx_err)?;
-                    if k == "decimal" { decimal(f) } else { json!(f) }
-                }
-                "BLOB" => {
-                    let bytes: Vec<u8> = row.try_get_unchecked(name).map_err(sqlx_err)?;
-                    json!(URL_SAFE.encode(bytes))
-                }
-                _ => {
-                    let s: String = row.try_get_unchecked(name).map_err(sqlx_err)?;
-                    if k == "json" {
-                        serde_json::from_str(&s)
-                            .map_err(|_| EngineError::InvalidRecord("Invalid JSON value".into()))?
-                    } else {
-                        json!(s)
+            }
+        } else {
+            // Positional index access avoids 2 column-name hash lookups per cell.
+            let raw = row.try_get_raw(i).map_err(sqlx_err)?;
+            if raw.is_null() {
+                Value::Null
+            } else {
+                match raw.type_info().name() {
+                    "INTEGER" | "INT" | "BOOLEAN" => {
+                        let n: i64 = row.try_get_unchecked(i).map_err(sqlx_err)?;
+                        if k == "boolean" {
+                            json!(n != 0)
+                        } else if k == "decimal" {
+                            Value::String(n.to_string())
+                        } else {
+                            json!(n)
+                        }
+                    }
+                    "REAL" | "FLOAT" => {
+                        let f: f64 = row.try_get_unchecked(i).map_err(sqlx_err)?;
+                        if k == "decimal" { decimal(f) } else { json!(f) }
+                    }
+                    "BLOB" => {
+                        let bytes: Vec<u8> = row.try_get_unchecked(i).map_err(sqlx_err)?;
+                        json!(URL_SAFE.encode(bytes))
+                    }
+                    _ => {
+                        let s: String = row.try_get_unchecked(i).map_err(sqlx_err)?;
+                        if k == "json" {
+                            serde_json::from_str(&s).map_err(|_| {
+                                EngineError::InvalidRecord("Invalid JSON value".into())
+                            })?
+                        } else {
+                            json!(s)
+                        }
                     }
                 }
             }
@@ -711,6 +1090,9 @@ async fn discover(
             projection: true,
             expansion: true,
             unset_fields: false,
+            keyset_types: ["integer", "string", "enum", "uuid"]
+                .map(str::to_owned)
+                .into(),
         },
         ..Default::default()
     };
@@ -1174,5 +1556,130 @@ mod tests {
             graph.resources.iter().any(|r| r.name == "items"),
             "in-memory table must persist across pool acquisitions"
         );
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use axion_db::contract::Sort;
+
+    const SCHEMA: [&str; 4] = [
+        "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES authors(id), title TEXT NOT NULL)",
+        "INSERT INTO authors VALUES (1, 'a'), (2, 'b'), (3, 'none')",
+        "INSERT INTO books VALUES (1, 1, 'e'), (2, 1, 'd'), (3, 2, 'c'), (4, 1, 'b'), (5, 2, 'a'), (6, NULL, 'z')",
+    ];
+
+    fn request(relation: &Relationship, direction: &str, offset: u64, limit: u64) -> Traverse {
+        Traverse {
+            relationship: relation.id.clone(),
+            query: QuerySpec {
+                filters: vec![Filter {
+                    field: if direction == "in" { "title" } else { "name" }.into(),
+                    operator: "ne".into(),
+                    value: json!("c"),
+                }],
+                sort: vec![Sort {
+                    field: "id".into(),
+                    descending: true,
+                }],
+                offset,
+                limit,
+                ..QuerySpec::default()
+            },
+            identity: Vec::new(),
+            direction: direction.into(),
+            edge_filters: Vec::new(),
+            with_edge: false,
+        }
+    }
+
+    fn keys(ids: &[i64]) -> Vec<Vec<(String, Value)>> {
+        ids.iter()
+            .map(|id| vec![("id".to_owned(), json!(id))])
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn batched_traversal_matches_per_parent_traversal() {
+        let adapter = adapter_with(&SCHEMA).await;
+        let graph = adapter.discover(&[], "default").await.unwrap();
+        let table = |name: &str| graph.resources.iter().find(|r| r.name == name).unwrap();
+        let relation = &graph.relationships[0];
+        let mut tx = adapter.begin().await.unwrap();
+        // "in" reads join keys from the parent identity; "out" has to join the parent table.
+        for (direction, source, target, parents) in [
+            ("in", table("authors"), table("books"), keys(&[1, 2, 3])),
+            ("out", table("books"), table("authors"), keys(&[1, 3, 6])),
+        ] {
+            for (offset, limit) in [(0, 10), (1, 1), (5, 2)] {
+                let mut op = request(relation, direction, offset, limit);
+                let batched = tx
+                    .traverse_batch(source, target, None, relation, &parents, &op)
+                    .await
+                    .unwrap()
+                    .expect("foreign keys batch");
+                let mut single = Vec::new();
+                for parent in &parents {
+                    op.identity = parent.clone();
+                    single.push(
+                        tx.traverse(source, target, None, relation, &op)
+                            .await
+                            .unwrap(),
+                    );
+                }
+                assert_eq!(batched, single, "{direction} offset {offset} limit {limit}");
+            }
+        }
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batched_query_shape_and_fallbacks() {
+        let adapter = adapter_with(&SCHEMA).await;
+        let graph = adapter.discover(&[], "default").await.unwrap();
+        let table = |name: &str| graph.resources.iter().find(|r| r.name == name).unwrap();
+        let (authors, books) = (table("authors"), table("books"));
+        let relation = &graph.relationships[0];
+        let mut op = request(relation, "in", 0, 5);
+        let build = |op: &Traverse, parents: &[Vec<(String, Value)>]| {
+            traverse_batch_query(authors, books, None, relation, parents, op).unwrap()
+        };
+
+        let sql = sql_text(build(&op, &keys(&[1, 2])).unwrap());
+        assert!(
+            sql.starts_with("WITH __axion_parents(__axion_parent_idx,__axion_k0) AS (VALUES (")
+        );
+        assert!(sql.contains(
+            "ROW_NUMBER() OVER (PARTITION BY p.__axion_parent_idx ORDER BY b.\"id\" DESC)"
+        ));
+        assert!(sql.contains("JOIN \"main\".\"books\" b ON b.\"author_id\"=p.__axion_k0"));
+        assert!(
+            !sql.contains("\"authors\""),
+            "direct keys skip the parent table"
+        );
+        assert!(sql.ends_with("ORDER BY __axion_parent_idx ASC, __axion_rn ASC"));
+
+        // Two binds per parent: 450 parents no longer fit the 900 parameter budget.
+        let many: Vec<i64> = (0..450).collect();
+        assert!(build(&op, &keys(&many)).is_none());
+        op.with_edge = true;
+        assert!(build(&op, &keys(&[1])).is_none());
+    }
+
+    async fn adapter_with(statements: &[&str]) -> Arc<dyn BackendAdapter> {
+        let adapter = SqliteDriver::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for statement in statements {
+            adapter.exec_raw(statement, Value::Null).await.unwrap();
+        }
+        adapter
+    }
+
+    fn sql_text(q: QueryBuilder<'static, Sqlite>) -> String {
+        q.sql().to_owned()
     }
 }

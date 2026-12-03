@@ -1,0 +1,5 @@
+error: `#[axion_routine]` requires an `async fn`
+ --> tests/ui/routine_not_async.rs:4:5
+  |
+4 | pub fn calc_credits(program_id: i64) -> i64 {}
+  |     ^^

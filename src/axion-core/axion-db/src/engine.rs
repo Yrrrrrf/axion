@@ -14,7 +14,7 @@ pub use crate::contract::ReadLimits;
 use crate::{
     contract::{
         Filter, Operation, QuerySpec, RecordRef, Relationship, Resource, ResourceId, Routine,
-        SchemaGraph, Traverse,
+        SchemaGraph, Sort, Traverse,
     },
     validation::{self, Purpose},
 };
@@ -138,6 +138,15 @@ pub trait BackendTransaction: Send {
         }
         traverse_fk(self, source, target, relationship, operation).await
     }
+    /// Hold a write lock on one record until the transaction ends, so that what is read next
+    /// stays current. Required for conditional writes ([`Engine::execute_http_if_with`]).
+    async fn lock(
+        &mut self,
+        _resource: &Resource,
+        _identity: &[(String, Value)],
+    ) -> Result<(), EngineError> {
+        Err(unsupported("Conditional writes unsupported by adapter"))
+    }
     /// Optional batched relationship traversal for level-order (BFS) expansion.
     ///
     /// Returns `Ok(Some(grouped))` with one `Vec<Value>` per entry in `parent_keys`, or
@@ -202,11 +211,17 @@ pub trait BackendAdapter: Send + Sync {
     ) -> Option<Result<BackendResult, EngineError>> {
         self.execute_direct(resource, operation, ctx).await
     }
-    /// Optional hook to invalidate adapter-side metadata caches when [`Engine::with_graph`] swaps the graph.
+    /// Optional hook to invalidate adapter-side metadata caches. [`Engine::with_graph`] calls it
+    /// when the new graph adds or redefines a resource or routine; removing some, or narrowing
+    /// `supported_operations`, keeps the caches that discovery filled.
     fn invalidate_cache(&self) {}
     /// Optional driver-native raw query escape hatch (SQL, SurrealQL, etc.).
     async fn exec_raw(&self, _query: &str, _params: Value) -> Result<Value, EngineError> {
         Err(unsupported("Adapter does not support raw query execution"))
+    }
+    /// `(active, idle)` connections of the adapter's pool, when it has one to report.
+    fn pool_status(&self) -> Option<(u64, u64)> {
+        None
     }
     async fn ping(&self) -> bool;
     fn fork(&self) -> Result<Arc<dyn BackendAdapter>, EngineError> {
@@ -241,6 +256,28 @@ pub trait BackendAdapter: Send + Sync {
             .decoded_identity_for_spec(&resource.identity_spec)
             .map_err(|e| invalid(e.to_string()))
     }
+}
+
+/// Whether every resource and routine of `new` is already defined identically in `old`, so
+/// metadata that an adapter derived from `old` is still valid for `new`.
+fn definitions_unchanged(old: &SchemaGraph, new: &SchemaGraph) -> bool {
+    let known: HashMap<_, _> = old
+        .resources
+        .iter()
+        .map(|r| ((&r.schema, &r.name, &r.kind), r))
+        .collect();
+    old.source == new.source
+        && new.resources.iter().all(|r| {
+            known
+                .get(&(&r.schema, &r.name, &r.kind))
+                .is_some_and(|&previous| {
+                    *r == Resource {
+                        supported_operations: r.supported_operations.clone(),
+                        ..previous.clone()
+                    }
+                })
+        })
+        && new.routines.iter().all(|r| old.routines.contains(r))
 }
 
 fn index_resources(graph: &SchemaGraph) -> Arc<HashMap<ResourceId, usize>> {
@@ -284,7 +321,9 @@ impl Engine {
     }
     pub fn with_graph(&self, graph: SchemaGraph) -> Result<Self, EngineError> {
         graph.validate().map_err(|e| invalid(e.to_string()))?;
-        self.adapter.invalidate_cache();
+        if !definitions_unchanged(&self.graph, &graph) {
+            self.adapter.invalidate_cache();
+        }
         let resource_index = index_resources(&graph);
         Ok(Self {
             graph: Arc::new(graph),
@@ -304,6 +343,10 @@ impl Engine {
         )
         .await?
         .with_limits(self.limits.clone())
+    }
+    /// See [`BackendAdapter::pool_status`].
+    pub fn pool_status(&self) -> Option<(u64, u64)> {
+        self.adapter.pool_status()
     }
     pub async fn ping(&self) -> bool {
         self.adapter.ping().await
@@ -412,13 +455,63 @@ impl Engine {
                 .map_err(|e| bad_record(format!("Invalid raw JSON from adapter: {e}"))),
         }
     }
-    async fn run_raw(
+    /// Canonical bytes of one record, independent of how a driver formatted it. This is the
+    /// basis for entity tags: equal records always give equal bytes.
+    pub fn canonical_record(
+        &self,
+        resource: &ResourceId,
+        record: Value,
+    ) -> Result<Vec<u8>, EngineError> {
+        canonical_record(self.resource(resource)?, record)
+    }
+    /// Run an `update` or `delete` only if `precondition` accepts the canonical bytes of the
+    /// current record. The record is locked, read, checked and written in one transaction.
+    ///
+    /// Returns `Ok(None)`, changing nothing, when the precondition fails or the record is gone.
+    /// Backends without [`BackendTransaction::lock`] return [`EngineError::Unsupported`].
+    pub async fn execute_http_if_with<F>(
         &self,
         mut operation: Operation,
-        http: bool,
         ctx: &ExecutionContext,
-        allow_raw: bool,
-    ) -> Result<HttpResult, EngineError> {
+        precondition: F,
+    ) -> Result<Option<Value>, EngineError>
+    where
+        F: FnOnce(&[u8]) -> bool + Send,
+    {
+        if !matches!(operation.kind.as_str(), "update" | "delete") {
+            return Err(invalid("Preconditions apply to updates and deletes"));
+        }
+        let resource = self.prepare(&mut operation)?;
+        let read = read_operation(
+            operation.resource.clone(),
+            QuerySpec {
+                limit: 2,
+                ..QuerySpec::default()
+            },
+            operation.identity.clone(),
+        );
+        let mut tx = self.adapter.begin_with(ctx).await?;
+        let result = async {
+            tx.lock(resource, &operation.identity).await?;
+            let current = match tx.execute(resource, &read).await? {
+                BackendResult::Rows(mut rows) if rows.len() <= 1 => rows.pop(),
+                BackendResult::Record(record) => record,
+                _ => return Err(bad_record("Adapter read must return one record")),
+            };
+            let Some(current) = current else {
+                return Ok(None);
+            };
+            if !precondition(&canonical_record(resource, current)?) {
+                return Ok(None);
+            }
+            let result = tx.execute(resource, &operation).await?;
+            shape_mutation_result(resource, &operation.kind, result, true).map(Some)
+        }
+        .await;
+        finish(tx, result).await
+    }
+    /// Validate an operation and normalize its identity and values in place.
+    fn prepare(&self, operation: &mut Operation) -> Result<&Resource, EngineError> {
         operation.validate().map_err(|e| invalid(e.to_string()))?;
         let resource = self.resource(&operation.resource)?;
         if !self.supports(resource, &operation.kind) {
@@ -428,7 +521,7 @@ impl Engine {
         {
             operation.identity = self
                 .adapter
-                .normalize_identity(resource, operation.identity)?;
+                .normalize_identity(resource, std::mem::take(&mut operation.identity))?;
         }
         match operation.kind.as_str() {
             "create" | "update" => {
@@ -437,7 +530,8 @@ impl Engine {
                 } else {
                     Purpose::Update
                 };
-                let value = Value::Object(operation.values.into_iter().collect());
+                let values = std::mem::take(&mut operation.values);
+                let value = Value::Object(values.into_iter().collect());
                 operation.values = object(validation::normalize_record(resource, purpose, value)?)?
                     .into_iter()
                     .collect();
@@ -451,6 +545,16 @@ impl Engine {
             "read" | "delete" => return Err(invalid("Values require a mutation")),
             _ => return Err(unsupported("Operation unsupported")),
         }
+        Ok(resource)
+    }
+    async fn run_raw(
+        &self,
+        mut operation: Operation,
+        http: bool,
+        ctx: &ExecutionContext,
+        allow_raw: bool,
+    ) -> Result<HttpResult, EngineError> {
+        let resource = self.prepare(&mut operation)?;
         if operation.kind == "read" {
             self.validate_query(resource, &mut operation.query, 0)?;
             if operation.query.expand.is_empty() {
@@ -559,6 +663,9 @@ impl Engine {
     }
     pub async fn traverse(&self, mut op: Traverse) -> Result<Value, EngineError> {
         op.validate().map_err(|e| invalid(e.to_string()))?;
+        if !op.query.after.is_empty() {
+            return Err(invalid("Cursors apply to collection reads only"));
+        }
         let ep = self.traversal(&op.relationship, &op.direction)?;
         self.validate_edge(ep.backing, &mut op.edge_filters, op.with_edge)?;
         if op.with_edge && op.query.result.cardinality != "many" {
@@ -691,6 +798,66 @@ impl Engine {
         }
         Ok(())
     }
+    /// The total order keyset pagination follows for `resource`: the requested `sort` followed
+    /// by any identity components it lacks. Fails when the backend or a key cannot support it.
+    pub fn keyset_sort(
+        &self,
+        resource: &Resource,
+        mut sort: Vec<Sort>,
+    ) -> Result<Vec<Sort>, EngineError> {
+        let types = &self.graph.capabilities.keyset_types;
+        if types.is_empty() || resource.identity_spec.components.is_empty() {
+            return Err(unsupported("Keyset pagination unsupported"));
+        }
+        for name in resource.identity_spec.names() {
+            if !sort.iter().any(|s| s.field == name) {
+                sort.push(Sort {
+                    field: name.into(),
+                    descending: false,
+                });
+            }
+        }
+        for key in &sort {
+            let column = resource
+                .column(&key.field)
+                .ok_or_else(|| invalid("Unknown sort field"))?;
+            // NULLs have no portable position. Identity components are never null, even when
+            // a catalog reports their column as nullable.
+            let identity = resource.identity_spec.names().any(|n| n == column.name);
+            if (column.is_nullable && !identity)
+                || !types.contains(&validation::column_type(column).kind)
+            {
+                return Err(invalid("Field cannot be a cursor sort key"));
+            }
+        }
+        Ok(sort)
+    }
+    fn validate_cursor(
+        &self,
+        resource: &Resource,
+        query: &mut QuerySpec,
+        depth: usize,
+    ) -> Result<(), EngineError> {
+        if query.after.is_empty() {
+            return Ok(());
+        }
+        if depth != 0
+            || query.offset != 0
+            || query.after.len() != query.sort.len()
+            || self.keyset_sort(resource, query.sort.clone())? != query.sort
+        {
+            return Err(invalid("Invalid cursor"));
+        }
+        for (key, value) in query.sort.iter().zip(&mut query.after) {
+            let column = resource
+                .column(&key.field)
+                .filter(|_| !value.is_null())
+                .ok_or_else(|| invalid("Invalid cursor"))?;
+            let logical = validation::column_type(column);
+            *value = validation::normalize_value(&logical, std::mem::take(value), false)?;
+        }
+        Ok(())
+    }
     fn validate_query(
         &self,
         resource: &Resource,
@@ -706,6 +873,7 @@ impl Engine {
             return Err(invalid("Invalid pagination"));
         }
         validation::normalize_filters(resource, caps, &mut query.filters)?;
+        self.validate_cursor(resource, query, depth)?;
         if (!caps.sorting && !query.sort.is_empty())
             || query
                 .sort
@@ -806,33 +974,10 @@ impl<'a> Reader<'a> {
             let backing = ep
                 .backing
                 .ok_or_else(|| invalid("Relationship has no edge resource"))?;
-            let mut out = Vec::with_capacity(rows.len());
-            for pair in rows {
-                let mut pair = object(pair).map_err(|_| bad_record("Invalid edge result"))?;
-                if pair.len() != 2 {
-                    return Err(bad_record("Invalid edge result"));
-                }
-                let record = pair
-                    .remove("record")
-                    .ok_or_else(|| bad_record("Invalid edge result"))?;
-                let edge = pair
-                    .remove("edge")
-                    .ok_or_else(|| bad_record("Invalid edge result"))?;
-                let identity = self.row_identity(backing, &edge)?;
-                let reference = self
-                    .engine
-                    .adapter
-                    .encode_reference(
-                        backing,
-                        backing.resource_id(&self.engine.graph.source),
-                        identity,
-                    )
-                    .map_err(|_| bad_record("Invalid edge identity"))?;
-                let edge = validation::normalize_record(backing, Purpose::Read, edge)?;
-                let record = self.shape(ep.target, vec![record], &query).await?;
-                out.push(json!({"record":record[0],"edge":edge,"ref":reference}));
-            }
-            Ok(Value::Array(out))
+            let mut shaped = self
+                .shape_edge_groups(ep.target, backing, vec![rows], &query)
+                .await?;
+            Ok(shaped.pop().unwrap_or(Value::Null))
         })
     }
     fn row_identity(
@@ -855,176 +1000,260 @@ impl<'a> Reader<'a> {
             .normalize_identity(resource, values)
             .map_err(|_| bad_record("Invalid adapter identity"))
     }
-    fn shape_with_edge<'b>(
-        &'b mut self,
-        target: &'b Resource,
-        backing: &'b Resource,
-        rows: Vec<Value>,
-        query: &'b QuerySpec,
-    ) -> BoxFuture<'b, Result<Value, EngineError>> {
-        Box::pin(async move {
-            let mut out = Vec::with_capacity(rows.len());
-            for pair in rows {
-                let mut pair = object(pair).map_err(|_| bad_record("Invalid edge result"))?;
-                if pair.len() != 2 {
-                    return Err(bad_record("Invalid edge result"));
-                }
-                let record = pair
-                    .remove("record")
-                    .ok_or_else(|| bad_record("Invalid edge result"))?;
-                let edge = pair
-                    .remove("edge")
-                    .ok_or_else(|| bad_record("Invalid edge result"))?;
-                let identity = self.row_identity(backing, &edge)?;
-                let reference = self
-                    .engine
-                    .adapter
-                    .encode_reference(
-                        backing,
-                        backing.resource_id(&self.engine.graph.source),
-                        identity,
-                    )
-                    .map_err(|_| bad_record("Invalid edge identity"))?;
-                let edge = validation::normalize_record(backing, Purpose::Read, edge)?;
-                let record = self.shape(target, vec![record], query).await?;
-                out.push(json!({"record": record[0], "edge": edge, "ref": reference}));
+    /// Shape groups of `{record, edge}` pairs into one array per group. The
+    /// records of every group are shaped in a single pass, so their nested
+    /// expansions are batched together.
+    async fn shape_edge_groups(
+        &mut self,
+        target: &Resource,
+        backing: &Resource,
+        groups: Vec<Vec<Value>>,
+        query: &QuerySpec,
+    ) -> Result<Vec<Value>, EngineError> {
+        let lens: Vec<usize> = groups.iter().map(Vec::len).collect();
+        let total = lens.iter().sum();
+        let mut records = Vec::with_capacity(total);
+        let mut edges = Vec::with_capacity(total);
+        for pair in groups.into_iter().flatten() {
+            let mut pair = object(pair).map_err(|_| bad_record("Invalid edge result"))?;
+            if pair.len() != 2 {
+                return Err(bad_record("Invalid edge result"));
             }
-            Ok(Value::Array(out))
-        })
+            let record = pair
+                .remove("record")
+                .ok_or_else(|| bad_record("Invalid edge result"))?;
+            let edge = pair
+                .remove("edge")
+                .ok_or_else(|| bad_record("Invalid edge result"))?;
+            let identity = self.row_identity(backing, &edge)?;
+            let reference = self
+                .engine
+                .adapter
+                .encode_reference(
+                    backing,
+                    backing.resource_id(&self.engine.graph.source),
+                    identity,
+                )
+                .map_err(|_| bad_record("Invalid edge identity"))?;
+            let reference =
+                serde_json::to_value(reference).map_err(|_| bad_record("Invalid edge identity"))?;
+            let edge = validation::normalize_record(backing, Purpose::Read, edge)?;
+            // Each record is its own group: cardinality applies per record.
+            records.push(vec![record]);
+            edges.push((edge, reference));
+        }
+        let records = self.shape_groups(target, records, query).await?;
+        let mut pairs = records.into_iter().zip(edges);
+        Ok(lens
+            .into_iter()
+            .map(|len| {
+                Value::Array(
+                    pairs
+                        .by_ref()
+                        .take(len)
+                        .map(|(record, (edge, reference))| {
+                            let record = match record {
+                                Value::Array(items) => {
+                                    items.into_iter().next().unwrap_or(Value::Null)
+                                }
+                                _ => Value::Null,
+                            };
+                            let mut out = Map::new();
+                            out.insert("record".into(), record);
+                            out.insert("edge".into(), edge);
+                            out.insert("ref".into(), reference);
+                            Value::Object(out)
+                        })
+                        .collect(),
+                )
+            })
+            .collect())
     }
-    fn shape<'b>(
+    async fn shape(
+        &mut self,
+        resource: &Resource,
+        rows: Vec<Value>,
+        q: &QuerySpec,
+    ) -> Result<Value, EngineError> {
+        let mut shaped = self.shape_groups(resource, vec![rows], q).await?;
+        Ok(shaped.pop().unwrap_or(Value::Null))
+    }
+    /// Shape sibling result groups (one per parent) as one level, so that each
+    /// nested expansion costs one batch per level instead of one per parent.
+    fn shape_groups<'b>(
         &'b mut self,
         resource: &'b Resource,
-        rows: Vec<Value>,
+        groups: Vec<Vec<Value>>,
         q: &'b QuerySpec,
-    ) -> BoxFuture<'b, Result<Value, EngineError>> {
+    ) -> BoxFuture<'b, Result<Vec<Value>, EngineError>> {
         Box::pin(async move {
             let many = q.result.cardinality == "many";
-            if !many && rows.len() > 1 {
+            if !many && groups.iter().any(|rows| rows.len() > 1) {
                 return Err(invalid("Result cardinality exceeded"));
             }
-            let needs_expand = q.result.cardinality != "scalar" && !q.expand.is_empty();
-            let mut out = Vec::with_capacity(rows.len());
-            let mut identities = if needs_expand {
-                Vec::with_capacity(rows.len())
-            } else {
-                Vec::new()
-            };
-            for row in rows {
-                if needs_expand {
-                    identities.push(self.row_identity(resource, &row)?);
-                }
-                out.push(shape_row(resource, row, q)?);
-            }
-
-            if needs_expand && !out.is_empty() {
-                // Deduplicate parent identities across the page so shared keys are queried once,
-                // while tracking occurrence counts so node budgets charge every emitted copy.
-                let mut unique_keys: Vec<Vec<(String, Value)>> = Vec::new();
-                let mut group_counts: Vec<usize> = Vec::new();
-                let mut key_lookup: HashMap<String, usize> = HashMap::new();
-                let mut parent_to_unique: Vec<usize> = Vec::with_capacity(identities.len());
-                for id in &identities {
-                    let sig = serde_json::to_string(id)
-                        .map_err(|_| bad_record("Invalid parent identity"))?;
-                    let idx = match key_lookup.get(&sig).copied() {
-                        Some(idx) => {
-                            group_counts[idx] += 1;
-                            idx
-                        }
-                        None => {
-                            let idx = unique_keys.len();
-                            key_lookup.insert(sig, idx);
-                            unique_keys.push(id.clone());
-                            group_counts.push(1);
-                            idx
-                        }
-                    };
-                    parent_to_unique.push(idx);
-                }
-
-                for e in &q.expand {
-                    let ep = self.engine.traversal(&e.relationship, &e.direction)?;
-                    let batch_op = Traverse {
-                        relationship: e.relationship.clone(),
-                        query: raw_query(&e.query),
-                        identity: Vec::new(),
-                        direction: e.direction.clone(),
-                        edge_filters: e.edge_filters.clone(),
-                        with_edge: e.with_edge,
-                    };
-
-                    // Enforce query budget BEFORE invoking the driver.
-                    if self.queries >= self.engine.limits.max_queries {
-                        return Err(invalid("Expansion query budget exceeded"));
-                    }
-
-                    if let Some(grouped) = self
-                        .tx
-                        .traverse_batch(
-                            ep.source,
-                            ep.target,
-                            ep.backing,
-                            ep.relation,
-                            &unique_keys,
-                            &batch_op,
-                        )
-                        .await?
-                    {
-                        self.query()?;
-                        if grouped.len() != unique_keys.len() {
-                            return Err(bad_record(
-                                "Adapter returned mismatched batch traversal groups",
-                            ));
-                        }
-                        let mut shaped_groups = Vec::with_capacity(grouped.len());
-                        for (group_idx, child_rows) in grouped.into_iter().enumerate() {
-                            for _ in 0..group_counts[group_idx] {
-                                self.account(&child_rows, e.query.limit, e.with_edge)?;
-                            }
-                            let shaped = if e.with_edge {
-                                let backing = ep
-                                    .backing
-                                    .ok_or_else(|| invalid("Relationship has no edge resource"))?;
-                                self.shape_with_edge(ep.target, backing, child_rows, &e.query)
-                                    .await?
-                            } else {
-                                self.shape(ep.target, child_rows, &e.query).await?
-                            };
-                            shaped_groups.push(shaped);
-                        }
-                        for (parent_idx, data) in out.iter_mut().enumerate() {
-                            let group_idx = parent_to_unique[parent_idx];
-                            data.as_object_mut()
-                                .ok_or_else(|| bad_record("Invalid adapter record"))?
-                                .insert(e.alias.clone(), shaped_groups[group_idx].clone());
-                        }
+            let lens: Vec<usize> = groups.iter().map(Vec::len).collect();
+            let rows = groups.into_iter().flatten().collect();
+            let mut shaped = self.shape_rows(resource, rows, q).await?.into_iter();
+            Ok(lens
+                .into_iter()
+                .map(|len| {
+                    let mut group = shaped.by_ref().take(len);
+                    if many {
+                        Value::Array(group.collect())
                     } else {
-                        for (parent_idx, data) in out.iter_mut().enumerate() {
-                            let nested = self
-                                .related(Traverse {
-                                    relationship: e.relationship.clone(),
-                                    query: e.query.clone(),
-                                    identity: identities[parent_idx].clone(),
-                                    direction: e.direction.clone(),
-                                    edge_filters: e.edge_filters.clone(),
-                                    with_edge: e.with_edge,
-                                })
-                                .await?;
-                            data.as_object_mut()
-                                .ok_or_else(|| bad_record("Invalid adapter record"))?
-                                .insert(e.alias.clone(), nested);
-                        }
+                        group.next().unwrap_or(Value::Null)
                     }
+                })
+                .collect())
+        })
+    }
+    /// Normalize and project every row, then attach its expansions.
+    async fn shape_rows(
+        &mut self,
+        resource: &Resource,
+        rows: Vec<Value>,
+        q: &QuerySpec,
+    ) -> Result<Vec<Value>, EngineError> {
+        let needs_expand = q.result.cardinality != "scalar" && !q.expand.is_empty();
+        let mut out = Vec::with_capacity(rows.len());
+        let mut identities = if needs_expand {
+            Vec::with_capacity(rows.len())
+        } else {
+            Vec::new()
+        };
+        for row in rows {
+            if needs_expand {
+                identities.push(self.row_identity(resource, &row)?);
+            }
+            out.push(shape_row(resource, row, q)?);
+        }
+        if !needs_expand || out.is_empty() {
+            return Ok(out);
+        }
+
+        // Deduplicate parent identities across the level so shared keys are queried once,
+        // while tracking occurrence counts so node budgets charge repeated copies.
+        let mut unique_keys: Vec<Vec<(String, Value)>> = Vec::new();
+        let mut group_counts: Vec<usize> = Vec::new();
+        let mut key_lookup: HashMap<String, usize> = HashMap::new();
+        let mut parent_to_unique: Vec<usize> = Vec::with_capacity(identities.len());
+        for id in &identities {
+            let sig =
+                serde_json::to_string(id).map_err(|_| bad_record("Invalid parent identity"))?;
+            let idx = match key_lookup.get(&sig).copied() {
+                Some(idx) => {
+                    group_counts[idx] += 1;
+                    idx
                 }
+                None => {
+                    let idx = unique_keys.len();
+                    key_lookup.insert(sig, idx);
+                    unique_keys.push(id.clone());
+                    group_counts.push(1);
+                    idx
+                }
+            };
+            parent_to_unique.push(idx);
+        }
+
+        for e in &q.expand {
+            let ep = self.engine.traversal(&e.relationship, &e.direction)?;
+            let batch_op = Traverse {
+                relationship: e.relationship.clone(),
+                query: raw_query(&e.query),
+                identity: Vec::new(),
+                direction: e.direction.clone(),
+                edge_filters: e.edge_filters.clone(),
+                with_edge: e.with_edge,
+            };
+
+            // Enforce query budget BEFORE invoking the driver.
+            if self.queries >= self.engine.limits.max_queries {
+                return Err(invalid("Expansion query budget exceeded"));
             }
 
-            Ok(if many {
-                Value::Array(out)
+            if let Some(grouped) = self
+                .tx
+                .traverse_batch(
+                    ep.source,
+                    ep.target,
+                    ep.backing,
+                    ep.relation,
+                    &unique_keys,
+                    &batch_op,
+                )
+                .await?
+            {
+                self.query()?;
+                if grouped.len() != unique_keys.len() {
+                    return Err(bad_record(
+                        "Adapter returned mismatched batch traversal groups",
+                    ));
+                }
+                for (child_rows, &count) in grouped.iter().zip(&group_counts) {
+                    for _ in 0..count {
+                        self.account(child_rows, e.query.limit, e.with_edge)?;
+                    }
+                }
+                let mut shaped_groups = if e.with_edge {
+                    let backing = ep
+                        .backing
+                        .ok_or_else(|| invalid("Relationship has no edge resource"))?;
+                    self.shape_edge_groups(ep.target, backing, grouped, &e.query)
+                        .await?
+                } else {
+                    self.shape_groups(ep.target, grouped, &e.query).await?
+                };
+                // The last parent using a group takes it; only earlier ones copy it.
+                let mut pending = group_counts.clone();
+                for (data, &group) in out.iter_mut().zip(&parent_to_unique) {
+                    pending[group] -= 1;
+                    let children = if pending[group] == 0 {
+                        std::mem::take(&mut shaped_groups[group])
+                    } else {
+                        shaped_groups[group].clone()
+                    };
+                    data.as_object_mut()
+                        .ok_or_else(|| bad_record("Invalid adapter record"))?
+                        .insert(e.alias.clone(), children);
+                }
             } else {
-                out.pop().unwrap_or(Value::Null)
-            })
-        })
+                for (data, identity) in out.iter_mut().zip(&identities) {
+                    let nested = self
+                        .related(Traverse {
+                            relationship: e.relationship.clone(),
+                            query: e.query.clone(),
+                            identity: identity.clone(),
+                            direction: e.direction.clone(),
+                            edge_filters: e.edge_filters.clone(),
+                            with_edge: e.with_edge,
+                        })
+                        .await?;
+                    data.as_object_mut()
+                        .ok_or_else(|| bad_record("Invalid adapter record"))?
+                        .insert(e.alias.clone(), nested);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+fn canonical_record(resource: &Resource, record: Value) -> Result<Vec<u8>, EngineError> {
+    let mut record = validation::normalize_record(resource, Purpose::Read, record)?;
+    canonical_numbers(&mut record);
+    serde_json::to_vec(&record).map_err(|_| bad_record("Failed to serialize record"))
+}
+/// Backends print the same float differently (`1e+20`, `100000000000000000000.0`).
+fn canonical_numbers(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.as_str().contains(['.', 'e', 'E']) => {
+            if let Some(float) = n.as_f64().and_then(serde_json::Number::from_f64) {
+                *n = float;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(canonical_numbers),
+        Value::Object(map) => map.values_mut().for_each(canonical_numbers),
+        _ => (),
     }
 }
 fn shape_row(resource: &Resource, row: Value, q: &QuerySpec) -> Result<Value, EngineError> {
@@ -1293,7 +1522,9 @@ mod wave2_tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[derive(Default)]
     struct BatchMockAdapter {
+        invalidations: Arc<AtomicUsize>,
         batch_calls: Arc<AtomicUsize>,
         raw_tx_calls: Arc<AtomicUsize>,
     }
@@ -1328,7 +1559,7 @@ mod wave2_tests {
         async fn traverse_batch(
             &mut self,
             _source: &Resource,
-            _target: &Resource,
+            target: &Resource,
             _backing: Option<&Resource>,
             _relationship: &Relationship,
             parent_keys: &[Vec<(String, Value)>],
@@ -1339,7 +1570,11 @@ mod wave2_tests {
                 .iter()
                 .map(|key| {
                     let pid = key[0].1.as_i64().unwrap();
-                    vec![json!({"id": pid * 10, "parent_id": pid})]
+                    if target.name == "parents" {
+                        vec![json!({"id": pid, "name": "p"})]
+                    } else {
+                        vec![json!({"id": pid * 10, "parent_id": pid})]
+                    }
                 })
                 .collect();
             Ok(Some(grouped))
@@ -1457,6 +1692,10 @@ mod wave2_tests {
             }))
         }
 
+        fn invalidate_cache(&self) {
+            self.invalidations.fetch_add(1, Ordering::SeqCst);
+        }
+
         async fn ping(&self) -> bool {
             true
         }
@@ -1467,6 +1706,7 @@ mod wave2_tests {
         let batch_calls = Arc::new(AtomicUsize::new(0));
         let raw_tx_calls = Arc::new(AtomicUsize::new(0));
         let adapter = Arc::new(BatchMockAdapter {
+            invalidations: Default::default(),
             batch_calls: batch_calls.clone(),
             raw_tx_calls: raw_tx_calls.clone(),
         });
@@ -1528,6 +1768,73 @@ mod wave2_tests {
                 .unwrap();
             assert!(matches!(res, HttpResult::RawJson(_)));
             assert_eq!(raw_tx_calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn nested_expansion_costs_one_batch_per_level() {
+        tokio_test::block_on(async {
+            let batch_calls = Arc::new(AtomicUsize::new(0));
+            let adapter = Arc::new(BatchMockAdapter {
+                batch_calls: batch_calls.clone(),
+                ..Default::default()
+            });
+            let engine = Engine::discover(adapter, vec!["public".into()], "default")
+                .await
+                .unwrap();
+            let back = Expand {
+                alias: "parent".into(),
+                relationship: "rel_a".into(),
+                direction: "in".into(),
+                ..Expand::default()
+            };
+            let children = Expand {
+                alias: "a".into(),
+                relationship: "rel_a".into(),
+                query: QuerySpec {
+                    expand: vec![back],
+                    ..QuerySpec::default()
+                },
+                ..Expand::default()
+            };
+            let op = Operation {
+                kind: "read".into(),
+                resource: engine.graph().resources[0].resource_id("default"),
+                query: QuerySpec {
+                    limit: 50,
+                    expand: vec![children],
+                    ..QuerySpec::default()
+                },
+                ..Operation::default()
+            };
+            let result = engine.execute(op).await.unwrap();
+            assert_eq!(batch_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(result[49]["a"][0]["parent"][0]["id"], json!(500));
+        });
+    }
+
+    #[test]
+    fn with_graph_keeps_adapter_caches_unless_definitions_change() {
+        tokio_test::block_on(async {
+            let invalidations = Arc::new(AtomicUsize::new(0));
+            let adapter = Arc::new(BatchMockAdapter {
+                invalidations: invalidations.clone(),
+                ..Default::default()
+            });
+            let engine = Engine::discover(adapter, vec!["public".into()], "default")
+                .await
+                .unwrap();
+
+            // Narrowing what is exposed leaves every remaining definition valid.
+            let mut narrowed = engine.graph().clone();
+            narrowed.resources[0].supported_operations.clear();
+            engine.with_graph(narrowed).unwrap();
+            assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+
+            let mut redefined = engine.graph().clone();
+            redefined.resources[0].columns[1].sql_type = "varchar".into();
+            engine.with_graph(redefined).unwrap();
+            assert_eq!(invalidations.load(Ordering::SeqCst), 1);
         });
     }
 }

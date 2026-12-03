@@ -4,6 +4,7 @@
 //! [`SchemaGraph`] or a serialized JSON snapshot from `GET /dt/graph` and emits
 //! standalone, dependency-free target declarations in memory.
 
+mod client;
 mod typescript;
 
 use axion_db::contract::{CONTRACT_VERSION, ResourceId, SchemaGraph};
@@ -15,6 +16,8 @@ use serde_json::Value;
 pub enum Target {
     /// Standalone TypeScript declaration file (`.d.ts`).
     TypeScript,
+    /// TypeScript module (`.ts`): the declarations plus a dependency-free `fetch` client.
+    TypeScriptClient,
 }
 
 /// Structured errors returned by [`generate`] and [`generate_from_json`].
@@ -58,7 +61,8 @@ pub fn generate(graph: &SchemaGraph, target: Target) -> Result<String, CodegenEr
         message: err.to_string(),
     })?;
     match target {
-        Target::TypeScript => typescript::emit(graph),
+        Target::TypeScript => typescript::emit(graph, false),
+        Target::TypeScriptClient => typescript::emit(graph, true),
     }
 }
 

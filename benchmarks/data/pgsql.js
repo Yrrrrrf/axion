@@ -1,27 +1,78 @@
 window.AXION_BENCH.register({
-  id: "pgsql",
-  name: "PostgreSQL 19",
-  shortName: "PostgreSQL",
-  driver: "axion-postgres",
-  color: "#38bdf8",
-  isRef: false,
-  bootMs: 67,
-  rssWarmupMib: 66.5,
-  rssPeakMib: 76.2,
-  staticRps: {
-    ping: { rps: 260593, p50: 0.05, p99: 0.19 },
-    openapi: { rps: 39264, p50: 0.36, p99: 1.04 },
-    schemas: { rps: 35363, p50: 0.41, p99: 1.12 },
+  "id": "pgsql",
+  "name": "PostgreSQL 19",
+  "shortName": "PostgreSQL",
+  "driver": "axion-postgres",
+  "color": "#38bdf8",
+  "isRef": false,
+  "bootMs": 83,
+  "rssWarmupMib": 70.5,
+  "rssPeakMib": 79.6,
+  "staticRps": {
+    "ping": {
+      "rps": 267849.0,
+      "p50": 0.05,
+      "p99": 0.19
+    },
+    "openapi": {
+      "rps": 39436.0,
+      "p50": 0.36,
+      "p99": 1.05
+    },
+    "schemas": {
+      "rps": 35468.0,
+      "p50": 0.4,
+      "p99": 1.14
+    }
   },
-  workloads: {
-    pk_lookup: { rps: 19319, p50: 0.82, p99: 1.08 },
-    room_full: { rps: 15679, p50: 1.00, p99: 1.42, kb: 22.1 },
-    room_proj: { rps: 19809, p50: 0.80, p99: 1.10, kb: 11.2 },
-    course_decimal: { rps: 6496, p50: 2.39, p99: 3.85 },
-    expand_d1: { rps: 5567, p50: 2.81, p99: 4.19 },
-    expand_d2: { rps: 48, p50: 430.9, p99: 480.2 },
-    view_current: { rps: 25503, p50: 0.62, p99: 0.83 },
-    routine_credits: { rps: 13509, p50: 1.18, p99: 1.58 },
-    refresh_load: { rps: 15648, p50: 1.00, p99: 1.50, errs: 0 },
-  },
+  "workloads": {
+    "pk_lookup": {
+      "rps": 19703.0,
+      "p50": 0.8,
+      "p99": 1.06
+    },
+    "room_full": {
+      "rps": 15209.0,
+      "p50": 1.02,
+      "p99": 1.52,
+      "kb": 22.1
+    },
+    "room_proj": {
+      "rps": 19754.0,
+      "p50": 0.79,
+      "p99": 1.14,
+      "kb": 11.2
+    },
+    "course_decimal": {
+      "rps": 5546.0,
+      "p50": 2.17,
+      "p99": 4.17
+    },
+    "expand_d1": {
+      "rps": 6065.0,
+      "p50": 2.6,
+      "p99": 3.62
+    },
+    "expand_d2": {
+      "rps": 905.0,
+      "p50": 17.11,
+      "p99": 22.63
+    },
+    "view_current": {
+      "rps": 25832.0,
+      "p50": 0.61,
+      "p99": 0.79
+    },
+    "routine_credits": {
+      "rps": 13591.0,
+      "p50": 1.17,
+      "p99": 1.54
+    },
+    "refresh_load": {
+      "rps": 15452.0,
+      "p50": 1.0,
+      "p99": 1.45,
+      "errs": 0
+    }
+  }
 });

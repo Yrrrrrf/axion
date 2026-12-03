@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Axion (PostgreSQL) vs. prism-py 0.1.0 — Head-to-Head Benchmark</title>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 20px 64px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      line-height: 1.5;
+    }
+    .container { max-width: 1200px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      margin-bottom: 24px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 { margin: 0 0 6px; font-size: 28px; letter-spacing: -0.02em; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 13.5px; }
+    .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      text-decoration: none;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .btn:hover { border-color: var(--accent); background: #1c2430; }
+
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .kpi-label { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .kpi-value { font-size: 26px; font-weight: 800; margin: 6px 0 4px; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 12.5px; color: var(--muted); }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 20px;
+      page-break-inside: avoid;
+    }
+    .chart { width: 100%; }
+
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+    th, td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: right;
+      white-space: nowrap;
+    }
+    th:first-child, td:first-child { text-align: left; }
+    th {
+      color: var(--muted);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      background: #121720;
+    }
+    tr:hover td { background: rgba(56, 189, 248, 0.04); }
+    .best { color: #34d399; font-weight: 700; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+    .table-title { font-size: 16px; font-weight: 700; margin: 4px 0 12px 4px; }
+
+    @media print {
+      body { background: #0d1117; -webkit-print-color-adjust: exact; print-color-adjust: exact; padding: 10px; }
+      .actions { display: none; }
+      .card { break-inside: avoid; }
+    }
+  </style>
+  <script>
+    window.AXION_BENCH = {
+      engines: [],
+      register(entry) { this.engines.push(entry); }
+    };
+  </script>
+  <script src="data/pgsql.js"></script>
+  <script src="data/prism-py.js"></script>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Axion (<code>axion-postgres</code>) vs. <code>prism-py 0.1.0</code></h1>
+        <p class="subtitle">
+          Head-to-head on the exact same 40-table / 20-view PostgreSQL 19 <code>a_hub</code> database ·
+          <code>C = 16</code> · AMD Ryzen 9 7940HS · Loaded live from <code>data/pgsql.js</code> &amp; <code>data/prism-py.js</code>
+        </p>
+      </div>
+      <div class="actions">
+        <a class="btn" href="index.html">← 5-Engine Dashboard</a>
+        <button class="btn" onclick="window.print()">Print / Save PDF</button>
+      </div>
+    </header>
+
+    <section class="kpis" id="kpis"></section>
+
+    <section class="card"><div id="chart-speedup" class="chart"></div></section>
+    <section class="card"><div id="chart-throughput" class="chart"></div></section>
+    <section class="card"><div id="chart-boot-rss" class="chart"></div></section>
+    <section class="card"><div id="chart-decimal-latency" class="chart"></div></section>
+
+    <section class="card">
+      <div class="table-title">Head-to-Head Comparison Table (PostgreSQL 19 · 0 HTTP errors)</div>
+      <div class="table-wrap"><table id="compareTable"></table></div>
+    </section>
+  </div>
+
+  <script>
+    const pg = window.AXION_BENCH.engines.find((e) => e.id === "pgsql");
+    const py = window.AXION_BENCH.engines.find((e) => e.id === "prism-py");
+
+    const BG_PAPER = "#161b22";
+    const BG_PLOT = "#0d1117";
+    const GRID = "rgba(148, 163, 184, 0.14)";
+    const TEXT = "#e2e8f0";
+    const MUTED = "#94a3b8";
+    const PLOT_CFG = { responsive: true, displaylogo: false, modeBarButtonsToRemove: ["lasso2d", "select2d"] };
+
+    function fmt(n) { return n == null ? "—" : Number(n).toLocaleString("en-US"); }
+    function mult(x) { return `${x.toLocaleString("en-US", { maximumFractionDigits: 1 })}x`; }
+
+    function baseLayout(title, subtitle, height = 450) {
+      return {
+        title: {
+          text: `<b>${title}</b><br><span style="font-size:12px;color:${MUTED}">${subtitle}</span>`,
+          x: 0.01,
+          y: 0.96,
+          xanchor: "left",
+          yanchor: "top",
+          font: { size: 17, color: TEXT },
+        },
+        paper_bgcolor: BG_PAPER,
+        plot_bgcolor: BG_PLOT,
+        font: { family: "Inter, system-ui, sans-serif", color: TEXT, size: 12 },
+        height,
+        margin: { l: 64, r: 40, t: 104, b: 64 },
+        legend: { orientation: "h", yanchor: "bottom", y: 1.01, xanchor: "right", x: 1, bgcolor: "rgba(0,0,0,0)" },
+        hoverlabel: { bgcolor: "#1e293b", bordercolor: "#334155", font: { color: TEXT } },
+        xaxis: { gridcolor: GRID, zerolinecolor: GRID },
+        yaxis: { gridcolor: GRID, zerolinecolor: GRID },
+      };
+    }
+
+    // KPIs
+    const bootMult = py.bootMs / pg.bootMs;
+    const rssSave = ((1 - pg.rssWarmupMib / py.rssWarmupMib) * 100).toFixed(0);
+    const decMult = pg.workloads.course_decimal.rps / py.workloads.course_decimal.rps;
+    const schemaMult = pg.staticRps.schemas.rps / py.staticRps.schemas.rps;
+
+    const kpiCards = [
+      { label: "Cold Boot Speedup", val: mult(bootMult), sub: `${pg.bootMs} ms vs ${fmt(py.bootMs)} ms`, color: "#38bdf8" },
+      { label: "Memory Savings (RSS)", val: `${rssSave}% lower`, sub: `${pg.rssWarmupMib} MiB vs ${py.rssWarmupMib} MiB`, color: "#34d399" },
+      { label: "123-Row Decimal Read", val: mult(decMult), sub: `${fmt(pg.workloads.course_decimal.rps)} vs ${fmt(py.workloads.course_decimal.rps)} req/s`, color: "#f472b6" },
+      { label: "/dt/schemas Speedup", val: mult(schemaMult), sub: `${fmt(pg.staticRps.schemas.rps)} vs ${py.staticRps.schemas.rps} req/s`, color: "#a855f7" },
+    ];
+    document.getElementById("kpis").innerHTML = kpiCards.map((c) => `
+      <div class="kpi">
+        <div class="kpi-label">${c.label}</div>
+        <div class="kpi-value" style="color:${c.color}">${c.val}</div>
+        <div class="kpi-sub">${c.sub}</div>
+      </div>
+    `).join("");
+
+    // 1. Speedup Multiplier
+    const speedups = [
+      ["Resident Memory (RSS)", py.rssWarmupMib / pg.rssWarmupMib, `${pg.rssWarmupMib} vs ${py.rssWarmupMib} MiB`],
+      ["Cold Boot + 40-Table Discovery", bootMult, `${pg.bootMs} ms vs ${fmt(py.bootMs)} ms`],
+      ["123-Row Decimal Page", decMult, `${fmt(pg.workloads.course_decimal.rps)} vs ${fmt(py.workloads.course_decimal.rps)} req/s`],
+      ["GET /health/ping", pg.staticRps.ping.rps / py.staticRps.ping.rps, `${fmt(pg.staticRps.ping.rps)} vs ${fmt(py.staticRps.ping.rps)} req/s`],
+      ["GET /openapi.json", pg.staticRps.openapi.rps / py.staticRps.openapi.rps, `${fmt(pg.staticRps.openapi.rps)} vs ${fmt(py.staticRps.openapi.rps)} req/s`],
+      ["GET /dt/schemas", schemaMult, `${fmt(pg.staticRps.schemas.rps)} vs ${py.staticRps.schemas.rps} req/s`],
+    ];
+    Plotly.newPlot("chart-speedup", [{
+      type: "bar",
+      orientation: "h",
+      y: speedups.map((s) => s[0]),
+      x: speedups.map((s) => s[1]),
+      marker: { color: speedups.map((s) => s[1]), colorscale: [[0, "#38bdf8"], [0.5, "#818cf8"], [1, "#f472b6"]] },
+      text: speedups.map((s) => `<b>${mult(s[1])}</b>  (${s[2]})`),
+      textposition: "outside",
+      hovertemplate: "<b>%{y}</b><br>Axion advantage: <b>%{x:,.1f}x</b><extra></extra>",
+    }], {
+      ...baseLayout("1. Speedup & Efficiency Multiplier (Axion over prism-py)", "Log-scale multiplier on identical PostgreSQL 19 workloads", 430),
+      xaxis: { type: "log", title: "Multiplier (log scale, higher is better)", range: [0, 3.85], gridcolor: GRID },
+      yaxis: { automargin: true, gridcolor: GRID },
+    }, PLOT_CFG);
+
+    // 2. Throughput Head-to-Head (Log)
+    const epLabels = ["GET /health/ping", "GET /openapi.json", "GET /dt/schemas", "123-Row Decimal Page"];
+    const pgRps = [pg.staticRps.ping.rps, pg.staticRps.openapi.rps, pg.staticRps.schemas.rps, pg.workloads.course_decimal.rps];
+    const pyRps = [py.staticRps.ping.rps, py.staticRps.openapi.rps, py.staticRps.schemas.rps, py.workloads.course_decimal.rps];
+    Plotly.newPlot("chart-throughput", [
+      { type: "bar", name: "Axion (axion-postgres)", x: epLabels, y: pgRps, marker: { color: pg.color }, text: pgRps.map(fmt), textposition: "outside" },
+      { type: "bar", name: "prism-py 0.1.0", x: epLabels, y: pyRps, marker: { color: py.color }, text: pyRps.map((v) => v >= 100 ? fmt(v) : v), textposition: "outside" },
+    ], {
+      ...baseLayout("2. Throughput Comparison (Log Scale — Higher Is Better)", "Requests per second at C = 16 concurrent keep-alive connections", 450),
+      barmode: "group",
+      bargap: 0.25,
+      yaxis: { type: "log", title: "Requests / sec (log scale)", range: [1, 5.9], gridcolor: GRID },
+    }, PLOT_CFG);
+
+    // 3. Cold Boot & RSS
+    const pairNames = ["Axion (PG)", "prism-py 0.1.0"];
+    Plotly.newPlot("chart-boot-rss", [
+      { type: "bar", name: "Cold Boot (ms)", x: pairNames, y: [pg.bootMs, py.bootMs], marker: { color: [pg.color, py.color] }, text: [`${pg.bootMs} ms`, `${fmt(py.bootMs)} ms`], textposition: "outside", showlegend: false, xaxis: "x", yaxis: "y" },
+      { type: "bar", name: "Post-warmup RSS (MiB)", x: pairNames, y: [pg.rssWarmupMib, py.rssWarmupMib], marker: { color: "#38bdf8" }, text: [`${pg.rssWarmupMib} MiB`, `${py.rssWarmupMib} MiB`], textposition: "outside", xaxis: "x2", yaxis: "y2" },
+      { type: "bar", name: "Peak RSS (MiB)", x: pairNames, y: [pg.rssPeakMib, py.rssPeakMib], marker: { color: "#818cf8" }, text: [`${pg.rssPeakMib} MiB`, `${py.rssPeakMib} MiB`], textposition: "outside", xaxis: "x2", yaxis: "y2" },
+    ], {
+      ...baseLayout("3. Cold Boot Discovery Time & Memory Footprint", "Left: Startup time until /health/ping returns 200 (ms) · Right: Resident memory (MiB)", 440),
+      barmode: "group",
+      grid: { rows: 1, columns: 2, pattern: "independent" },
+      xaxis: { gridcolor: GRID },
+      yaxis: { title: "Milliseconds (lower is better)", range: [0, 1800], gridcolor: GRID },
+      xaxis2: { gridcolor: GRID },
+      yaxis2: { title: "MiB (lower is better)", range: [0, 145], gridcolor: GRID },
+    }, PLOT_CFG);
+
+    // 4. Decimal Page Latency (p50 & p99)
+    Plotly.newPlot("chart-decimal-latency", [
+      { type: "bar", name: "Axion (axion-postgres)", x: ["p50 Latency (ms)", "p99 Latency (ms)"], y: [pg.workloads.course_decimal.p50, pg.workloads.course_decimal.p99], marker: { color: pg.color }, text: [`${pg.workloads.course_decimal.p50} ms`, `${pg.workloads.course_decimal.p99} ms`], textposition: "outside" },
+      { type: "bar", name: "prism-py 0.1.0", x: ["p50 Latency (ms)", "p99 Latency (ms)"], y: [py.workloads.course_decimal.p50, py.workloads.course_decimal.p99], marker: { color: py.color }, text: [`${py.workloads.course_decimal.p50} ms`, `${py.workloads.course_decimal.p99} ms`], textposition: "outside" },
+    ], {
+      ...baseLayout("4. 123-Row Decimal Page Latency (Lower Is Better)", "GET /academic/course?limit=123 · exact NUMERIC/decimal decode parity", 420),
+      barmode: "group",
+      bargap: 0.35,
+      yaxis: { title: "Latency (ms)", range: [0, 160], gridcolor: GRID },
+    }, PLOT_CFG);
+
+    // Table
+    const rows = [
+      ["Cold Boot + 40-Table Discovery", `${pg.bootMs} ms`, `${fmt(py.bootMs)} ms`, mult(bootMult) + " faster"],
+      ["Post-Warmup / Peak RSS", `${pg.rssWarmupMib} / ${pg.rssPeakMib} MiB`, `${py.rssWarmupMib} / ${py.rssPeakMib} MiB`, `${rssSave}% less RAM`],
+      ["GET /health/ping", `${fmt(pg.staticRps.ping.rps)} req/s (${pg.staticRps.ping.p50} ms p50)`, `${fmt(py.staticRps.ping.rps)} req/s (${py.staticRps.ping.p50} ms p50)`, mult(pg.staticRps.ping.rps / py.staticRps.ping.rps)],
+      ["GET /openapi.json", `${fmt(pg.staticRps.openapi.rps)} req/s (${pg.staticRps.openapi.p50} ms p50)`, `${fmt(py.staticRps.openapi.rps)} req/s (${py.staticRps.openapi.p50} ms p50)`, mult(pg.staticRps.openapi.rps / py.staticRps.openapi.rps)],
+      ["GET /dt/schemas", `${fmt(pg.staticRps.schemas.rps)} req/s (${pg.staticRps.schemas.p50} ms p50)`, `${py.staticRps.schemas.rps} req/s (${py.staticRps.schemas.p50} ms p50)`, mult(schemaMult)],
+      ["GET /academic/course?limit=123", `${fmt(pg.workloads.course_decimal.rps)} req/s (${pg.workloads.course_decimal.p99} ms p99)`, `${fmt(py.workloads.course_decimal.rps)} req/s (${py.workloads.course_decimal.p99} ms p99)`, mult(decMult)],
+    ];
+    document.getElementById("compareTable").innerHTML = `
+      <thead>
+        <tr>
+          <th>Metric / Workload</th>
+          <th><span class="dot" style="background:${pg.color}"></span>Axion (axion-postgres)</th>
+          <th><span class="dot" style="background:${py.color}"></span>prism-py 0.1.0</th>
+          <th>Axion Advantage</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map(([m, a, b, d]) => `<tr><td>${m}</td><td class="best">${a}</td><td>${b}</td><td class="best">${d}</td></tr>`).join("")}
+      </tbody>
+    `;
+  </script>
+</body>
+</html>

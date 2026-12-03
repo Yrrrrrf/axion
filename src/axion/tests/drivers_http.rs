@@ -443,3 +443,102 @@ fn surreal_generated_api_end_to_end() {
         .join()
         .expect("surreal http test panicked");
 }
+
+#[cfg(all(feature = "sqlite", feature = "compression", feature = "metrics"))]
+#[tokio::test]
+async fn sqlite_etags_cursors_metrics_compression_and_studio() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE items (id INTEGER NOT NULL PRIMARY KEY, name TEXT NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
+         INSERT INTO items SELECT i, 'item ' || i FROM n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let engine = Engine::sqlite(pool, vec![]).await.unwrap();
+    let options = GeneratedOptions::default()
+        .with_etag(true)
+        .with_metrics(true)
+        .with_compression(true);
+    let app = GeneratedApi::with_options(engine, options)
+        .unwrap()
+        .router();
+    let call = |method: Method, uri: &str, headers: &[(header::HeaderName, &str)], body: &str| {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(name, *value);
+        }
+        let request = request.body(Body::from(body.to_owned())).unwrap();
+        app.clone().oneshot(request)
+    };
+    let json_type = (header::CONTENT_TYPE, "application/json");
+
+    let first = call(Method::GET, "/main/items/1", &[], "").await.unwrap();
+    let tag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
+    let cached = call(
+        Method::GET,
+        "/main/items/1",
+        &[(header::IF_NONE_MATCH, &tag)],
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+
+    let guarded = [json_type, (header::IF_MATCH, tag.as_str())];
+    let change = r#"{"name":"changed"}"#;
+    let written = call(Method::PATCH, "/main/items/1", &guarded, change)
+        .await
+        .unwrap();
+    assert_eq!(written.status(), StatusCode::OK);
+    assert_ne!(written.headers()[header::ETAG], tag.as_str());
+    let stale = call(Method::PATCH, "/main/items/1", &guarded, change)
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
+
+    let page = call(Method::GET, "/main/items?limit=60&cursor=", &[], "")
+        .await
+        .unwrap();
+    let cursor = page.headers()["x-next-cursor"].to_str().unwrap().to_owned();
+    let rest = call(
+        Method::GET,
+        &format!("/main/items?limit=60&cursor={cursor}"),
+        &[],
+        "",
+    )
+    .await
+    .unwrap();
+    assert!(!rest.headers().contains_key("x-next-cursor"));
+    let rest = to_bytes(rest.into_body(), 1024 * 1024).await.unwrap();
+    let rest: Value = serde_json::from_slice(&rest).unwrap();
+    assert_eq!(rest.as_array().unwrap().len(), 40);
+    assert_eq!(rest[0]["id"], 61);
+
+    let large = call(
+        Method::GET,
+        "/main/items?limit=100",
+        &[(header::ACCEPT_ENCODING, "gzip")],
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(large.headers()[header::CONTENT_ENCODING], "gzip");
+
+    let metrics = call(Method::GET, "/metrics", &[], "").await.unwrap();
+    let metrics = to_bytes(metrics.into_body(), 1024 * 1024).await.unwrap();
+    let metrics = String::from_utf8(metrics.to_vec()).unwrap();
+    assert!(metrics.contains(r#"route="/main/items/{id}",status="4xx"} 1"#));
+    assert!(metrics.contains(r#"axion_pool_connections{state="idle"}"#));
+
+    let studio = call(Method::GET, "/studio", &[], "").await.unwrap();
+    assert_eq!(studio.status(), StatusCode::OK);
+}

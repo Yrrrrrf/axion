@@ -36,7 +36,10 @@ pub fn run(args: ServeArgs) -> Result<(), CliError> {
     runtime.block_on(async move {
         let mut options = GeneratedOptions::default()
             .with_metadata(cfg.metadata)
-            .with_health(cfg.health);
+            .with_health(cfg.health)
+            .with_compression(cfg.compression)
+            .with_etag(cfg.etag)
+            .with_metrics(cfg.metrics);
         if let Some(title) = cfg.title.clone() {
             options = options.title(title);
         }

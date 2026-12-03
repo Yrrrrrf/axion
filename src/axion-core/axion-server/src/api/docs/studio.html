@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Axion Studio</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--panel:#f6f7f9;--line:#d6dae1;--text:#1c2024;--dim:#68707c;--accent:#2563eb}
+@media (prefers-color-scheme:dark){:root{--bg:#101215;--panel:#181b20;--line:#2c313a;--text:#e6e8ec;--dim:#8b93a1;--accent:#6ea0ff}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;gap:12px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line)}
+header h1{font-size:16px;margin:0;margin-right:auto}
+button,input,select,textarea{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:4px 8px}
+button{cursor:pointer}
+button.on,button.primary{border-color:var(--accent);color:var(--accent)}
+main{padding:16px}
+#diagram{overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+svg{display:block;font:12px ui-monospace,monospace}
+svg rect.box{fill:var(--bg);stroke:var(--line)}
+svg rect.head{fill:var(--panel);stroke:var(--line)}
+svg text{fill:var(--text)}
+svg text.dim{fill:var(--dim)}
+svg path{fill:none;stroke:var(--accent);opacity:.6}
+.grid{display:grid;grid-template-columns:minmax(280px,380px) 1fr;gap:16px}
+@media (max-width:800px){.grid{grid-template-columns:1fr}}
+fieldset{border:1px solid var(--line);border-radius:8px;margin:0 0 12px;min-width:0}
+legend{color:var(--dim)}
+label.check{display:inline-block;margin:0 12px 4px 0}
+.row{display:flex;gap:4px;margin-bottom:4px}
+.row input{flex:1;min-width:0}
+pre{margin:0;padding:12px;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:auto;max-height:70vh}
+.dim{color:var(--dim)}
+</style>
+</head>
+<body>
+<header>
+  <h1>Axion Studio</h1>
+  <input id="token" type="password" placeholder="Bearer token (optional)" autocomplete="off">
+  <button id="tab-diagram" class="on">Schema</button>
+  <button id="tab-query">Query</button>
+</header>
+<main>
+  <section id="view-diagram">
+    <p class="dim" id="summary">Loading schema…</p>
+    <div id="diagram"></div>
+  </section>
+  <section id="view-query" hidden>
+    <div class="grid">
+      <div>
+        <fieldset><legend>Resource</legend><select id="resource"></select>
+          limit <input id="limit" type="number" value="20" min="1" style="width:80px"></fieldset>
+        <fieldset><legend>Columns (none = all)</legend><div id="columns"></div></fieldset>
+        <fieldset><legend>Filters</legend><div id="filters"></div><button id="add-filter">Add filter</button></fieldset>
+        <fieldset><legend>Expand</legend><div id="expands"></div></fieldset>
+        <button id="run" class="primary">Run query</button>
+      </div>
+      <div>
+        <p class="dim" id="status">POST $prism/query</p>
+        <pre id="request"></pre>
+        <p class="dim">Response</p>
+        <pre id="response"></pre>
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+// Schema names come from the database: they are only ever set as text, never as markup.
+const el = (tag, attrs = {}, ...children) => {
+  const svg = ["svg", "rect", "text", "path", "g", "tspan"].includes(tag);
+  const node = svg ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  node.append(...children);
+  return node;
+};
+const headers = () => ($("token").value ? { authorization: `Bearer ${$("token").value}` } : {});
+const keyOf = (id) => `${id.namespace}.${id.name}`;
+let graph;
+
+async function load() {
+  const response = await fetch("dt/graph", { headers: headers() });
+  if (!response.ok) {
+    $("summary").textContent = `Could not load dt/graph: HTTP ${response.status}`;
+    return;
+  }
+  graph = await response.json();
+  $("summary").textContent =
+    `${graph.resources.length} resources, ${graph.relationships.length} relationships, ${graph.routines.length} routines`;
+  draw();
+  $("resource").replaceChildren(...graph.resources.map((r, i) => el("option", { value: i }, `${r.schema}.${r.name}`)));
+  selectResource();
+}
+
+function draw() {
+  const gap = 70, line = 18;
+  // Monospace rows: size every box for the longest "name  type" pair.
+  const longest = graph.resources.reduce(
+    (max, r) => r.columns.reduce((m, c) => Math.max(m, c.name.length + c.sql_type.length), Math.max(max, r.schema.length + r.name.length)),
+    0,
+  );
+  const width = Math.max(240, Math.ceil(longest * 7.3) + 60);
+  const columns = Math.max(1, Math.ceil(Math.sqrt(graph.resources.length)));
+  const heights = new Array(columns).fill(20);
+  const boxes = new Map();
+  for (const resource of graph.resources) {
+    const column = heights.indexOf(Math.min(...heights));
+    const box = { x: 20 + column * (width + gap), y: heights[column], height: 28 + resource.columns.length * line, resource };
+    heights[column] += box.height + 28;
+    boxes.set(`${resource.schema}.${resource.name}`, box);
+  }
+  const svg = el("svg", { width: columns * (width + gap), height: Math.max(...heights) });
+  const rowY = (box, field) => {
+    const i = box.resource.columns.findIndex((c) => c.name === field);
+    return i < 0 ? box.y + 14 : box.y + 28 + i * line + line / 2;
+  };
+  for (const relation of graph.relationships) {
+    const from = boxes.get(keyOf(relation.source)), to = boxes.get(keyOf(relation.target));
+    if (!from || !to) continue;
+    const y1 = rowY(from, relation.source_fields[0]), y2 = rowY(to, relation.target_fields[0]);
+    const right = to.x >= from.x;
+    const x1 = right ? from.x + width : from.x, x2 = right && to.x > from.x ? to.x : to.x + width;
+    const bend = right ? 40 : -40;
+    svg.append(el("path", { d: `M${x1},${y1} C${x1 + bend},${y1} ${x2 + (x2 > to.x ? 40 : -40)},${y2} ${x2},${y2}` }));
+  }
+  for (const { x, y, height, resource } of boxes.values()) {
+    const keys = new Set(resource.identity_spec.components.map((c) => c.name));
+    const title = `${resource.schema}.${resource.name}${resource.is_view ? " (view)" : ""}`;
+    svg.append(
+      el("rect", { class: "box", x, y, width, height, rx: 6 }),
+      el("rect", { class: "head", x, y, width, height: 24, rx: 6 }),
+      el("text", { x: x + 8, y: y + 16, "font-weight": "bold" }, title),
+    );
+    resource.columns.forEach((c, i) => {
+      const ty = y + 28 + i * line + 12;
+      const badge = keys.has(c.name) ? "PK " : c.foreign_key ? "FK " : "";
+      svg.append(
+        el("text", { x: x + 8, y: ty }, `${badge}${c.name}`),
+        el("text", { x: x + width - 8, y: ty, "text-anchor": "end", class: "dim" }, `${c.sql_type}${c.is_nullable ? "?" : ""}`),
+      );
+    });
+  }
+  $("diagram").replaceChildren(svg);
+}
+
+const current = () => graph.resources[$("resource").value];
+const checkbox = (value) => el("label", { class: "check" }, el("input", { type: "checkbox", value }), ` ${value}`);
+const checked = (id) => [...$(id).querySelectorAll("input:checked")].map((i) => i.value);
+
+function selectResource() {
+  const resource = current();
+  if (!resource) return;
+  $("columns").replaceChildren(...resource.columns.map((c) => checkbox(c.name)));
+  $("filters").replaceChildren();
+  const links = [];
+  for (const relation of graph.relationships) {
+    for (const [direction, end] of [["out", relation.source], ["in", relation.target]]) {
+      if (keyOf(end) !== `${resource.schema}.${resource.name}`) continue;
+      const other = direction === "out" ? relation.target : relation.source;
+      const label = checkbox(`${other.name}_${direction}${links.length}`);
+      label.querySelector("input").dataset.expand = JSON.stringify({ relationship: relation.id, direction });
+      links.push(label);
+    }
+  }
+  $("expands").replaceChildren(...(links.length ? links : [el("span", { class: "dim" }, "No relationships")]));
+  preview();
+}
+
+function addFilter() {
+  const field = el("select", {}, ...current().columns.map((c) => el("option", {}, c.name)));
+  const operator = el("select", {}, ...graph.capabilities.filter_operators.map((o) => el("option", {}, o)));
+  const value = el("input", { placeholder: "value" });
+  const remove = el("button", {}, "×");
+  const row = el("div", { class: "row" }, field, operator, value, remove);
+  remove.onclick = () => { row.remove(); preview(); };
+  $("filters").append(row);
+  preview();
+}
+
+function spec() {
+  const query = { limit: Number($("limit").value) || 20 };
+  const projection = checked("columns");
+  if (projection.length) query.projection = projection;
+  const filters = [...$("filters").children].map((row) => {
+    const [field, operator, value] = row.querySelectorAll("select,input");
+    let parsed = value.value;
+    if (operator.value === "in" || operator.value === "notin") parsed = parsed.split(",");
+    else if (operator.value === "isnull") parsed = parsed !== "false";
+    return { field: field.value, operator: operator.value, value: parsed };
+  });
+  if (filters.length) query.filters = filters;
+  const expand = [...$("expands").querySelectorAll("input:checked")]
+    .map((i) => ({ alias: i.value, ...JSON.parse(i.dataset.expand), query: { limit: 5 } }));
+  if (expand.length) query.expand = expand;
+  return query;
+}
+
+const preview = () => { $("request").textContent = JSON.stringify(spec(), null, 2); };
+
+async function run() {
+  const resource = current();
+  const path = `${encodeURIComponent(resource.schema)}/${encodeURIComponent(resource.name)}/$prism/query`;
+  const started = performance.now();
+  try {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { ...headers(), "content-type": "application/json" },
+      body: JSON.stringify(spec()),
+    });
+    const text = await response.text();
+    $("status").textContent = `HTTP ${response.status} · ${(performance.now() - started).toFixed(1)} ms`;
+    try { $("response").textContent = JSON.stringify(JSON.parse(text), null, 2); }
+    catch { $("response").textContent = text; }
+  } catch (error) {
+    $("status").textContent = `Request failed: ${error.message}`;
+  }
+}
+
+for (const [tab, view] of [["tab-diagram", "view-diagram"], ["tab-query", "view-query"]]) {
+  $(tab).onclick = () => {
+    for (const id of ["diagram", "query"]) {
+      $(`view-${id}`).hidden = `view-${id}` !== view;
+      $(`tab-${id}`).classList.toggle("on", `tab-${id}` === tab);
+    }
+  };
+}
+$("resource").onchange = selectResource;
+$("add-filter").onclick = addFilter;
+$("view-query").oninput = preview;
+$("run").onclick = run;
+$("token").onchange = load;
+load();
+</script>
+</body>
+</html>

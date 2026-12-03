@@ -1,4 +1,4 @@
-use super::{GeneratedOptions, Route};
+use super::{GeneratedOptions, Route, cursor};
 use axion_db::{
     contract::{Capabilities, Filter, LogicalType, QuerySpec, Resource, Routine, Sort},
     engine::{Engine, EngineError},
@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeSet, time::Duration};
+use std::{cell::OnceCell, collections::BTreeSet, time::Duration};
 
 pub(super) struct ApiError(StatusCode, Value);
 impl ApiError {
@@ -186,7 +186,7 @@ impl Pairs {
             .map(|Query(v)| Self(v))
             .map_err(|_| ApiError::invalid())
     }
-    fn get(&self, name: &str) -> Option<&str> {
+    pub(super) fn get(&self, name: &str) -> Option<&str> {
         self.0
             .iter()
             .rev()
@@ -206,6 +206,33 @@ fn issue(kind: &str, path: Vec<Value>, message: &str, input: Value, ctx: Option<
         error["ctx"] = ctx;
     }
     error
+}
+/// Largest value echoed back as the `input` of a `missing` error. Several fields
+/// can be missing from one object, so echoing a large one would multiply it.
+const MAX_ECHO_BYTES: usize = 4096;
+/// Cap on the errors reported for the parts of a body that the client controls.
+const MAX_ERRORS: usize = 100;
+
+/// `value` itself when its JSON is at most [`MAX_ECHO_BYTES`] long, else `null`.
+fn echo(value: &Value) -> Value {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(buf.len())
+                .ok_or(std::io::ErrorKind::FileTooLarge)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    if serde_json::to_writer(Budget(MAX_ECHO_BYTES), value).is_ok() {
+        value.clone()
+    } else {
+        Value::Null
+    }
 }
 fn missing(path: Vec<Value>, input: Value) -> Value {
     issue("missing", path, "Field required", input, None)
@@ -379,6 +406,15 @@ pub(super) fn collection_query(
     }
     for (key, raw) in &params.0 {
         if key == "order_dir" {
+            if params.count(key) != 1 {
+                return Err(ApiError::invalid());
+            }
+            continue;
+        }
+        if key == cursor::PARAM
+            && resource.column(key).is_none()
+            && !capabilities.keyset_types.is_empty()
+        {
             if params.count(key) != 1 {
                 return Err(ApiError::invalid());
             }
@@ -575,6 +611,8 @@ pub(super) fn record_fields(
     };
     let mut allowed = BTreeSet::new();
     let mut errors = Vec::new();
+    // Built only if a field is missing, so valid requests never pay for it.
+    let echoed = OnceCell::new();
     for column in &resource.columns {
         let identity = resource
             .identity_spec
@@ -596,7 +634,9 @@ pub(super) fn record_fields(
             );
         let path = vec![json!("body"), json!(column.name)];
         match values.get(&column.name) {
-            None if required => errors.push(missing(path, body.clone())),
+            None if required => {
+                errors.push(missing(path, echoed.get_or_init(|| echo(&body)).clone()))
+            }
             Some(value) if value.is_null() && !column.is_nullable => {
                 return Err(explicit_null(&column.name, body.clone()));
             }
@@ -616,6 +656,9 @@ pub(super) fn record_fields(
         }
     }
     for (name, value) in values {
+        if errors.len() >= MAX_ERRORS {
+            break;
+        }
         if !allowed.contains(name) {
             errors.push(extra_issue(name, value));
         }
@@ -644,10 +687,14 @@ pub(super) fn routine_args(
             return Err(model_error(body));
         };
         let mut errors = Vec::new();
+        // Built only if a field is missing, so valid requests never pay for it.
+        let echoed = OnceCell::new();
         for p in &parameters {
             let path = vec![json!("body"), json!(p.name)];
             match values.get(&p.name) {
-                None if !p.has_default => errors.push(missing(path, body.clone())),
+                None if !p.has_default => {
+                    errors.push(missing(path, echoed.get_or_init(|| echo(&body)).clone()))
+                }
                 Some(value) if value.is_null() && !p.logical_type.nullable => {
                     return Err(explicit_null(&p.name, body.clone()));
                 }
@@ -658,6 +705,9 @@ pub(super) fn routine_args(
             }
         }
         for (name, value) in values {
+            if errors.len() >= MAX_ERRORS {
+                break;
+            }
             if !parameters.iter().any(|p| p.name == *name) {
                 errors.push(extra_issue(name, value));
             }
@@ -771,11 +821,14 @@ pub(super) fn structured_query(mut value: Value, max_limit: u64) -> Result<Query
     ] {
         if let Some(items) = value[name].as_array() {
             for (i, item) in items.iter().enumerate() {
+                if errors.len() >= MAX_ERRORS {
+                    break;
+                }
                 for field in fields {
                     if item.is_object() && item.get(*field).is_none() {
                         errors.push(missing(
                             vec![json!("body"), json!(name), json!(i), json!(field)],
-                            item.clone(),
+                            echo(item),
                         ));
                     }
                 }
@@ -794,4 +847,27 @@ pub(super) fn structured_query(mut value: Value, max_limit: u64) -> Result<Query
             Some(json!({"error":{}})),
         )])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_keeps_small_values_and_drops_large_ones() {
+        let small = json!({"name": "a"});
+        assert_eq!(echo(&small), small);
+        assert_eq!(
+            echo(&json!({"blob": "x".repeat(MAX_ECHO_BYTES)})),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn client_sized_error_lists_are_capped() {
+        let filters = vec![json!({}); 10 * MAX_ERRORS];
+        let error = structured_query(json!({ "filters": filters }), 1000).unwrap_err();
+        // One item can add one error per required field after the cap is checked.
+        assert!(error.1.as_array().unwrap().len() < MAX_ERRORS + 3);
+    }
 }

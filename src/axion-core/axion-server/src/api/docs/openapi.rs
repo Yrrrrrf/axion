@@ -148,6 +148,14 @@ fn list_params(resource: &Resource, graph: &SchemaGraph, options: &GeneratedOpti
     params.push(
         json!({"name":"offset","in":"query","schema":{"type":"integer","default":0,"minimum":0}}),
     );
+    if !graph.capabilities.keyset_types.is_empty()
+        && !resource.identity_spec.components.is_empty()
+        && resource.column("cursor").is_none()
+    {
+        params.push(
+            json!({"name":"cursor","in":"query","schema":{"type":"string"},"description":"Keyset pagination: empty for the first page, then the previous x-next-cursor header. Excludes offset."}),
+        );
+    }
     if graph.capabilities.sorting {
         params.push(json!({"name":"order_by","in":"query","schema":{"type":"string","enum":resource.columns.iter().map(|c|&c.name).collect::<Vec<_>>()}}));
         params.push(json!({"name":"order_dir","in":"query","schema":{"type":"string","default":"asc","enum":["asc","desc"]}}));
