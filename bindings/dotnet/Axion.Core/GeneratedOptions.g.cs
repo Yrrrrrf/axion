@@ -51,11 +51,6 @@ public sealed record DocsConfig
 public sealed partial class GeneratedOptions
 {
     /// <summary>
-    /// List every route in the startup report, however many resources there are.
-    /// </summary>
-    public GeneratedOptions WithAllRoutes(bool enabled = true) => Set("all_routes", JsonValue.Create(enabled));
-
-    /// <summary>
     /// Compress responses.
     /// </summary>
     public GeneratedOptions WithCompression(bool enabled = true) => Set("compression", JsonValue.Create(enabled));
@@ -94,6 +89,11 @@ public sealed partial class GeneratedOptions
     /// Schemas to leave unpublished.
     /// </summary>
     public GeneratedOptions ExcludeSchemas(params string[] values) => Set("exclude_schemas", Strings(values));
+
+    /// <summary>
+    /// List every column and route in the startup report, however many resources there are.
+    /// </summary>
+    public GeneratedOptions WithFullReport(bool enabled = true) => Set("full_report", JsonValue.Create(enabled));
 
     /// <summary>
     /// Serve the endpoints under `/health`.

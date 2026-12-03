@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
 | `surrealql` | No | SurrealDB 4.0.1 remote client (`ws://`, `http://`, graph `TYPE RELATION` edges, `UNSET`) |
 | `surrealql-mem` | No | Adds embedded in-memory SurrealDB (`kv-mem`) on top of `surrealql` |
 
-With `--no-default-features`, `axion-db` compiles with **zero `sqlx` dependencies** — only the portable Prism 1.1 contract and `BackendAdapter` trait for custom drivers.
+With `--no-default-features`, `axion-db` compiles with **zero `sqlx` dependencies** — only the portable schema contract (1.1) and `BackendAdapter` trait for custom drivers.
 
 - `/scalar`, `/docs` (Swagger UI), `/redoc`, and `/openapi.json` are modular via `DocsConfig`.
 - `/dt/graph` and `/dt/schemas` publish pre-serialized zero-copy `Bytes` snapshots (contract 1.1).

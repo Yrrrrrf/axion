@@ -6,10 +6,13 @@ mod display;
 pub mod driver;
 pub mod engine;
 mod language;
+pub mod naming;
 pub mod resource;
 #[doc(hidden)]
 pub mod validation;
 
+#[cfg(feature = "display")]
+pub use display::{Paint, color_enabled, heading, routine_result, styles};
 pub use language::{Language, csharp_type, rust_type_name, typescript_scalar};
 
 /// Common database types and traits for Axion consumers and driver authors.

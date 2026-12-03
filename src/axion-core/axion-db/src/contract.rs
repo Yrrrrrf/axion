@@ -1,4 +1,4 @@
-//! Driver-independent Prism schema graph and portable operation contract.
+//! Driver-independent schema graph and portable operation contract.
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as BASE64, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},

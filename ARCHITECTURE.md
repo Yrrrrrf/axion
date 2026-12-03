@@ -1,6 +1,6 @@
 # Axion v0.0.5 — Dense Technical Architecture & System Reference
 
-> **One-liner:** High-performance, driver-agnostic Rust engine that introspects live database schemas into a portable Prism 1.1 `SchemaGraph` and compiles an Axum REST + Graph + OpenAPI 3.1 API at runtime with zero ORM boilerplate, zero-copy metadata snapshots, procedural ergonomics macros, and pluggable database driver crates.
+> **One-liner:** High-performance, driver-agnostic Rust engine that introspects live database schemas into a portable `SchemaGraph` (contract 1.1) and compiles an Axum REST + Graph + OpenAPI 3.1 API at runtime with zero ORM boilerplate, zero-copy metadata snapshots, procedural ergonomics macros, and pluggable database driver crates.
 
 ---
 
@@ -13,7 +13,7 @@ axion/
     ├── axion/                            # Thin public facade (re-exports, prelude, __private, macro_rules! GeneratedApiConnectExt, examples/, tests/)
     ├── axion-macros/                     # Proc-macro crate (#[axion_authorizer], #[axion_context], #[derive(AxionResource)] — ZERO runtime deps)
     ├── axion-core/
-    │   ├── axion-db/                     # Pure core: Prism 1.1 contract, validation, AxionResource, Engine, Driver/BackendAdapter traits (ZERO sqlx/tokio/axum/proc-macros)
+    │   ├── axion-db/                     # Pure core: schema contract 1.1, validation, AxionResource, Engine, Driver/BackendAdapter traits (ZERO sqlx/tokio/axum/proc-macros)
     │   └── axion-server/                 # Driver-agnostic HTTP runtime: Axum, matchit radix router, Bytes cache, ContextExtractor, modular docs/*
     └── axion-drivers/
         ├── axion-postgres/               # PostgreSQL driver (sqlx/postgres, catalog introspection, pool builder, RLS set_config, array/interval/routine codecs)
@@ -49,7 +49,7 @@ flowchart TD
 
 ---
 
-## 2. Core Data Contract (`axion-db`, Prism Contract v1.1)
+## 2. Core Data Contract (`axion-db`, contract v1.1)
 
 | Primitive | Module | Responsibility |
 | --- | --- | --- |

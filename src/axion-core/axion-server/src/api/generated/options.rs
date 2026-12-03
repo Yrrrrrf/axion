@@ -149,8 +149,8 @@ pub struct GeneratedOptions {
     pub enable_etag: bool,
     /// Serve Prometheus metrics at `/metrics`. Needs the `metrics` feature.
     pub enable_metrics: bool,
-    /// List every route in the startup report, however many resources there are.
-    pub list_all_routes: bool,
+    /// List every column and route in the startup report, however many resources there are.
+    pub full_report: bool,
     /// OpenAPI 3.1 `components.securitySchemes` entries (enables the Authorize UI in Scalar/Swagger).
     pub security_schemes: Vec<OpenApiSecurityScheme>,
 }
@@ -181,7 +181,7 @@ impl Default for GeneratedOptions {
             enable_compression: false,
             enable_etag: false,
             enable_metrics: false,
-            list_all_routes: false,
+            full_report: false,
             security_schemes: Vec::new(),
         }
     }

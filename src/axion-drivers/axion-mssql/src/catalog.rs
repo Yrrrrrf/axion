@@ -1,4 +1,4 @@
-//! Native Microsoft SQL Server (`sys.*`) catalog introspection into Prism 1.1 [`SchemaGraph`].
+//! Native Microsoft SQL Server (`sys.*`) catalog introspection into a contract 1.1 [`SchemaGraph`].
 
 use crate::{MssqlClient, tiberius_err};
 use axion_db::{
@@ -51,7 +51,7 @@ pub(crate) fn mssql_capabilities() -> Capabilities {
     }
 }
 
-/// Map a SQL Server base type name and catalog metadata to a Prism 1.1 [`LogicalType`].
+/// Map a SQL Server base type name and catalog metadata to a contract 1.1 [`LogicalType`].
 pub(crate) fn map_sql_type(
     type_name: &str,
     nullable: bool,
@@ -243,7 +243,7 @@ fn fk_action(desc: &str) -> Option<String> {
     }
 }
 
-/// Introspect the live SQL Server database into a Prism 1.1 [`SchemaGraph`].
+/// Introspect the live SQL Server database into a contract 1.1 [`SchemaGraph`].
 pub(crate) async fn discover(
     client: &mut MssqlClient,
     namespaces: &[String],
@@ -657,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_sql_server_types_to_prism_logical_types() {
+    fn maps_sql_server_types_to_logical_types() {
         assert_eq!(map_sql_type("bit", false, 1, 0, 0).kind, "boolean");
         assert_eq!(map_sql_type("int", false, 4, 10, 0).kind, "integer");
         assert_eq!(map_sql_type("bigint", false, 8, 19, 0).kind, "integer");

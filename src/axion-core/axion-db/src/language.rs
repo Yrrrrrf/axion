@@ -167,21 +167,27 @@ pub fn rust_type_name(ty: &LogicalType, sql_hint: Option<&str>, enum_name: Optio
             }
             "duration" => "PgInterval".into(),
             "binary" => "Vec<u8>".into(),
-            "json" | "object" => "serde_json::Value".into(),
+            "json" | "object" => "Value".into(),
             "enum" => ty
                 .native
                 .as_deref()
-                .map(|s| s.rsplit('.').next().unwrap_or(s).to_owned())
+                .map(|s| {
+                    s.rsplit('.')
+                        .next()
+                        .unwrap_or(s)
+                        .trim_matches('"')
+                        .to_owned()
+                })
                 .unwrap_or_else(|| "Enum".into()),
             "array" => {
                 let inner = ty
                     .element
                     .as_deref()
                     .map(|el| rust_type_name(el, None, None))
-                    .unwrap_or_else(|| "serde_json::Value".into());
+                    .unwrap_or_else(|| "Value".into());
                 format!("Vec<{inner}>")
             }
-            _ => "serde_json::Value".into(),
+            _ => "Value".into(),
         }
     };
 

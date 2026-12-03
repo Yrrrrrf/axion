@@ -52,7 +52,7 @@ fn type_needs_value_decode(tp: &LogicalType) -> bool {
 }
 
 /// True when Rust-side `decode_record` is required for `RawJson` reads (`decimal` needs exact
-/// Prism 1.1 `NaN` rejection & exponent normalization, `duration` needs interval decoding, and
+/// Contract 1.1 `NaN` rejection & exponent normalization, `duration` needs interval decoding, and
 /// nested types may contain `decimal`/`binary`/`duration`). Top-level `binary` columns are
 /// decoded in SQL via `ResourceMeta::select_list` (byte-identical to `base64::URL_SAFE`).
 pub(crate) fn resource_needs_rust_decode(resource: &Resource) -> bool {

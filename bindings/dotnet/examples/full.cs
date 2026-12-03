@@ -16,7 +16,7 @@ const string Help = """
       --listen <ADDR>     Bind address (default: 127.0.0.1:8000, falls back to :3000)
       --scalar-only       Mount only Scalar docs (/scalar + /openapi.json)
       --no-docs           Disable all documentation endpoints
-      --all-routes        List every route, however many tables there are
+      --full              List every column and route, however many tables there are
       -q, --summary-only  Print only the schema summary table (skip column/route details)
       -h, --help          Show this help message
     """;
@@ -38,7 +38,7 @@ static async Task Run(string[] args)
     var logFilter = Env("RUST_LOG") ?? "info,tower_http=info";
     string? envFile = null, schemas = null, listen = null;
     var summaryOnly = false;
-    var allRoutes = false;
+    var full = false;
     var docs = DocsConfig.All();
 
     var queue = new Queue<string>(args);
@@ -56,7 +56,7 @@ static async Task Run(string[] args)
             case "-l" or "--listen": listen = Value("host:port"); break;
             case "--scalar-only": docs = DocsConfig.ScalarOnly(); break;
             case "--no-docs": docs = DocsConfig.None(); break;
-            case "--all-routes": allRoutes = true; break;
+            case "--full": full = true; break;
             case "-q" or "--summary-only": summaryOnly = true; break;
             default:
                 if (arg.StartsWith('-') || envFile is not null)
@@ -75,7 +75,7 @@ static async Task Run(string[] args)
         ? "No AXION_SCHEMAS specified; discovering all non-system SQL Server schemas"
         : $"Discovering schemas: {string.Join(", ", namespaces)}");
 
-    var options = new GeneratedOptions().Docs(docs).WithCors(true).WithAllRoutes(allRoutes).LogFilter(logFilter);
+    var options = new GeneratedOptions().Docs(docs).WithCors(true).WithFullReport(full).LogFilter(logFilter);
 
     async Task Serve(string address)
     {

@@ -5,7 +5,7 @@
 //! features (`postgres`, `sqlite`, `turso`, `surrealql`).
 
 pub use axion_db::{Language, rust_type_name};
-pub use axion_db::{contract, driver, engine, resource};
+pub use axion_db::{contract, driver, engine, naming, resource};
 #[cfg(feature = "macros")]
 pub use axion_macros::{AxionResource, axion_authorizer, axion_context, axion_routine};
 pub use axion_server::api;

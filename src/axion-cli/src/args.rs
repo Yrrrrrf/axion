@@ -198,7 +198,7 @@ pub struct DbInspectArgs {
     #[arg(long, default_value = "axion.toml", value_name = "PATH")]
     pub config: PathBuf,
 
-    /// Emit the discovered Prism 1.1 schema graph as pretty-printed JSON
+    /// Emit the discovered schema graph (contract 1.1) as pretty-printed JSON
     #[arg(long)]
     pub json: bool,
 }

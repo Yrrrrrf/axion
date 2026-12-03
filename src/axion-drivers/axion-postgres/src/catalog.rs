@@ -181,7 +181,7 @@ impl Types {
             });
         }
         if t.kind == "d" && t.base != 0 {
-            // Domain typemods are enforced by PostgreSQL; Prism reflects the base
+            // Domain typemods are enforced by PostgreSQL; the graph reflects the base
             // logical kind without publishing the domain's size constraints.
             let mut base = self.column(t.base, &self.get(t.base)?.native, nullable)?;
             base.native = Some(display.into());
@@ -415,6 +415,9 @@ const ROUTINE_SQL: &str = r#"
         pg_catalog.pg_get_expr(p.proargdefaults,0) AS native_defaults,pg_catalog.obj_description(p.oid,'pg_proc') AS description
     FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
     WHERE n.nspname=ANY($1::text[])
+        -- An extension's own functions (pgcrypto's armor, crypt, ...) are not the application's API.
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+            WHERE d.classid='pg_catalog.pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e')
     ORDER BY n.nspname COLLATE "C",p.proname COLLATE "C",p.oid
 "#;
 
@@ -830,7 +833,7 @@ fn make_column(
 }
 
 /// Discover a committed PostgreSQL catalog generation. Empty selectors include all
-/// non-system schemas, per Prism's default discovery.
+/// non-system schemas, per the default discovery.
 pub(crate) type BulkCasts = HashMap<(String, String), HashMap<String, (String, char)>>;
 pub(crate) type BulkRoutineCasts = HashMap<u64, Vec<String>>;
 

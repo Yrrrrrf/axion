@@ -220,7 +220,7 @@ async fn turso_generated_api_end_to_end() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(item["name"], "Alice");
 
-    // Prism lookup + record mutation + structured query with expansion
+    // Record lookup + mutation + structured query with expansion
     let author_res_id = engine.graph().resources[0].resource_id("default");
     let author_ref = engine
         .reference(author_res_id, vec![("id".into(), json!(alice_id))])
@@ -588,11 +588,11 @@ async fn route_report_follows_the_mounted_routes() {
 
     // Past ten resources each gets one line.
     let compact = report(GeneratedOptions::default());
-    assert!(compact.contains("set all_routes"), "{compact}");
+    assert!(compact.contains("set full_report"), "{compact}");
     assert!(!compact.contains("/main/t00"), "{compact}");
 
     let all = GeneratedOptions {
-        list_all_routes: true,
+        full_report: true,
         ..GeneratedOptions::default()
     };
     let full = report(all.clone());

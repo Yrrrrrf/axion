@@ -1,4 +1,4 @@
-//! Runtime Prism HTTP bindings. A request sees one atomic graph and route generation.
+//! Runtime HTTP bindings. A request sees one atomic graph and route generation.
 mod cursor;
 mod dispatch;
 mod etag;

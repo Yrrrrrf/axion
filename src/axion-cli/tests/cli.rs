@@ -473,7 +473,7 @@ fn end_to_end_sqlite_serve_export_generate_and_check() {
         .unwrap();
     assert_eq!(db_inspect_json.status.code(), Some(0));
     axion_codegen::parse_snapshot_json(&String::from_utf8(db_inspect_json.stdout).unwrap())
-        .expect("db inspect --json should emit a valid Prism 1.1 snapshot");
+        .expect("db inspect --json should emit a valid contract 1.1 snapshot");
 
     let mut server = Command::new(axion_bin())
         .args(["serve", "--config"])
@@ -651,13 +651,9 @@ fn serve_launcher_contract() {
                 seen
             })
             .unwrap();
-        assert!(output.contains("Prism schema ready"), "{flag}: {output}");
-        assert_eq!(
-            output.contains("--- Routes ---"),
-            routes,
-            "{flag}: {output}"
-        );
-        assert_eq!(output.contains("SQL -> C#"), routes, "{flag}: {output}");
+        assert!(output.contains("resources · "), "{flag}: {output}");
+        assert_eq!(output.contains("Routes  "), routes, "{flag}: {output}");
+        assert_eq!(output.contains("SQL → C#"), routes, "{flag}: {output}");
         assert_eq!(output.contains("OpenAPI spec:"), links, "{flag}: {output}");
     }
     let _ = fs::remove_dir_all(&dir);

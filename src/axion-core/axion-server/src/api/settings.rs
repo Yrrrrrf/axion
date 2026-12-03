@@ -91,8 +91,8 @@ settings! {
         etag: bool => enable_etag,
         /// Serve Prometheus metrics at `/metrics`.
         metrics: bool => enable_metrics,
-        /// List every route in the startup report, however many resources there are.
-        all_routes: bool => list_all_routes,
+        /// List every column and route in the startup report, however many resources there are.
+        full_report: bool => full_report,
     }
     custom {
         /// Disable every write, including routines.
@@ -165,7 +165,7 @@ mod tests {
             "default_limit": 5, "max_limit": 7, "max_body_bytes": 11,
             "docs": {"openapi": true, "swagger": false},
             "metadata": false, "health": false, "prism_routes": false,
-            "cors": true, "compression": true, "etag": true, "metrics": true, "all_routes": true
+            "cors": true, "compression": true, "etag": true, "metrics": true, "full_report": true
         }))
         .apply(GeneratedOptions::default());
         assert_eq!(options.title, "T");
@@ -183,7 +183,7 @@ mod tests {
         assert!(!options.enable_metadata && !options.enable_health);
         assert!(!options.enable_prism_routes);
         assert!(options.enable_cors && options.enable_compression);
-        assert!(options.enable_etag && options.enable_metrics && options.list_all_routes);
+        assert!(options.enable_etag && options.enable_metrics && options.full_report);
     }
 
     #[test]

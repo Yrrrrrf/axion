@@ -37,13 +37,6 @@
   "additionalProperties": false,
   "description": "Server settings that can be written in a config file or sent from another language.",
   "properties": {
-    "all_routes": {
-      "description": "List every route in the startup report, however many resources there are.",
-      "type": [
-        "boolean",
-        "null"
-      ]
-    },
     "compression": {
       "description": "Compress responses.",
       "type": [
@@ -109,6 +102,13 @@
       },
       "type": [
         "array",
+        "null"
+      ]
+    },
+    "full_report": {
+      "description": "List every column and route in the startup report, however many resources there are.",
+      "type": [
+        "boolean",
         "null"
       ]
     },
