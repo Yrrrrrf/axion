@@ -4,12 +4,15 @@
 
 ---
 
-## 1. Workspace Topology & Dependency DAG (9 Crates, Rust 2024 Edition)
+## 1. Workspace Topology & Dependency DAG (11 Crates, Rust 2024 Edition)
 
 ```text
 axion/
 ├── Cargo.toml                            # Workspace root (v0.0.5, resolver = "2")
+├── bindings/dotnet/                      # Axion.Core + Axion.MSSql NuGet packages: launch the native server, typed C# client, ASP.NET Core hosting (PACKAGING.md)
 └── src/
+    ├── axion-cli/                        # `axion` binary: serve (TOML/JSON settings, launcher contract), schema export, db inspect, generate
+    ├── axion-codegen/                    # TypeScript, client, C#, settings-schema and csharp-options generators from a SchemaGraph
     ├── axion/                            # Thin public facade (re-exports, prelude, __private, macro_rules! GeneratedApiConnectExt, examples/, tests/)
     ├── axion-macros/                     # Proc-macro crate (#[axion_authorizer], #[axion_context], #[derive(AxionResource)] — ZERO runtime deps)
     ├── axion-core/
@@ -55,14 +58,17 @@ flowchart TD
 | --- | --- | --- |
 | `SchemaGraph` | `contract.rs` | Canonical wire-serializable snapshot: `source`, `namespaces`, `resources`, `relationships`, `routines`, `enums`, `triggers`, `capabilities`, `diagnostics`, SHA-256 `revision()`. |
 | `Resource` / `ResourceId` | `contract.rs` | Scoped `(source, namespace, name, kind)` table/view descriptor with `columns`, `identity_spec`, `constraints`, `supported_operations`, `is_view`. |
-| `LogicalType` | `contract.rs` | Recursive portable type AST: `integer`, `number`, `decimal`, `boolean`, `string`, `uuid`, `date`, `time`, `datetime`, `duration`, `binary`, `enum`, `array`, `set`, `tuple`, `object`, `union`, `record`, `json`, `null`, `unknown`. |
+| `LogicalType` | `contract.rs` | Recursive portable type AST: `integer`, `number`, `decimal`, `boolean`, `string`, `uuid`, `date`, `time`, `datetime`, `duration`, `binary`, `enum`, `array`, `set`, `tuple`, `object`, `union`, `record`, `json`, `null`, `unknown`. Integers carry `bits` (16/32/64) from every driver: the same name means different widths (`INTEGER` is 32 bits in PostgreSQL, 64 in SQLite). |
+| `Routine` | `contract.rs` | Function or procedure signature (`signature_id`, `identity_arguments`, parameters with modes, `output_fields`, `returns_set`); `extension` names the database extension that owns it. |
+| `TypeNames` | `naming.rs` | The type names every generator declares and the startup report prints: `dbo.items` → `DboItems` (+ `Create`, `Update`, `Identity`, `Resource`, all reserved whether emitted or not), `<Ns>Schema`, routine `Args`/`Result`; collisions get a stable FNV tag. |
+| `Language` | `language.rs` | Rust, C# and TypeScript type names of a `LogicalType`, shared by the generators and the report. |
 | `IdentitySpec` / `RecordRef` | `contract.rs` | Separates resource identity from typed record keys (`strategy`: `"columns"` \| `"native"` \| `"none"`). Supports scalar, composite, and native (`record<T>`) keys losslessly. |
 | `FieldBehavior` | `contract.rs` | Explicit per-column lifecycle: `create_allowed`, `update_allowed`, `required_on_create`, `immutable`, `default_on`, `read_only` (`GENERATED ALWAYS` / `READONLY`). |
 | `Relationship` / `Traverse` | `contract.rs` | Directed/undirected `foreign_key` links and property-bearing `edge` resources (`backing_resource`, `source_fields`, `target_fields`, `with_edge`). |
 | `QuerySpec` / `Operation` | `contract.rs` | Portable CRUD + structured query AST with fluent builders (`QuerySpec::new().filter(...).sort(...).limit(...).offset(...)`), projection, bounded `expand`, `result` (`many` \| `one` \| `scalar`), `unset`. |
 | `AxionResource` | `resource.rs` | Typed struct ↔ contract metadata trait (`SCHEMA`, `TABLE`, `PRIMARY_KEY`, `READONLY_FIELDS`, `record_ref`, `to_write_values`, `to_update_values`, `from_record`) paired with typed `Engine` CRUD (`list_typed`, `get_typed`, `create_typed`, `update_typed`, `delete_typed` + `*_with_context`). |
 | `validation` | `validation.rs` | Strict/coercing input & output normalization (`normalize_record`, `normalize_filters`, `normalize_routine_args`, `validate_unset`, `decode_binary`, `duration_to_micros`). |
-| `display` *(feat `display`)* | `display.rs` | `SchemaGraph::display_summary()` (`comfy-table`), `display_enums()`, `display_resources()` (SQL → Rust type mapping + PK/FK/NOT NULL/enum flags), `display_routines()`. |
+| `display` *(feat `display`)* | `display.rs` | The startup report's blocks in any `Language`: enums, tables and views (aligned columns, or one line per table past ten), routines (inputs, result, `rows(…)`), triggers with timing, the counts table. One style scheme (`styles`, `Paint`), off when not a terminal or with `NO_COLOR`, forced with `CLICOLOR_FORCE`. |
 
 ---
 
@@ -102,7 +108,7 @@ axion-server/src/api/
 ├── mod.rs
 ├── docs/
 │   ├── mod.rs          # DocsConfig { openapi, scalar, swagger, redoc, studio } (all / none / scalar_only / swagger_only)
-│   ├── studio.html     # /studio: single-file schema diagram + $prism/query playground
+│   ├── studio.html     # /studio: single-file schema diagram + $query playground
 │   ├── openapi.rs      # OpenAPI 3.1.0 JSON builder (Cargo.toml metadata + components.securitySchemes)
 │   ├── scalar.rs       # /scalar (@scalar/api-reference)
 │   ├── swagger.rs      # /docs + /docs/oauth2-redirect
@@ -110,6 +116,7 @@ axion-server/src/api/
 └── generated/
     ├── mod.rs          # GeneratedApi, Published (atomic RwLock<Arc<Generation>>), Generation, serve() with SIGINT/SIGTERM graceful shutdown
     ├── options.rs      # GeneratedOptions (.title, .limits, .docs, .with_cors, .read_only, .exclude_*, .authorize, .context_extractor, .with_bearer_auth, .with_api_key_header)
+    ├── report.rs       # print_details_as / write_routes_as: the startup report and route tree, in any Language
     ├── router.rs       # compile_routes, RouteTable (per-method matchit::Router<usize> radix tree + collision detection)
     ├── dispatch.rs     # O(path_len) matchit lookup, O(1) resource_index, zero-copy Bytes responses, Authorizer + ContextExtractor -> Engine::*_with
     └── transport.rs    # Query/filter/sort/body parser, FastAPI-compatible 422 validation arrays, trailing-slash redirects
@@ -117,8 +124,8 @@ axion-server/src/api/
 
 ### Mounted HTTP Surface (all groups toggleable on `GeneratedOptions`)
 - **CRUD:** `GET/POST /{ns}/{table}`, `GET/PUT/PATCH/DELETE /{ns}/{table}/{key}` (composite keys via collection query params; views & keyless tables read-only)
-- **Prism Protocol (`enable_prism_routes`):** `POST /{ns}/{res}/$prism/query` (filters, projection, bounded expansion), `POST /{ns}/{res}/$prism/lookup` (`RecordRef`), `PATCH/DELETE /{ns}/{res}/$prism/record` (supports `unset`)
-- **Routines (Postgres):** `POST /{ns}/fn/{name}`, `POST /{ns}/proc/{name}`, `POST /{ns}/{fn|proc}/{name}/{signature_id}` (ambiguous base returns `409` with choices)
+- **Query & record routes (`enable_query_routes`):** `POST /{ns}/{res}/$query` (filters, projection, bounded expansion), `POST /{ns}/{res}/$lookup` (`RecordRef`), `PATCH/DELETE /{ns}/{res}/$record` (supports `unset`). The 0.0.5 paths `/$prism/{query,lookup,record}` are rewritten to these in dispatch, answer with `Deprecation: true`, and are not in OpenAPI.
+- **Routines (Postgres):** `POST /{ns}/fn/{name}`, `POST /{ns}/proc/{name}`, `POST /{ns}/{fn|proc}/{name}/{signature_id}` (ambiguous base returns `409` with choices). Functions owned by an extension (pgcrypto, pg_trgm, …) are discovered with `Routine::extension` and left unpublished unless `include_extension_routines`.
 - **Metadata (`enable_metadata`, zero-copy `Bytes`):** `GET /dt/graph`, `GET /dt/schemas`, `GET /dt/{ns}/{tables|views|enums|functions|procedures|triggers}`
 - **Health (`enable_health`):** `GET /health/` (`503` when DB down), `GET /health/ping`, `GET /health/cache`, `POST /health/clear-cache` (atomic staged generation reload; failed reload retains previous snapshot)
 - **Docs (`DocsConfig`):** `GET /openapi.json` (zero-copy `Bytes`, with optional `components.securitySchemes`), `GET /scalar`, `GET /docs`, `GET /redoc`, `GET /studio` (needs metadata)
@@ -126,7 +133,8 @@ axion-server/src/api/
 - **Conditional requests (`.with_etag`, off by default):** `ETag` on single records, `If-None-Match` → `304`, `If-Match` on update/delete → `412` (SurrealDB: `501`)
 - **Compression (`.with_compression`, cargo feature `compression`):** br/zstd/gzip for bodies over 1 KiB
 - **Metrics (`.with_metrics`, cargo feature `metrics`):** `GET /metrics`, behind the authorizer
-- **Typed client:** `axion generate --target client`
+- **Typed clients:** `axion generate --target client` (TypeScript) and `--target csharp` (records, write models, resource classes, AOT `JsonSerializerContext`); both use `TypeNames`
+- **Startup report:** `print_details_as(Language)` (enums, tables, routines, triggers, route tree), `write_counts`, `write_summary`; `full_report` lists every column and route past ten resources
 - **CLI `[api]` keys:** `compression`, `etag`, `metrics` (all default `false`)
 
 ### Hot-Path Engineering
@@ -230,10 +238,14 @@ async fn main() -> anyhow::Result<()> {
 - `cargo run --example turso --features turso` — embedded Turso (`STRICT` + `F32_BLOB`)
 - `cargo run --example surrealql --features surrealql-mem` — SurrealDB 4.0.1 (`TYPE RELATION` graph edges)
 - `cargo run --example postgres` — minimal PostgreSQL
-- `cargo run --example full /path/to/.env` — full CLI server (`.env`, `--schemas`, `--listen`, `--scalar-only`, `--no-docs`, `--summary-only`, CORS, HTTP tracing)
+- `cargo run --example mssql --features mssql` — SQL Server (`MSSQL_URL`)
+- `cargo run --example full /path/to/.env` — full CLI server (`.env`, `--schemas`, `--listen`, `--scalar-only`, `--no-docs`, `--summary-only`, `--full`, CORS, HTTP tracing); `bindings/dotnet/examples/full.cs` is its C# counterpart
 
 ---
 
 ## 10. Post-v0.0.5 Roadmap
+- **SQL Server routines:** discover functions and procedures (`sys.objects`, `sys.parameters`), served like PostgreSQL's and typed in the C# client.
+- **One `full` example for any driver:** pick the driver from the URL, so `full.rs` and `full.cs` run against the same database.
+- **Automated cross-language checks:** SQL Server trigger timing, the C# vs Rust report comparison, and compiling the code generated for a large schema, as end-to-end tests.
 - **`axion-sql-common` internal crate:** Deduplicate shared SQLite/Turso SQL query building and DDL constraint parsing behind a `SqlWriter` trait.
 - **Typed contract enums:** Replace stringly-typed `LogicalType::kind`, `Operation::kind`, and `Filter::operator` with serde enums (`#[serde(rename_all = "lowercase")]`).

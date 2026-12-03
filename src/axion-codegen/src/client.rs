@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, fmt::Write};
 
 const RUNTIME: &str = include_str!("client_runtime.ts");
 
-/// Identity types the server accepts in a URL; others are only reachable through `$prism`.
+/// Identity types the server accepts in a URL; others are only reachable through `$lookup` and `$record`.
 const URL_KEY_KINDS: &[&str] = &[
     "string", "integer", "number", "decimal", "boolean", "uuid", "date", "datetime", "time",
     "duration", "enum",

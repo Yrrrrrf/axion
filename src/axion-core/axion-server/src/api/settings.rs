@@ -81,8 +81,8 @@ settings! {
         metadata: bool => enable_metadata,
         /// Serve the endpoints under `/health`.
         health: bool => enable_health,
-        /// Serve the `$prism` query, lookup and record routes.
-        prism_routes: bool => enable_prism_routes,
+        /// Serve the `$query`, `$lookup` and `$record` routes.
+        query_routes: bool => enable_query_routes,
         /// Send permissive CORS headers.
         cors: bool => enable_cors,
         /// Compress responses.
@@ -93,6 +93,8 @@ settings! {
         metrics: bool => enable_metrics,
         /// List every column and route in the startup report, however many resources there are.
         full_report: bool => full_report,
+        /// Publish the routines a database extension owns (PostgreSQL's pgcrypto, pg_trgm, ...).
+        extension_routines: bool => include_extension_routines,
     }
     custom {
         /// Disable every write, including routines.
@@ -164,8 +166,9 @@ mod tests {
             "title": "T", "version": "9", "description": "D",
             "default_limit": 5, "max_limit": 7, "max_body_bytes": 11,
             "docs": {"openapi": true, "swagger": false},
-            "metadata": false, "health": false, "prism_routes": false,
-            "cors": true, "compression": true, "etag": true, "metrics": true, "full_report": true
+            "metadata": false, "health": false, "query_routes": false,
+            "cors": true, "compression": true, "etag": true, "metrics": true, "full_report": true,
+            "extension_routines": true
         }))
         .apply(GeneratedOptions::default());
         assert_eq!(options.title, "T");
@@ -181,9 +184,10 @@ mod tests {
         );
         assert!(!options.docs.swagger && options.docs.scalar);
         assert!(!options.enable_metadata && !options.enable_health);
-        assert!(!options.enable_prism_routes);
+        assert!(!options.enable_query_routes);
         assert!(options.enable_cors && options.enable_compression);
         assert!(options.enable_etag && options.enable_metrics && options.full_report);
+        assert!(options.include_extension_routines);
     }
 
     #[test]
@@ -195,7 +199,7 @@ mod tests {
     fn schema_describes_every_setting() {
         let schema = ServerSettings::json_schema();
         let properties = schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 18);
+        assert_eq!(properties.len(), 19);
         assert!(properties.values().all(|p| p["description"].is_string()));
     }
 }

@@ -8,7 +8,7 @@ description = "Driver-agnostic schema graph, validation, plugin traits, and exec
 authors = ["Yrrrrrf"]
 repository = "https://github.com/Yrrrrrf/axion"
 license = "MIT"
-keywords = ["database", "schema", "prism", "api", "axion"]
+keywords = ["database", "schema", "rest", "api", "axion"]
 categories = ["database"]
 
 [features]

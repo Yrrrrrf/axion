@@ -53,7 +53,7 @@ impl Language {
             return rust_type_name(ty, sql_hint, enum_name);
         }
         let base = match self {
-            Self::CSharp => csharp_type(&ty.kind).0.to_owned(),
+            Self::CSharp => csharp_type_of(ty, sql_hint).0.to_owned(),
             _ => typescript_type(ty),
         };
         match self {
@@ -86,15 +86,40 @@ impl Language {
 /// binary values stay strings, so no precision or format is lost.
 pub fn csharp_type(kind: &str) -> (&'static str, bool) {
     match kind {
-        "string" | "enum" | "decimal" | "date" | "time" | "datetime" | "duration" | "binary" => {
-            ("string", true)
-        }
+        "string" | "enum" | "duration" | "binary" => ("string", true),
         "boolean" => ("bool", false),
         "integer" => ("long", false),
         "number" => ("double", false),
+        "decimal" => ("decimal", false),
         "uuid" => ("Guid", false),
+        "date" => ("DateOnly", false),
+        "time" => ("TimeOnly", false),
+        "datetime" => ("DateTimeOffset", false),
         _ => ("JsonElement", false),
     }
+}
+
+/// [`csharp_type`] refined by what the database reported: an integer's width, and whether a
+/// timestamp carries its offset. `sql_hint` is the database's own type name.
+pub fn csharp_type_of(ty: &LogicalType, sql_hint: Option<&str>) -> (&'static str, bool) {
+    match ty.kind.as_str() {
+        "integer" => match ty.bits {
+            Some(bits) if bits <= 16 => ("short", false),
+            Some(32) => ("int", false),
+            _ => ("long", false),
+        },
+        "datetime" if !has_offset(ty, sql_hint) => ("DateTime", false),
+        kind => csharp_type(kind),
+    }
+}
+
+/// Whether a timestamp type keeps its UTC offset (`timestamptz`, `datetimeoffset`).
+fn has_offset(ty: &LogicalType, sql_hint: Option<&str>) -> bool {
+    let sql = sql_hint
+        .or(ty.native.as_deref())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    sql.contains("with time zone") || sql.contains("timestamptz") || sql.contains("offset")
 }
 
 /// TypeScript type of a scalar kind, as read.
@@ -143,10 +168,14 @@ pub fn rust_type_name(ty: &LogicalType, sql_hint: Option<&str>, enum_name: Optio
             .trim()
             .to_ascii_lowercase();
         match ty.kind.as_str() {
-            "integer" => match sql.as_str() {
-                "smallint" | "int2" | "smallserial" => "i16".into(),
-                "integer" | "int" | "int4" | "serial" => "i32".into(),
-                _ => "i64".into(),
+            "integer" => match (ty.bits, sql.as_str()) {
+                (Some(bits), _) if bits <= 16 => "i16".into(),
+                (Some(32), _) => "i32".into(),
+                (Some(_), _) => "i64".into(),
+                // Graphs from before the width was reported.
+                (None, "smallint" | "int2" | "smallserial") => "i16".into(),
+                (None, "integer" | "int" | "int4" | "serial") => "i32".into(),
+                (None, _) => "i64".into(),
             },
             "number" => match sql.as_str() {
                 "real" | "float4" => "f32".into(),
@@ -195,5 +224,63 @@ pub fn rust_type_name(ty: &LogicalType, sql_hint: Option<&str>, enum_name: Optio
         format!("Option<{base}>")
     } else {
         base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn integer(bits: Option<u8>, native: &str) -> LogicalType {
+        LogicalType {
+            kind: "integer".into(),
+            bits,
+            nullable: false,
+            native: Some(native.into()),
+            ..LogicalType::default()
+        }
+    }
+
+    #[test]
+    fn integers_follow_their_width_not_their_name() {
+        // `INTEGER` is 32 bits in PostgreSQL and 64 in SQLite; `int` is 32 in SQL Server, 64 in SurrealDB.
+        for (bits, native, csharp, rust) in [
+            (Some(16), "smallint", "short", "i16"),
+            (Some(32), "INTEGER", "int", "i32"),
+            (Some(64), "INTEGER", "long", "i64"),
+            (Some(64), "int", "long", "i64"),
+            (None, "anything", "long", "i64"),
+        ] {
+            let ty = integer(bits, native);
+            assert_eq!(csharp_type_of(&ty, None).0, csharp, "{bits:?} {native}");
+            assert_eq!(rust_type_name(&ty, None, None), rust, "{bits:?} {native}");
+        }
+        // Snapshots from before the width was reported keep their name-based Rust type.
+        assert_eq!(rust_type_name(&integer(None, "int4"), None, None), "i32");
+    }
+
+    #[test]
+    fn csharp_timestamps_keep_an_offset_only_when_the_database_does() {
+        let ty = LogicalType::new("datetime", false);
+        for (sql, expected) in [
+            ("TIMESTAMP WITH TIME ZONE", "DateTimeOffset"),
+            ("timestamptz", "DateTimeOffset"),
+            ("datetimeoffset", "DateTimeOffset"),
+            ("TIMESTAMP WITHOUT TIME ZONE", "DateTime"),
+            ("datetime2", "DateTime"),
+            ("DATETIME", "DateTime"),
+        ] {
+            assert_eq!(csharp_type_of(&ty, Some(sql)).0, expected, "{sql}");
+        }
+        for (kind, expected) in [
+            ("decimal", "decimal"),
+            ("date", "DateOnly"),
+            ("time", "TimeOnly"),
+        ] {
+            assert_eq!(
+                csharp_type_of(&LogicalType::new(kind, false), None).0,
+                expected
+            );
+        }
     }
 }

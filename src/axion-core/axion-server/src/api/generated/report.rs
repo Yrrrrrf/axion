@@ -414,7 +414,7 @@ impl Context<'_> {
             };
             return writeln!(
                 out,
-                "{indent}{} {} {}  {returns}",
+                "{indent}{} {} {} {returns}",
                 branch(last),
                 format!("{:<name_width$}", family.name).paint(styles::routine()),
                 format!("{kind:<5}").paint(styles::kind()),

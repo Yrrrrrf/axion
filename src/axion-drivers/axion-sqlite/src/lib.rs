@@ -1386,6 +1386,10 @@ fn declared(native: &str, nullable: bool) -> (String, LogicalType) {
     };
     let mut ty = LogicalType::new(kind, nullable);
     ty.native = Some(sql.clone());
+    // SQLite stores every integer in 64 bits, whatever the declared name.
+    if kind == "integer" {
+        ty.bits = Some(64);
+    }
     if kind == "string" {
         ty.max_length = args.first().and_then(|s| s.parse().ok());
     }

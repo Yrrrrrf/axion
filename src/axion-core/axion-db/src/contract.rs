@@ -78,6 +78,9 @@ pub struct LogicalType {
     pub variants: Vec<LogicalType>,
     pub items: Vec<LogicalType>,
     pub reference: Option<ResourceId>,
+    /// For an `integer`, how many bits it holds; unknown means up to 64.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bits: Option<u8>,
 }
 impl Default for LogicalType {
     fn default() -> Self {
@@ -99,6 +102,7 @@ impl Default for LogicalType {
             variants: vec![],
             items: vec![],
             reference: None,
+            bits: None,
         }
     }
 }
@@ -579,6 +583,9 @@ pub struct Routine {
     pub native_id: Option<u64>,
     pub returns_set: bool,
     pub native_defaults: Option<String>,
+    /// The database extension that owns the routine (PostgreSQL's pgcrypto, ...), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
 }
 impl Default for Routine {
     fn default() -> Self {
@@ -600,6 +607,7 @@ impl Default for Routine {
             native_id: None,
             returns_set: false,
             native_defaults: None,
+            extension: None,
         }
     }
 }

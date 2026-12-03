@@ -91,6 +91,11 @@ public sealed partial class GeneratedOptions
     public GeneratedOptions ExcludeSchemas(params string[] values) => Set("exclude_schemas", Strings(values));
 
     /// <summary>
+    /// Publish the routines a database extension owns (PostgreSQL's pgcrypto, pg_trgm, ...).
+    /// </summary>
+    public GeneratedOptions WithExtensionRoutines(bool enabled = true) => Set("extension_routines", JsonValue.Create(enabled));
+
+    /// <summary>
     /// List every column and route in the startup report, however many resources there are.
     /// </summary>
     public GeneratedOptions WithFullReport(bool enabled = true) => Set("full_report", JsonValue.Create(enabled));
@@ -121,9 +126,9 @@ public sealed partial class GeneratedOptions
     public GeneratedOptions WithMetrics(bool enabled = true) => Set("metrics", JsonValue.Create(enabled));
 
     /// <summary>
-    /// Serve the `$prism` query, lookup and record routes.
+    /// Serve the `$query`, `$lookup` and `$record` routes.
     /// </summary>
-    public GeneratedOptions WithPrismRoutes(bool enabled = true) => Set("prism_routes", JsonValue.Create(enabled));
+    public GeneratedOptions WithQueryRoutes(bool enabled = true) => Set("query_routes", JsonValue.Create(enabled));
 
     /// <summary>
     /// Disable every write, including routines.

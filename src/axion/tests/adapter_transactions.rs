@@ -172,7 +172,7 @@ async fn malformed_delete_output_matches_distinct_embedded_and_http_profiles() {
                     "identity":[{"name":"id","value":{"type":"integer","value":"1"}}],
                 });
                 request
-                    .uri("/demo/items/$prism/record")
+                    .uri("/demo/items/$record")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(reference.to_string()))
                     .expect("valid request")

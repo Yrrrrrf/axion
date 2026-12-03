@@ -105,6 +105,13 @@
         "null"
       ]
     },
+    "extension_routines": {
+      "description": "Publish the routines a database extension owns (PostgreSQL's pgcrypto, pg_trgm, ...).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "full_report": {
       "description": "List every column and route in the startup report, however many resources there are.",
       "type": [
@@ -151,8 +158,8 @@
         "null"
       ]
     },
-    "prism_routes": {
-      "description": "Serve the `$prism` query, lookup and record routes.",
+    "query_routes": {
+      "description": "Serve the `$query`, `$lookup` and `$record` routes.",
       "type": [
         "boolean",
         "null"

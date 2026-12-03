@@ -489,13 +489,15 @@ fn end_to_end_sqlite_serve_export_generate_and_check() {
     let mut base_url = None;
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap() > 0 {
-        if let Some(url) = line.trim().strip_prefix("Axion listening on ") {
-            base_url = Some(url.to_owned());
+        // `<title> <version> at http://… (N routes mounted)`
+        if let Some((_, rest)) = line.split_once(" at http://") {
+            let address = rest.split_whitespace().next().unwrap_or_default();
+            base_url = Some(format!("http://{address}"));
             break;
         }
         line.clear();
     }
-    let base_url = base_url.expect("server should print `Axion listening on http://...` to stderr");
+    let base_url = base_url.expect("server should print its address in the summary on stderr");
 
     // Verify `/health/live` and `/health/ready`
     let client = reqwest::blocking::Client::new();

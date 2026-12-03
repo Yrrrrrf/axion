@@ -49,12 +49,31 @@ fn precondition_failed() -> ApiError {
 
 pub(super) async fn dispatch(State(state): State<Arc<Published>>, request: Request) -> Response {
     let mut observer = Observer::default();
-    let response = match handle(&state, request, &mut observer).await {
+    let legacy = transport::decode_path(request.uri().path()).contains(LEGACY);
+    let mut response = match handle(&state, request, &mut observer).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     };
+    if legacy {
+        response
+            .headers_mut()
+            .insert("deprecation", HeaderValue::from_static("true"));
+    }
     observer.finish(&response);
     response
+}
+
+/// Before 0.0.6 the query, lookup and record routes were `…/$prism/query` and so on.
+const LEGACY: &str = "/$prism/";
+
+/// An old `…/$prism/<route>` path as the current `…/$<route>`; any other path unchanged.
+fn current_path(path: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    for route in ["query", "lookup", "record"] {
+        if let Some(base) = path.strip_suffix(&format!("{LEGACY}{route}")) {
+            return std::borrow::Cow::Owned(format!("{base}/${route}"));
+        }
+    }
+    path
 }
 
 /// Records the matched route's metrics; empty when metrics are off.
@@ -90,7 +109,7 @@ async fn handle(
 ) -> Result<Response, ApiError> {
     let snapshot = state.snapshot();
     let (parts, body) = request.into_parts();
-    let path = transport::decode_path(parts.uri.path());
+    let path = current_path(transport::decode_path(parts.uri.path()));
 
     let Some((route_idx, captures)) =
         snapshot

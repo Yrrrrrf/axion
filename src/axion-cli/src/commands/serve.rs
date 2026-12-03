@@ -23,6 +23,12 @@ pub fn run(args: ServeArgs) -> Result<(), CliError> {
         .clone()
         .or_else(|| std::env::var("RUST_LOG").ok())
         .unwrap_or_else(|| "info".to_owned());
+    // The SQL Server client repeats a certificate warning per connection; the driver gives it once.
+    let filter = if filter.contains("tiberius") {
+        filter
+    } else {
+        format!("{filter},tiberius=error")
+    };
     let filter = tracing_subscriber::EnvFilter::try_new(&filter)
         .map_err(|err| CliError::operational(format!("invalid log filter `{filter}`: {err}")))?;
     let _ = tracing_subscriber::fmt()
@@ -69,9 +75,6 @@ pub fn run(args: ServeArgs) -> Result<(), CliError> {
         };
         if details {
             api.print_details_as(language);
-        }
-        if !ready_json {
-            let _ = writeln!(out, "Axion listening on {base_url}");
         }
         if !ready_json || details || summary {
             let _ = api.write_counts(&mut out);

@@ -142,9 +142,9 @@ export function axionPaged<Row>(http: AxionTransport, path: string) {
 
 export function axionQuery(http: AxionTransport, path: string) {
   return {
-    /** `POST $prism/query`: filters, projection and expansion. */
+    /** `POST $query`: filters, projection and expansion. */
     async query<Result = unknown>(spec: Record<string, unknown>): Promise<Result> {
-      return (await http({ method: "POST", path: `${path}/$prism/query`, body: spec })).data as Result;
+      return (await http({ method: "POST", path: `${path}/$query`, body: spec })).data as Result;
     },
   };
 }

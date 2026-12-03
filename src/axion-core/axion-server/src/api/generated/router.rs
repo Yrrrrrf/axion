@@ -323,31 +323,23 @@ pub(super) fn compile_routes(
             let id = r.resource_id(&graph.source);
             let base = format!("/{}/{}", r.schema, r.name);
             add(Method::GET, base.clone(), Collection(id.clone()));
-            if options.enable_prism_routes {
+            if options.enable_query_routes {
                 if graph.capabilities.projection || graph.capabilities.expansion {
-                    add(
-                        Method::POST,
-                        format!("{base}/$prism/query"),
-                        Query(id.clone()),
-                    );
+                    add(Method::POST, format!("{base}/$query"), Query(id.clone()));
                 }
                 if !r.identity_spec.components.is_empty() {
-                    add(
-                        Method::POST,
-                        format!("{base}/$prism/lookup"),
-                        Lookup(id.clone()),
-                    );
+                    add(Method::POST, format!("{base}/$lookup"), Lookup(id.clone()));
                     if has(r, "update") {
                         add(
                             Method::PATCH,
-                            format!("{base}/$prism/record"),
+                            format!("{base}/$record"),
                             MutateRef(id.clone()),
                         );
                     }
                     if has(r, "delete") {
                         add(
                             Method::DELETE,
-                            format!("{base}/$prism/record"),
+                            format!("{base}/$record"),
                             DeleteRef(id.clone()),
                         );
                     }

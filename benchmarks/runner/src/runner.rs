@@ -553,10 +553,7 @@ fn execute_workload(
             Ok(Some(run_oha(opts, &[], &url, kb)?))
         }
         WorkloadId::RoomProj => {
-            let url = format!(
-                "{BASE_URL}/{}/{}/$prism/query",
-                t.ns_infrastruct, t.tbl_room
-            );
+            let url = format!("{BASE_URL}/{}/{}/$query", t.ns_infrastruct, t.tbl_room);
             let body = r#"{"limit":144,"projection":["id","name","capacity"]}"#;
             let kb = fetch_payload_kb(http, &url, Some(body));
             Ok(Some(run_oha(
@@ -581,10 +578,7 @@ fn execute_workload(
             let Some(ref rel) = t.rel_room_building else {
                 return Ok(None);
             };
-            let url = format!(
-                "{BASE_URL}/{}/{}/$prism/query",
-                t.ns_infrastruct, t.tbl_building
-            );
+            let url = format!("{BASE_URL}/{}/{}/$query", t.ns_infrastruct, t.tbl_building);
             let body = format!(
                 r#"{{"limit":11,"expand":[{{"alias":"rooms","relationship":"{rel}","direction":"in","query":{{"limit":5}}}}]}}"#
             );
@@ -606,10 +600,7 @@ fn execute_workload(
             let (Some(rel_pp), Some(rel_pc)) = (&t.rel_pc_program, &t.rel_pc_course) else {
                 return Ok(None);
             };
-            let url = format!(
-                "{BASE_URL}/{}/{}/$prism/query",
-                t.ns_academic, t.tbl_program
-            );
+            let url = format!("{BASE_URL}/{}/{}/$query", t.ns_academic, t.tbl_program);
             let body = format!(
                 r#"{{"limit":2,"expand":[{{"alias":"program_courses","relationship":"{rel_pp}","direction":"in","query":{{"limit":100,"expand":[{{"alias":"course","relationship":"{rel_pc}","direction":"out","query":{{"limit":1}}}}]}}}}]}}"#
             );

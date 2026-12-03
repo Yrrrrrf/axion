@@ -75,8 +75,9 @@ hurl:
     server_pid=$!
     base_url=""
     for _ in $(seq 1 50); do
-        if grep -q "Axion listening on " "$tmpdir/stderr.log"; then
-            base_url="$(grep -m1 "Axion listening on " "$tmpdir/stderr.log" | sed 's/.*Axion listening on //')"
+        # The summary header: `<title> <version> at http://… (N routes mounted)`
+        if grep -q " at http://.* routes mounted)" "$tmpdir/stderr.log"; then
+            base_url="$(grep -m1 -o " at http://[^ ]*" "$tmpdir/stderr.log" | sed "s/^ at //")"
             break
         fi
         sleep 0.1

@@ -85,7 +85,7 @@ Rendered by the Rust server, so every language shows the same thing.
 | Counts table | `--details` or `--summary` | always | only with `PrintDetails()` |
 | Endpoint links | `--summary` | always | never: the address is private |
 
-Past ten resources the tree shows one line each; the `all_routes` setting lists everything.
+Past ten resources the tree shows one line each; the `full_report` setting (`WithFullReport()` in C#) lists everything.
 A language helper passes its own `--types` value; type names come from `axion-db`'s
 `Language`, which the generators also use.
 

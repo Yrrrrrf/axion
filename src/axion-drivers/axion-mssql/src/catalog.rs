@@ -94,6 +94,13 @@ pub(crate) fn map_sql_type(
         max_length: char_max,
         precision: prec,
         scale: sc,
+        bits: match lower.as_str() {
+            "tinyint" => Some(8),
+            "smallint" => Some(16),
+            "int" => Some(32),
+            "bigint" => Some(64),
+            _ => None,
+        },
         native: Some(lower),
         ..LogicalType::default()
     }

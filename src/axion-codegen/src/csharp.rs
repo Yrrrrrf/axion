@@ -15,7 +15,7 @@ use crate::{
 };
 use axion_db::{
     contract::{Column, LogicalType, Resource, ResourceId, SchemaGraph},
-    csharp_type,
+    csharp_type_of,
     naming::{TypeNames, identifier as ensure_valid_ident_start, pascal_segment},
 };
 use std::{
@@ -124,8 +124,8 @@ const URL_KEY_KINDS: &[&str] = &[
 ];
 
 /// C# type of a value, and whether it is a reference type.
-fn type_name(ty: &LogicalType, write: bool) -> (&'static str, bool) {
-    match csharp_type(&ty.kind) {
+fn type_name(ty: &LogicalType, sql: Option<&str>, write: bool) -> (&'static str, bool) {
+    match csharp_type_of(ty, sql) {
         // Writes take a mutable JSON node instead of a parsed element.
         ("JsonElement", _) if write => ("JsonNode", true),
         found => found,
@@ -194,7 +194,7 @@ fn write_row(out: &mut String, class: &str, resource: &Resource) {
     let mut used = members();
     for column in &resource.columns {
         let ty = effective_column_type(resource, column);
-        let (name, _) = type_name(&ty, false);
+        let (name, _) = type_name(&ty, Some(&column.sql_type), false);
         let always = column.field_behavior().required_on_read;
         let optional = column.is_nullable || !always;
         let (required, mark) = if optional {
@@ -226,7 +226,7 @@ fn write_input(
     let mut used = members();
     for column in columns {
         let ty = effective_column_type(resource, column);
-        let (name, _) = type_name(&ty, true);
+        let (name, _) = type_name(&ty, Some(&column.sql_type), true);
         let behavior = column.field_behavior();
         let needed = create
             && behavior.required_on_create.unwrap_or(
@@ -352,7 +352,7 @@ pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
     out.push_str("}\n\n");
     out.push_str(&body);
     out.push_str(
-        "[JsonSourceGenerationOptions(NumberHandling = JsonNumberHandling.AllowReadingFromString)]\n",
+        "[JsonSourceGenerationOptions(NumberHandling = JsonNumberHandling.AllowReadingFromString,\n    Converters = [typeof(AxionDateTimeConverter), typeof(AxionDateTimeOffsetConverter)])]\n",
     );
     for entry in &entries {
         let _ = writeln!(out, "[JsonSerializable(typeof({}))]", entry.row);
@@ -398,9 +398,9 @@ fn write_resource(
     }
     if graph.capabilities.projection || graph.capabilities.expansion {
         out.push_str(
-            "    /// <summary>Filters, projection and expansion through $prism/query.</summary>\n",
+            "    /// <summary>Filters, projection and expansion through $query.</summary>\n",
         );
-        out.push_str("    public Task<JsonElement> QueryAsync(JsonObject spec, CancellationToken cancellationToken = default) =>\n        AxionHttp.QueryAsync(http, Path + \"/$prism/query\", spec, cancellationToken);\n\n");
+        out.push_str("    public Task<JsonElement> QueryAsync(JsonObject spec, CancellationToken cancellationToken = default) =>\n        AxionHttp.QueryAsync(http, Path + \"/$query\", spec, cancellationToken);\n\n");
     }
     if let Some(create) = create {
         let _ = writeln!(
@@ -418,7 +418,12 @@ fn write_resource(
         let named: Vec<(String, &str, &'static str)> = keys
             .iter()
             .map(|k| {
-                let (ty, _) = type_name(&k.r#type, false);
+                let sql = resource
+                    .columns
+                    .iter()
+                    .find(|c| c.name == k.name)
+                    .map(|c| c.sql_type.as_str());
+                let (ty, _) = type_name(&k.r#type, sql, false);
                 (parameter(&k.name, &mut used), k.name.as_str(), ty)
             })
             .collect();

@@ -93,7 +93,7 @@ async fn sqlite_openapi_native_sql_and_modular_docs_work() {
             .without_docs()
             .with_metadata(false)
             .with_health(false)
-            .with_prism_routes(false)
+            .with_query_routes(false)
             .read_only()
             .with_cors(true),
     )
@@ -172,7 +172,8 @@ async fn turso_generated_api_end_to_end() {
     let (status, openapi) = send(&app, Method::GET, "/openapi.json", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(openapi["paths"]["/main/authors"].is_object());
-    assert!(openapi["paths"]["/main/authors/$prism/query"].is_object());
+    assert!(openapi["paths"]["/main/authors/$query"].is_object());
+    assert!(openapi["paths"]["/main/authors/$prism/query"].is_null());
 
     // Create author
     let (status, alice) = send(
@@ -228,12 +229,41 @@ async fn turso_generated_api_end_to_end() {
     let (status, looked_up) = send(
         &app,
         Method::POST,
-        "/main/authors/$prism/lookup",
+        "/main/authors/$lookup",
         Some(serde_json::to_value(&author_ref).unwrap()),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(looked_up["id"], json!(alice_id));
+
+    // The paths of earlier versions still answer, marked deprecated, and stay out of OpenAPI.
+    let legacy = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/main/authors/$prism/lookup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&author_ref).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::OK);
+    assert_eq!(legacy.headers()["deprecation"], "true");
+    let current = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/main/authors/$lookup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&author_ref).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(current.headers().get("deprecation").is_none());
 
     // A reference to a missing record answers 404 on every record route, as the route tree says.
     let missing = engine
@@ -244,17 +274,13 @@ async fn turso_generated_api_end_to_end() {
         .expect("missing ref");
     let missing = serde_json::to_value(&missing).unwrap();
     for (method, path, body) in [
-        (Method::POST, "/main/authors/$prism/lookup", missing.clone()),
+        (Method::POST, "/main/authors/$lookup", missing.clone()),
         (
             Method::PATCH,
-            "/main/authors/$prism/record",
+            "/main/authors/$record",
             json!({"ref": missing, "values": {"name": "x"}}),
         ),
-        (
-            Method::DELETE,
-            "/main/authors/$prism/record",
-            missing.clone(),
-        ),
+        (Method::DELETE, "/main/authors/$record", missing.clone()),
     ] {
         let (status, _) = send(&app, method.clone(), path, Some(body)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
@@ -263,7 +289,7 @@ async fn turso_generated_api_end_to_end() {
     let (status, mutated) = send(
         &app,
         Method::PATCH,
-        "/main/authors/$prism/record",
+        "/main/authors/$record",
         Some(json!({
             "ref": author_ref,
             "values": { "name": "Alice Updated" }
@@ -276,7 +302,7 @@ async fn turso_generated_api_end_to_end() {
     let (status, queried) = send(
         &app,
         Method::POST,
-        "/main/authors/$prism/query",
+        "/main/authors/$query",
         Some(json!({
             "expand": [{
                 "alias": "posts",
@@ -355,9 +381,9 @@ fn surreal_generated_api_end_to_end() {
                 let (status, openapi) = send(&app, Method::GET, "/openapi.json", None).await;
                 assert_eq!(status, StatusCode::OK);
                 assert!(openapi["paths"]["/app_db/author"].is_object());
-                assert!(openapi["paths"]["/app_db/author/$prism/lookup"].is_object());
-                assert!(openapi["paths"]["/app_db/author/$prism/record"].is_object());
-                assert!(openapi["paths"]["/app_db/author/$prism/query"].is_object());
+                assert!(openapi["paths"]["/app_db/author/$lookup"].is_object());
+                assert!(openapi["paths"]["/app_db/author/$record"].is_object());
+                assert!(openapi["paths"]["/app_db/author/$query"].is_object());
 
                 // POST /app_db/author
                 let (status, ana) = send(
@@ -401,7 +427,7 @@ fn surreal_generated_api_end_to_end() {
                 assert_eq!(status, StatusCode::OK);
                 assert_eq!(one["name"], "Ana");
 
-                // POST /app_db/author/$prism/lookup
+                // POST /app_db/author/$lookup
                 let author_id = axion::contract::ResourceId {
                     source: "default".into(),
                     namespace: "app_db".into(),
@@ -415,18 +441,18 @@ fn surreal_generated_api_end_to_end() {
                 let (status, looked_up) = send(
                     &app,
                     Method::POST,
-                    "/app_db/author/$prism/lookup",
+                    "/app_db/author/$lookup",
                     Some(serde_json::to_value(&author_ref).unwrap()),
                 )
                 .await;
                 assert_eq!(status, StatusCode::OK);
                 assert_eq!(looked_up["id"], "author:ana");
 
-                // PATCH /app_db/author/$prism/record with `unset: ["bio"]`
+                // PATCH /app_db/author/$record with `unset: ["bio"]`
                 let (status, patched) = send(
                     &app,
                     Method::PATCH,
-                    "/app_db/author/$prism/record",
+                    "/app_db/author/$record",
                     Some(json!({
                         "ref": author_ref,
                         "values": { "name": "Ana M." },
@@ -438,11 +464,11 @@ fn surreal_generated_api_end_to_end() {
                 assert_eq!(patched["name"], "Ana M.");
                 assert!(patched.get("bio").is_none());
 
-                // POST /app_db/author/$prism/query with graph edge expansion + with_edge
+                // POST /app_db/author/$query with graph edge expansion + with_edge
                 let (status, queried) = send(
                     &app,
                     Method::POST,
-                    "/app_db/author/$prism/query",
+                    "/app_db/author/$query",
                     Some(json!({
                         "expand": [{
                             "alias": "liked_posts",

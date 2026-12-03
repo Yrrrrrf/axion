@@ -136,6 +136,19 @@ pub fn parse_config(connection: &str) -> Result<Config, EngineError> {
         .map_err(|e| EngineError::Invalid(format!("Invalid SQL Server ADO string: {e}")))
 }
 
+/// Whether a URL or ADO.NET string turns certificate validation off.
+fn trusts_certificate(url: &str) -> bool {
+    let compact: String = url
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .replace("trust_server_certificate", "trustservercertificate");
+    ["true", "yes", "1"]
+        .iter()
+        .any(|v| compact.contains(&format!("trustservercertificate={v}")))
+}
+
 /// [`bb8::ManageConnection`] implementation backed by [`tiberius::Client`] over Tokio TCP.
 #[derive(Clone)]
 pub struct MssqlConnectionManager {
@@ -255,6 +268,10 @@ impl MssqlDriver {
     /// Build a configured [`MssqlPool`] from a URL or ADO.NET connection string.
     pub async fn connect_pool(&self, url: &str) -> Result<MssqlPool, EngineError> {
         let config = parse_config(url)?;
+        // tiberius warns on every connection the pool opens; once is enough.
+        if trusts_certificate(url) {
+            tracing::warn!("Trusting the SQL Server certificate without validation");
+        }
         let mut manager = MssqlConnectionManager::new(config);
         if self.pool.test_before_acquire == Some(true) {
             manager.ping_every = Duration::ZERO;
@@ -584,6 +601,19 @@ impl BackendTransaction for MssqlUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_a_trusted_certificate_in_urls_and_ado_strings() {
+        assert!(trusts_certificate("Server=x;TrustServerCertificate=true"));
+        assert!(trusts_certificate(
+            "Server=x; Trust Server Certificate = Yes"
+        ));
+        assert!(trusts_certificate(
+            "mssql://sa@x/db?trust_server_certificate=1"
+        ));
+        assert!(!trusts_certificate("Server=x;TrustServerCertificate=false"));
+        assert!(!trusts_certificate("mssql://sa@x/db"));
+    }
 
     #[test]
     fn parses_mssql_and_sqlserver_urls_and_ado_strings() {

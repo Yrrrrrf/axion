@@ -139,8 +139,9 @@ pub struct GeneratedOptions {
     pub enable_metadata: bool,
     /// Mount `/health/`, `/health/ping`, `/health/cache`, and `POST /health/clear-cache`.
     pub enable_health: bool,
-    /// Mount `/$prism/query`, `/$prism/lookup`, and `/$prism/record`.
-    pub enable_prism_routes: bool,
+    /// Mount `/$query`, `/$lookup` and `/$record` under every resource. The `/$prism/…`
+    /// paths of earlier versions still answer, marked `Deprecation: true`.
+    pub enable_query_routes: bool,
     /// Attach permissive CORS headers to `GeneratedApi::router()`.
     pub enable_cors: bool,
     /// Compress responses (br, zstd or gzip). Needs the `compression` feature.
@@ -151,6 +152,8 @@ pub struct GeneratedOptions {
     pub enable_metrics: bool,
     /// List every column and route in the startup report, however many resources there are.
     pub full_report: bool,
+    /// Publish the routines a database extension owns (PostgreSQL's pgcrypto, pg_trgm, ...).
+    pub include_extension_routines: bool,
     /// OpenAPI 3.1 `components.securitySchemes` entries (enables the Authorize UI in Scalar/Swagger).
     pub security_schemes: Vec<OpenApiSecurityScheme>,
 }
@@ -176,12 +179,13 @@ impl Default for GeneratedOptions {
             docs: DocsConfig::all(),
             enable_metadata: true,
             enable_health: true,
-            enable_prism_routes: true,
+            enable_query_routes: true,
             enable_cors: false,
             enable_compression: false,
             enable_etag: false,
             enable_metrics: false,
             full_report: false,
+            include_extension_routines: false,
             security_schemes: Vec::new(),
         }
     }
@@ -237,8 +241,8 @@ impl GeneratedOptions {
         self.enable_health = enabled;
         self
     }
-    pub fn with_prism_routes(mut self, enabled: bool) -> Self {
-        self.enable_prism_routes = enabled;
+    pub fn with_query_routes(mut self, enabled: bool) -> Self {
+        self.enable_query_routes = enabled;
         self
     }
     pub fn with_compression(mut self, enabled: bool) -> Self {

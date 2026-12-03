@@ -41,7 +41,15 @@ public abstract class AxionWrite
     protected void Set(string name, string? value) => _values[name] = value is null ? null : JsonValue.Create(value);
     protected void Set(string name, bool? value) => _values[name] = value is { } v ? JsonValue.Create(v) : null;
     protected void Set(string name, long? value) => _values[name] = value is { } v ? JsonValue.Create(v) : null;
+    protected void Set(string name, int? value) => _values[name] = value is { } v ? JsonValue.Create(v) : null;
+    protected void Set(string name, short? value) => _values[name] = value is { } v ? JsonValue.Create(v) : null;
     protected void Set(string name, double? value) => _values[name] = value is { } v ? JsonValue.Create(v) : null;
+    // Decimals and temporals travel as text, as the server sends them: no digit or offset is lost.
+    protected void Set(string name, decimal? value) => Set(name, value?.ToString(CultureInfo.InvariantCulture));
+    protected void Set(string name, DateOnly? value) => Set(name, value?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+    protected void Set(string name, TimeOnly? value) => Set(name, value?.ToString("HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture));
+    protected void Set(string name, DateTime? value) => Set(name, value?.ToString("O", CultureInfo.InvariantCulture));
+    protected void Set(string name, DateTimeOffset? value) => Set(name, value?.ToString("O", CultureInfo.InvariantCulture));
     protected void Set(string name, Guid? value) => _values[name] = value is { } v ? JsonValue.Create(v) : null;
     protected void Set(string name, JsonNode? value) => _values[name] = value?.DeepClone();
 
@@ -118,6 +126,10 @@ public static class AxionHttp
     private static string Format(object value) => value switch
     {
         bool flag => flag ? "true" : "false",
+        DateOnly date => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+        TimeOnly time => time.ToString("HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture),
+        DateTime moment => moment.ToString("O", CultureInfo.InvariantCulture),
+        DateTimeOffset moment => moment.ToString("O", CultureInfo.InvariantCulture),
         IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
         _ => value.ToString() ?? "",
     };

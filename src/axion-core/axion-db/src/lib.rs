@@ -13,7 +13,7 @@ pub mod validation;
 
 #[cfg(feature = "display")]
 pub use display::{Paint, color_enabled, heading, routine_result, styles};
-pub use language::{Language, csharp_type, rust_type_name, typescript_scalar};
+pub use language::{Language, csharp_type, csharp_type_of, rust_type_name, typescript_scalar};
 
 /// Common database types and traits for Axion consumers and driver authors.
 pub mod prelude {

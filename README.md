@@ -12,7 +12,7 @@
 
 </div>
 
-High-performance Rust library for automatic API generation from database schemas.It empowers you to create a blazingly fast REST API that mirrors your database structure, effortlessly handling tables, views, functions, and procedures with Rust's renowned memory safety and zero-cost abstractions. Focused on speed and resource efficiency, it's the ideal solution for microservices and high-traffic APIs.
+High-performance Rust library for automatic API generation from database schemas. It empowers you to create a blazingly fast REST API that mirrors your database structure, effortlessly handling tables, views, functions, and procedures with Rust's renowned memory safety and zero-cost abstractions. Focused on speed and resource efficiency, it's the ideal solution for microservices and high-traffic APIs.
 
 The name axion not only hints at its foundation on [Axum](https://axum.rs/) but also resonates with the Spanish word "*acción*" (action), reflecting its core promise: to take decisive action in transforming your **database schema into a fully functional API** with minimal effort.
 
@@ -27,13 +27,15 @@ The name axion not only hints at its foundation on [Axum](https://axum.rs/) but 
 🔒 Memory Safety: Rust's ownership model guarantees thread safety.  
 ⚡ Async Everything: Fully asynchronous I/O operations without blocking.  
 🔄 Automatic Route Generation: Create CRUD endpoints for database objects.  
-🌐 Database Independence: Generated API support for PostgreSQL and SQLite.  
+🌐 Database Independence: PostgreSQL, SQL Server, SQLite, Turso and SurrealDB.  
 🧩 Schema-Based Organization: Routes organized by database schemas for clean API structure.  
 📊 Enhanced Filtering: Sorting, pagination, and complex query support.  
 🔍 Metadata API: Explore your database structure programmatically.  
 🏥 Health Monitoring: Built-in health check endpoints.  
 📦 Zero Boilerplate: **Generate complete APIs with minimal code – true "acción"!**  
 📉 Low Resource Usage: Minimal memory footprint and CPU utilization.  
+🧾 Typed Clients: TypeScript and C# declarations generated from the live schema.  
+🟣 .NET Packages: Serve a database from C# with `Axion.MSSql`, Native AOT included.  
 
 # Installation
 Add to your Cargo.toml
@@ -54,7 +56,10 @@ cargo run --example surrealql --features surrealql-mem
 # PostgreSQL (minimal)
 DATABASE_URL=postgresql://user:pass@localhost:5432/app cargo run --example postgres
 
-# PostgreSQL (full CLI with .env file, --scalar-only, --schemas, --listen, --summary-only)
+# SQL Server
+MSSQL_URL="mssql://sa:…@127.0.0.1:1433/app?trust_server_certificate=true" cargo run --example mssql --features mssql
+
+# PostgreSQL (full CLI with .env file, --scalar-only, --schemas, --listen, --summary-only, --full)
 cargo run --example full /path/to/.env
 ```
 
@@ -88,12 +93,55 @@ async fn main() -> anyhow::Result<()> {
 | `turso` | No | Turso Database v0.7.2 driver (`STRICT` tables, `F32_BLOB` vectors, MVCC) |
 | `surrealql` | No | SurrealDB 4.0.1 remote client (`ws://`, `http://`, graph `TYPE RELATION` edges, `UNSET`) |
 | `surrealql-mem` | No | Adds embedded in-memory SurrealDB (`kv-mem`) on top of `surrealql` |
+| `mssql` | No | Microsoft SQL Server driver (`tiberius`, `bb8` pool, ADO.NET connection strings) |
+| `macros` | Yes | `#[derive(AxionResource)]`, `#[axion_routine]` and the authorizer/context macros |
+| `compression` | No | Compressed responses |
+| `metrics` | No | Prometheus metrics at `/metrics` |
+| `settings` | No | `ServerSettings`: every option from TOML or JSON, as the CLI and .NET packages use |
 
 With `--no-default-features`, `axion-db` compiles with **zero `sqlx` dependencies** — only the portable schema contract (1.1) and `BackendAdapter` trait for custom drivers.
 
 - `/scalar`, `/docs` (Swagger UI), `/redoc`, and `/openapi.json` are modular via `DocsConfig`.
 - `/dt/graph` and `/dt/schemas` publish pre-serialized zero-copy `Bytes` snapshots (contract 1.1).
 - `GeneratedApi::engine()` exposes `exec_raw`, `pg_pool()`, `sqlite_pool()`, `turso_db()`, `surreal_client()`, and native transactions.
+
+### What gets served
+
+For every table and view, under `/{schema}/{name}`:
+
+- `GET` the collection (filters, sorting, limit/offset or keyset pages with `cursor`), `POST` to create.
+- `GET`, `PUT`, `PATCH` and `DELETE` one record by key, with `ETag` and `If-Match`.
+- `POST …/$query` (filters, projection, bounded expansion of relationships), `POST …/$lookup` and
+  `PATCH`/`DELETE …/$record` for records with composite or non-URL keys. The `/$prism/…` paths of
+  0.0.5 still answer, with a `Deprecation: true` header.
+
+Functions and procedures are served under `/{schema}/fn/{name}` and `/{schema}/proc/{name}`
+(PostgreSQL; an overloaded name gets one route per signature). Functions that belong to a database
+extension, such as pgcrypto's, are left out unless `include_extension_routines` is set.
+
+### The startup report
+
+`print_details()` prints what was discovered and what is served: enums, tables and views with their
+SQL and Rust types, routines, triggers, the route tree and the counts per schema. With more than ten
+tables it shows one line per table; `full_report` lists every column and route. Colors turn off when
+the output is not a terminal, or with `NO_COLOR`.
+
+### Typed clients
+
+```sh
+axion generate --graph axion.schema.json --target typescript --out src/axion.d.ts
+axion generate --graph axion.schema.json --target client     --out src/axion-client.ts
+axion generate --graph axion.schema.json --target csharp     --out Data/Axion.g.cs
+```
+
+Every language names its types the same way, and the startup report prints those names: `dbo.items`
+is `DboItems`, with `DboItemsCreate`, `DboItemsUpdate` and `DboItemsResource`.
+
+### From C# and .NET
+
+`Axion.MSSql` runs the Axion server next to your app, with a typed client and ASP.NET Core
+hosting. See [bindings/dotnet/README.md](bindings/dotnet/README.md), and
+[PACKAGING.md](PACKAGING.md) for how the packages are built.
 
 Run the test suite with:
 
@@ -105,6 +153,7 @@ cargo test --workspace --all-features
 
 # Plans for the Future
 - Full feature parity with prism-py and prism-ts.
+- Stored procedures and functions for SQL Server, typed in the C# client.
 - Comprehensive support for all database types (PostgreSQL, MySQL, SQLite, etc.).
 - Support for all query types (CRUD, JOIN, etc.).
 - Robust authentication mechanisms (JWT, OAuth, etc.).

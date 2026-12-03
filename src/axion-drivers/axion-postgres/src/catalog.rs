@@ -98,6 +98,16 @@ fn modifiers(native: &str) -> Vec<i32> {
         .unwrap_or_default()
 }
 
+/// Bits of a PostgreSQL integer type, by its name.
+fn integer_bits(name: &str) -> Option<u8> {
+    match name.to_ascii_lowercase().as_str() {
+        "int2" | "smallint" | "smallserial" => Some(16),
+        "int4" | "integer" | "int" | "serial" => Some(32),
+        "int8" | "bigint" | "bigserial" => Some(64),
+        _ => None,
+    }
+}
+
 fn scalar_kind(native: &str) -> &'static str {
     let native = native.to_ascii_lowercase();
     match native.as_str() {
@@ -227,6 +237,7 @@ impl Types {
             } else {
                 None
             },
+            bits: integer_bits(&t.name),
             native: Some(native),
             ..Default::default()
         })
@@ -278,6 +289,7 @@ impl Types {
         } else {
             LogicalType {
                 kind: scalar_kind(&t.native).into(),
+                bits: integer_bits(&t.native),
                 native: Some(t.native.clone()),
                 ..Default::default()
             }
@@ -347,6 +359,7 @@ struct RoutineRow {
     identity_arguments: String,
     native_defaults: Option<String>,
     description: Option<String>,
+    extension: Option<String>,
 }
 #[derive(FromRow)]
 struct TriggerRow {
@@ -412,12 +425,12 @@ const ROUTINE_SQL: &str = r#"
         ARRAY(SELECT oid::bigint FROM unnest(COALESCE(p.proallargtypes,p.proargtypes::oid[])) oid) AS arg_oids,
         p.proargmodes::text[] AS arg_modes,p.proargnames AS arg_names,p.pronargdefaults::int AS defaults,
         pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_arguments,
-        pg_catalog.pg_get_expr(p.proargdefaults,0) AS native_defaults,pg_catalog.obj_description(p.oid,'pg_proc') AS description
+        pg_catalog.pg_get_expr(p.proargdefaults,0) AS native_defaults,pg_catalog.obj_description(p.oid,'pg_proc') AS description,
+        -- An extension's own functions (pgcrypto's armor, crypt, ...); the server hides them by default.
+        (SELECT e.extname::text FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid
+            WHERE d.classid='pg_catalog.pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e' LIMIT 1) AS extension
     FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
     WHERE n.nspname=ANY($1::text[])
-        -- An extension's own functions (pgcrypto's armor, crypt, ...) are not the application's API.
-        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
-            WHERE d.classid='pg_catalog.pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e')
     ORDER BY n.nspname COLLATE "C",p.proname COLLATE "C",p.oid
 "#;
 
@@ -599,6 +612,7 @@ fn make_routine(
         native_id: Some(row.oid as u64),
         returns_set: row.returns_set,
         native_defaults: row.native_defaults,
+        extension: row.extension,
     })
 }
 

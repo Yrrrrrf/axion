@@ -2,7 +2,7 @@
 
 > **Target Workspace:** `/home/yrrrrrf/Documents/lab/code/rust/axion`
 > **Fixture Suite:** `/home/yrrrrrf/Downloads/ahub-test-server` (5 engines sharing the exact same 40-table, 20-view, deterministic-seed `a_hub` academic database)
-> **Goal:** Prove 100% HTTP/Prism 1.1 parity across all 5 Axion drivers (**PostgreSQL**, **SQL Server**, **SQLite**, **Turso**, **SurrealDB**) via Hurl first, then measure real saturation throughput, tail latency (`p50`/`p95`/`p99`), SQL statement count, payload bytes, cold boot, and RSS via `oha`.
+> **Goal:** Prove 100% HTTP/contract 1.1 parity across all 5 Axion drivers (**PostgreSQL**, **SQL Server**, **SQLite**, **Turso**, **SurrealDB**) via Hurl first, then measure real saturation throughput, tail latency (`p50`/`p95`/`p99`), SQL statement count, payload bytes, cold boot, and RSS via `oha`.
 
 ---
 
@@ -72,14 +72,14 @@ Record pass/fail before proceeding to Stage 2:
 | --- | :---: | :---: | :---: | :---: | :---: |
 | `01_health_meta.hurl` | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `02_seed_reads.hurl` (`144/123/141/9`, `ICO-07-04`, `decimal` string, `404`) | ✅ | ✅ | ⚠️ *(1)* | ⚠️ *(1)* | ⚠️ *(5)* |
-| `03_prism_query_expand.hurl` (Prism 1.1 `projection`/`filters`/`expand`) | ⚠️ *(2)* | ⚠️ *(2)* | ⚠️ *(2)* | ⚠️ *(2)* | ⚠️ *(2)* |
+| `03_prism_query_expand.hurl` (contract 1.1 `projection`/`filters`/`expand`) | ⚠️ *(2)* | ⚠️ *(2)* | ⚠️ *(2)* | ⚠️ *(2)* | ⚠️ *(2)* |
 | `04_crud_lifecycle.hurl` (`201 → 200 → 200 → 409 → 204 → 404`) | ✅ | ✅ | ✅ | ✅ | ❌ *(6)* |
 | `05_circular.hurl` (cycle rejection + rollback) | ⚠️ *(3)* | ⚠️ *(3)* | ⚠️ *(3)* | ⚠️ *(3)* | ❌ *(6)* |
 | `06_pg_rls_routines.hurl` (`/fn/*` = `65` / `361` + RLS isolation) | ⚠️ *(4)* | N/A | N/A | N/A | N/A |
 
 **Stage 1 Diagnostic Notes (Actionable Parity Findings):**
 1. **`sqlite` / `turso` `02_seed_reads.hurl:52`**: All 6 other assertions pass; `credits` is declared `INTEGER` in the SQLite/Turso fixture (returns `5`), whereas PG/MSSQL declare `NUMERIC`/`DECIMAL` (returns `"5"` / `"5.00"`).
-2. **`03_prism_query_expand.hurl`**: Fixture uses shorthand `{"result":{"field":[...]}}` / `{"filter":{...}}` / `{"expand":{...}}` map syntax instead of Axion's Prism 1.1 `QuerySpec` (`projection: [...]`, `filters: [...]`, `expand: [...]` array). Verified `200 OK` across all 5 engines in Stage 2 using the Prism 1.1 wire format.
+2. **`03_prism_query_expand.hurl`**: Fixture uses shorthand `{"result":{"field":[...]}}` / `{"filter":{...}}` / `{"expand":{...}}` map syntax instead of Axion's contract 1.1 `QuerySpec` (`projection: [...]`, `filters: [...]`, `expand: [...]` array). Verified `200 OK` across all 5 engines in Stage 2 using the contract 1.1 wire format.
 3. **`05_circular.hurl`**: Cycle trigger fires and rolls back cleanly, returning `500` (`RAISE EXCEPTION` SQLSTATE `P0001` / `SQLITE_ABORT` / T-SQL `THROW`) rather than `409 Conflict`.
 4. **`pgsql` `06_pg_rls_routines.hurl`**: Fixture sends `{"p_program_id": "..."}`, while the SQL function parameter is named `program_id` (`calculate_program_credits(program_id UUID)`). Calling with `{"program_id": "..."}` returns `361` (`200 OK`, verified in Stage 2 at 13,509 req/s).
 5. **`surql` `02_seed_reads.hurl:23`**: `course_offer__current_term_courses` (a SurrealDB `DEFINE TABLE ... AS SELECT` view) is not yet surfaced in `axion-surrealql` discovery, and percent-encoded `table:key` path params return `404` on single-PK routes.
@@ -112,7 +112,7 @@ oha -z 10s -c 16 --latency-correction --no-tui $"http://127.0.0.1:8000/($ns_acad
 oha -z 10s -c 16 --latency-correction --no-tui $"http://127.0.0.1:8000/($ns_infrastruct)/($tbl_room)?limit=144"
 
 # 3. 3-field projected 144-row page (tests SQL projection pushdown + byte reduction)
-oha -z 10s -c 16 --latency-correction --no-tui -m POST -H "content-type: application/json" -d '{"limit":144,"result":{"cardinality":"many","field":["id","code","capacity"]}}' $"http://127.0.0.1:8000/($ns_infrastruct)/($tbl_room)/$prism/query"
+oha -z 10s -c 16 --latency-correction --no-tui -m POST -H "content-type: application/json" -d '{"limit":144,"result":{"cardinality":"many","field":["id","code","capacity"]}}' $"http://127.0.0.1:8000/($ns_infrastruct)/($tbl_room)/$query"
 
 # 4. Full 123-row course page (contains decimal `credits` column)
 oha -z 10s -c 16 --latency-correction --no-tui $"http://127.0.0.1:8000/($ns_academic)/($tbl_course)?limit=123"
@@ -121,10 +121,10 @@ oha -z 10s -c 16 --latency-correction --no-tui $"http://127.0.0.1:8000/($ns_acad
 ### 4.4 Relationship Expansions (Batched vs. Per-Parent Fallback)
 ```nu
 # Depth 1: 11 buildings expanding `room` (per-parent sort + limit 5)
-oha -z 10s -c 16 --latency-correction --no-tui -m POST -H "content-type: application/json" -d '{"limit":11,"expand":[{"relationship":"room","query":{"limit":5}}]}' $"http://127.0.0.1:8000/($ns_infrastruct)/($tbl_building)/$prism/query"
+oha -z 10s -c 16 --latency-correction --no-tui -m POST -H "content-type: application/json" -d '{"limit":11,"expand":[{"relationship":"room","query":{"limit":5}}]}' $"http://127.0.0.1:8000/($ns_infrastruct)/($tbl_building)/$query"
 
 # Depth 2: `program` (ICO) -> `program_course` -> `course`
-oha -z 10s -c 16 --latency-correction --no-tui -m POST -H "content-type: application/json" -d '{"limit":2,"expand":[{"relationship":"program_course","query":{"limit":100,"expand":[{"relationship":"course"}]}}]}' $"http://127.0.0.1:8000/($ns_academic)/($tbl_program)/$prism/query"
+oha -z 10s -c 16 --latency-correction --no-tui -m POST -H "content-type: application/json" -d '{"limit":2,"expand":[{"relationship":"program_course","query":{"limit":100,"expand":[{"relationship":"course"}]}}]}' $"http://127.0.0.1:8000/($ns_academic)/($tbl_program)/$query"
 ```
 
 ### 4.5 Views & Routines
@@ -155,10 +155,10 @@ oha -z 10s -c 16 --latency-correction --no-tui -m POST -H "content-type: applica
 | `GET /dt/schemas` | `req/s (p50 / p99)` | 35,468 (0.40 / 1.14 ms) | 62,750 (0.22 / 0.71 ms) | 54,038 (0.26 / 0.80 ms) | 55,113 (0.26 / 0.77 ms) | **81,444** (0.17 / 0.56 ms) | 30.5 |
 | `GET /.../course/{id}` (UUID PK) | `req/s (p50 / p99)` | 19,703 (0.80 / 1.06 ms) | 36,764 (0.41 / 0.80 ms) | **99,775** (0.14 / 0.41 ms) | 49,185 (0.32 / 0.76 ms) | 13,754 (1.13 / 2.33 ms) | — |
 | `GET /.../room?limit=144` (full) | `req/s (p50 / p99) · KB` | 15,209 (1.02 / 1.52 ms) · 22.1 KB | 16,907 (0.90 / 1.78 ms) · 21.7 KB | 19,564 (0.80 / 1.23 ms) · 21.7 KB | **23,780** (0.59 / 1.73 ms) · 21.7 KB | 7,966 (1.88 / 3.80 ms) · 28.2 KB | — |
-| `POST /.../room/$prism/query` (3 cols) | `req/s (p50 / p99) · KB` | 19,754 (0.79 / 1.14 ms) · 11.2 KB | 20,315 (0.74 / 1.48 ms) · 10.8 KB | **57,558** (0.26 / 0.57 ms) · 10.8 KB | 31,691 (0.44 / 1.31 ms) · 10.8 KB | 8,837 (1.72 / 3.37 ms) · 13.8 KB | — |
+| `POST /.../room/$query` (3 cols) | `req/s (p50 / p99) · KB` | 19,754 (0.79 / 1.14 ms) · 11.2 KB | 20,315 (0.74 / 1.48 ms) · 10.8 KB | **57,558** (0.26 / 0.57 ms) · 10.8 KB | 31,691 (0.44 / 1.31 ms) · 10.8 KB | 8,837 (1.72 / 3.37 ms) · 13.8 KB | — |
 | `GET /.../course?limit=123` (decimal) | `req/s (p50 / p99)` | 5,546 (2.17 / 4.17 ms) | 10,454 (1.44 / 2.93 ms) | 11,394 (1.39 / 1.88 ms) | **20,972** (0.67 / 1.95 ms) | 7,931 (1.90 / 3.79 ms) | 322 |
-| `POST /.../building/$prism/query` (expand d1) | `req/s (p50 / p99)` | 6,065 (2.60 / 3.62 ms) | 7,270 (2.12 / 3.52 ms) | 4,259 (3.74 / 4.85 ms) | **10,106** (1.43 / 3.52 ms) | 2,821 (5.60 / 8.97 ms) | — |
-| `POST /.../program/$prism/query` (expand d2) | `req/s (p50 / p99)` | 905 (17.11 / 22.63 ms) | 1,295 (12.30 / 20.93 ms) | 603 (26.08 / 33.42 ms) | **3,336** (4.62 / 8.50 ms) | 1,365 (11.48 / 15.90 ms) | — |
+| `POST /.../building/$query` (expand d1) | `req/s (p50 / p99)` | 6,065 (2.60 / 3.62 ms) | 7,270 (2.12 / 3.52 ms) | 4,259 (3.74 / 4.85 ms) | **10,106** (1.43 / 3.52 ms) | 2,821 (5.60 / 8.97 ms) | — |
+| `POST /.../program/$query` (expand d2) | `req/s (p50 / p99)` | 905 (17.11 / 22.63 ms) | 1,295 (12.30 / 20.93 ms) | 603 (26.08 / 33.42 ms) | **3,336** (4.62 / 8.50 ms) | 1,365 (11.48 / 15.90 ms) | — |
 | `GET /.../current_term_courses` (view) | `req/s (p50 / p99)` | 25,832 (0.61 / 0.79 ms) | 29,381 (0.51 / 0.96 ms) | **73,042** (0.20 / 0.49 ms) | 39,670 (0.36 / 1.05 ms) | note *(5)* | — |
 | `POST /academic/fn/calculate_program_credits` | `req/s (p50 / p99)` | **13,591** (1.17 / 1.54 ms) | N/A | N/A | N/A | N/A | — |
 | Refresh under traffic (`clear-cache` × 2) | `req/s · p99 · http_errs` | 15,452 · 1.45 ms · **0** | 16,605 · 1.85 ms · **0** | 18,663 · 1.28 ms · **0** | **23,268** · 1.71 ms · **0** | 7,878 · 3.81 ms · **0** | N/A |

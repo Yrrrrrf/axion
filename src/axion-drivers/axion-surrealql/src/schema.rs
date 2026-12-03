@@ -900,6 +900,12 @@ pub(crate) fn parse_surreal_type(
         "int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => LogicalType {
             kind: "integer".into(),
             nullable: false,
+            // The narrowest signed width that holds every value; `int` is 64-bit.
+            bits: Some(match trimmed {
+                "i8" | "u8" | "i16" => 16,
+                "u16" | "i32" => 32,
+                _ => 64,
+            }),
             native: Some(trimmed.to_owned()),
             ..Default::default()
         },

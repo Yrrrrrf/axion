@@ -535,6 +535,7 @@ dependencies = [
  "tiberius",
  "tokio",
  "tokio-util",
+ "tracing",
  "url",
  "uuid",
 ]

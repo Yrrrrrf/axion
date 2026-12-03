@@ -228,7 +228,7 @@ impl GeneratedApi {
         let base = base_url.trim_end_matches('/');
         writeln!(
             out,
-            "{} {} ({} routes mounted)",
+            "{} {} at {base} ({} routes mounted)",
             opts.title,
             opts.version,
             snapshot.routes.len()
@@ -335,7 +335,10 @@ impl Generation {
                 .supported_operations
                 .retain(|op| (options.exposure.operation)(&original, op));
         }
-        graph.routines.retain(|r| (options.exposure.routine)(r));
+        graph.routines.retain(|r| {
+            (options.include_extension_routines || r.extension.is_none())
+                && (options.exposure.routine)(r)
+        });
         let exposed: BTreeSet<_> = graph
             .resources
             .iter()
