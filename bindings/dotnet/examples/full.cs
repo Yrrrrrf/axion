@@ -1,4 +1,4 @@
-#:package Axion.MSSql@0.0.5-*
+#:package Axion.MSSql@0.0.6-*
 // Full-featured SQL Server CLI server with `.env` loading, schema/type breakdown, CORS, and HTTP
 // tracing: the C# counterpart of src/axion/examples/full.rs.
 //

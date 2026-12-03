@@ -17,7 +17,7 @@ Linux x64 only for now.
 ## Serve a database
 
 ```csharp
-#:package Axion.MSSql@0.0.5
+#:package Axion.MSSql@0.0.6
 using Axion;
 
 await using var api = await GeneratedApi.ConnectMSSqlAsync(

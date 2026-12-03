@@ -1,4 +1,4 @@
-# Axion v0.0.5 — Cross-Database Benchmark & Parity Runbook (`BENCHMARK.md`)
+# Axion v0.0.6 — Cross-Database Benchmark & Parity Runbook (`BENCHMARK.md`)
 
 > **Target Workspace:** `/home/yrrrrrf/Documents/lab/code/rust/axion`
 > **Fixture Suite:** `/home/yrrrrrf/Downloads/ahub-test-server` (5 engines sharing the exact same 40-table, 20-view, deterministic-seed `a_hub` academic database)

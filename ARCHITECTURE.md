@@ -1,4 +1,4 @@
-# Axion v0.0.5 — Dense Technical Architecture & System Reference
+# Axion v0.0.6 — Dense Technical Architecture & System Reference
 
 > **One-liner:** High-performance, driver-agnostic Rust engine that introspects live database schemas into a portable `SchemaGraph` (contract 1.1) and compiles an Axum REST + Graph + OpenAPI 3.1 API at runtime with zero ORM boilerplate, zero-copy metadata snapshots, procedural ergonomics macros, and pluggable database driver crates.
 
@@ -8,7 +8,7 @@
 
 ```text
 axion/
-├── Cargo.toml                            # Workspace root (v0.0.5, resolver = "2")
+├── Cargo.toml                            # Workspace root (v0.0.6, resolver = "3")
 ├── bindings/dotnet/                      # Axion.Core + Axion.MSSql NuGet packages: launch the native server, typed C# client, ASP.NET Core hosting (PACKAGING.md)
 └── src/
     ├── axion-cli/                        # `axion` binary: serve (TOML/JSON settings, launcher contract), schema export, db inspect, generate

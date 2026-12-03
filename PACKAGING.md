@@ -94,7 +94,7 @@ A language helper passes its own `--types` value; type names come from `axion-db
 - **Build in a container.** Binaries built under Nix load from `/nix/store` and will not run
   elsewhere. Use the `rust:*-bookworm` image with a separate target directory.
 - **New version every pack.** NuGet caches by version, so a rebuilt package with the same
-  number is silently ignored. Use `0.0.5-local.<timestamp>`.
+  number is silently ignored. Use `0.0.6-local.<timestamp>`.
 - **Local feed only.** The test project gets a `nuget.config` pointing at `vendor/nuget/`.
 - **No secrets in images or files.** Credentials come from the project's `.env` at run time.
 

@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <!-- pack.sh passes -p:Version; this is only the editor default. -->
-    <Version Condition="'$(Version)' == ''">0.0.5-dev</Version>
+    <Version Condition="'$(Version)' == ''">0.0.6-dev</Version>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
