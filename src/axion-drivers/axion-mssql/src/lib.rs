@@ -18,6 +18,7 @@ use axion_db::{
 use bb8::{Pool, PooledConnection};
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use std::{any::Any, sync::Arc};
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Query};
 use tokio::net::TcpStream;
@@ -32,7 +33,18 @@ pub type MssqlPool = Pool<MssqlConnectionManager>;
 pub struct MssqlConn {
     client: MssqlClient,
     dirty: bool,
+    /// When the server last answered on this connection during setup or validation.
+    checked_at: Instant,
 }
+
+/// A connection validated more recently than this is handed out without another `SELECT 1`.
+/// Measured from the last validation, not the last use, so a dead connection cannot stay
+/// "fresh" by being borrowed over and over.
+const PING_EVERY: Duration = Duration::from_secs(1);
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const LOGIN_REFUSED: u32 = 18456;
+const LOGIN_UNTRUSTED: u32 = 18452;
 
 /// Map a [`tiberius::error::Error`] into [`EngineError`], classifying SQL Server constraint
 /// violations (`2601`, `2627`, `547`) as [`EngineError::Conflict`] and deadlock/lock/throttling
@@ -120,7 +132,7 @@ pub fn parse_config(connection: &str) -> Result<Config, EngineError> {
         return Ok(config);
     }
 
-    Config::from_ado_string(trimmed)
+    Config::from_ado_string(&ado_keys(trimmed))
         .map_err(|e| EngineError::Invalid(format!("Invalid SQL Server ADO string: {e}")))
 }
 
@@ -128,11 +140,15 @@ pub fn parse_config(connection: &str) -> Result<Config, EngineError> {
 #[derive(Clone)]
 pub struct MssqlConnectionManager {
     config: Config,
+    ping_every: Duration,
 }
 
 impl MssqlConnectionManager {
     pub fn new(config: Config) -> Self {
-        Self { config }
+        Self {
+            config,
+            ping_every: PING_EVERY,
+        }
     }
 }
 
@@ -147,21 +163,80 @@ impl bb8::ManageConnection for MssqlConnectionManager {
         Ok(MssqlConn {
             client,
             dirty: false,
+            checked_at: Instant::now(),
         })
     }
 
     async fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
+        if conn.checked_at.elapsed() < self.ping_every {
+            return Ok(());
+        }
         conn.client
             .simple_query("SELECT 1")
             .await?
             .into_results()
             .await?;
+        conn.checked_at = Instant::now();
         Ok(())
     }
 
     fn has_broken(&self, conn: &mut Self::Connection) -> bool {
         conn.dirty
     }
+}
+
+/// `Microsoft.Data.SqlClient` writes some keywords with spaces (`Trust Server Certificate`)
+/// that the parser only knows without them, and would silently ignore. Rewrite those keys;
+/// values, including quoted ones, are copied unchanged.
+fn ado_keys(connection: &str) -> String {
+    const SPACED: [(&str, &str); 2] = [
+        ("trust server certificate", "TrustServerCertificate"),
+        ("server certificate", "TrustServerCertificateCA"),
+    ];
+    let mut out = String::with_capacity(connection.len());
+    let mut rest = connection;
+    while let Some(equals) = rest.find('=') {
+        let (head, tail) = rest.split_at(equals);
+        let key_start = head.rfind(';').map_or(0, |i| i + 1);
+        let (before, key) = head.split_at(key_start);
+        let canonical = SPACED
+            .iter()
+            .find(|(spaced, _)| key.trim().eq_ignore_ascii_case(spaced))
+            .map_or(key, |(_, canonical)| *canonical);
+        out.push_str(before);
+        out.push_str(canonical);
+        out.push('=');
+        let value = &tail[1..];
+        let end = value_end(value);
+        out.push_str(&value[..end]);
+        rest = &value[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Length of one ADO value: up to the next `;` outside quotes or braces.
+fn value_end(value: &str) -> usize {
+    let leading = value.len() - value.trim_start().len();
+    let close = match value[leading..].chars().next() {
+        Some('\'') => Some('\''),
+        Some('"') => Some('"'),
+        Some('{') => Some('}'),
+        _ => None,
+    };
+    let mut from = 0;
+    if let Some(close) = close {
+        // A doubled closing character is a literal one.
+        let mut chars = value[leading + 1..].char_indices().peekable();
+        from = value.len();
+        while let Some((i, c)) = chars.next() {
+            if c == close && chars.next_if(|(_, next)| *next == close).is_none() {
+                from = leading + 1 + i + 1;
+                break;
+            }
+        }
+    }
+    value[from..].find(';').map_or(value.len(), |i| from + i)
 }
 
 /// Pluggable [`Driver`] factory for Microsoft SQL Server (`mssql://`, `sqlserver://`, or ADO.NET).
@@ -180,15 +255,27 @@ impl MssqlDriver {
     /// Build a configured [`MssqlPool`] from a URL or ADO.NET connection string.
     pub async fn connect_pool(&self, url: &str) -> Result<MssqlPool, EngineError> {
         let config = parse_config(url)?;
-        let manager = MssqlConnectionManager::new(config);
+        let mut manager = MssqlConnectionManager::new(config);
+        if self.pool.test_before_acquire == Some(true) {
+            manager.ping_every = Duration::ZERO;
+        }
+        // The pool retries every failure until its timeout. A rejected login will not start
+        // working, so find that out first. Anything else, such as a server still booting, is
+        // left to the pool.
+        let probe = tokio::time::timeout(PROBE_TIMEOUT, bb8::ManageConnection::connect(&manager));
+        if let Ok(Err(tiberius::error::Error::Server(token))) = probe.await
+            && matches!(token.code(), LOGIN_REFUSED | LOGIN_UNTRUSTED)
+        {
+            return Err(tiberius_err(tiberius::error::Error::Server(token)));
+        }
         let mut builder = Pool::builder()
             .max_size(self.pool.max_connections.unwrap_or(16))
             // Default to 1 warm connection at startup (bb8 otherwise eagerly opens `max_size`
             // full TLS + TDS handshakes synchronously before `connect_pool()` returns).
             .min_idle(Some(self.pool.min_connections.unwrap_or(1)))
-            // Skip per-checkout `SELECT 1` health pings unless explicitly opted in; broken
-            // connections are caught by `has_broken` (`dirty`) or retried on transient TDS error.
-            .test_on_check_out(self.pool.test_before_acquire.unwrap_or(false));
+            // Without this, connections killed by a server restart are never replaced.
+            // `is_valid` skips the round trip for recently checked connections.
+            .test_on_check_out(self.pool.test_before_acquire.unwrap_or(true));
         if let Some(timeout) = self.pool.acquire_timeout {
             builder = builder.connection_timeout(timeout);
         }
@@ -541,5 +628,26 @@ mod tests {
         assert_eq!(driver.pool.max_lifetime, Some(Duration::from_secs(600)));
         assert_eq!(driver.name(), "mssql");
         assert_eq!(driver.schemes(), &["mssql", "sqlserver"]);
+    }
+}
+
+#[cfg(test)]
+mod ado_tests {
+    use super::*;
+
+    #[test]
+    fn sqlclient_keywords_are_understood_and_values_are_untouched() {
+        let written = "Data Source=db,1433;Initial Catalog=app;User ID=sa;\
+                       Password=\"a;Trust Server Certificate=x\"\"y\";Encrypt=True;\
+                       Trust Server Certificate=True";
+        let rewritten = ado_keys(written);
+        assert!(rewritten.ends_with(";Encrypt=True;TrustServerCertificate=True"));
+        // The quoted password keeps its look-alike keyword.
+        assert!(rewritten.contains("a;Trust Server Certificate=x"));
+        assert_eq!(
+            ado_keys("server=x;password={a};b}}c};x=1"),
+            "server=x;password={a};b}}c};x=1"
+        );
+        assert!(parse_config(written).is_ok());
     }
 }

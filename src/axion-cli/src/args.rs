@@ -64,13 +64,16 @@ Examples:
   axion generate --graph axion.schema.json --out src/lib/generated/axion.d.ts
   axion generate --graph axion.schema.json --out src/lib/generated/axion.d.ts --check
   axion generate --graph - --target typescript < axion.schema.json
-  axion generate --graph axion.schema.json --target client --out src/lib/axion-client.ts")]
+  axion generate --graph axion.schema.json --target client --out src/lib/axion-client.ts
+  axion generate --graph axion.schema.json --target csharp --out Data/Axion.g.cs
+
+The settings-schema and csharp-options targets describe the server itself and take no --graph.")]
 pub struct GenerateArgs {
     /// Path to a saved Axion schema snapshot JSON file, or `-` to read from stdin
     #[arg(long, value_name = "PATH|-")]
-    pub graph: PathBuf,
+    pub graph: Option<PathBuf>,
 
-    /// Output target: `typescript` (declarations) or `client` (declarations and a fetch client)
+    /// Output target: `typescript`, `client`, `csharp`, `settings-schema` or `csharp-options`
     #[arg(long, default_value = "typescript", value_name = "TARGET")]
     pub target: String,
 
@@ -120,6 +123,8 @@ pub struct SchemaExportArgs {
 
 #[derive(Debug, Args)]
 #[command(after_help = "\
+The config file is TOML, or JSON when its name ends in `.json`.
+
 Examples:
   axion serve
   axion serve --config axion.toml --bind 127.0.0.1:3000")]
@@ -131,6 +136,30 @@ pub struct ServeArgs {
     /// Override the `[server] bind` socket address (e.g. 127.0.0.1:3000 or 127.0.0.1:0)
     #[arg(long, value_name = "IP:PORT")]
     pub bind: Option<String>,
+
+    /// Log filter such as `info`, `warn` or `info,tower_http=warn` (default: `RUST_LOG`, else `info`)
+    #[arg(long, value_name = "FILTER")]
+    pub log_level: Option<String>,
+
+    /// Print one JSON line with the bound URL on stdout once the server accepts connections
+    #[arg(long)]
+    pub ready_json: bool,
+
+    /// Shut down when standard input closes, so the server never outlives the process that started it
+    #[arg(long)]
+    pub exit_on_stdin_close: bool,
+
+    /// Print the discovered enums, tables, views, routines, routes and counts before serving
+    #[arg(long)]
+    pub details: bool,
+
+    /// With --ready-json, also print the counts and endpoint links (always printed without it)
+    #[arg(long)]
+    pub summary: bool,
+
+    /// Language whose type names --details shows: rust, csharp or typescript
+    #[arg(long, default_value = "rust")]
+    pub types: String,
 }
 
 #[derive(Debug, Args)]

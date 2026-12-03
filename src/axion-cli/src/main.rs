@@ -24,6 +24,24 @@ pub(crate) const EXIT_ERROR: u8 = 1;
 pub(crate) const EXIT_USAGE: u8 = 2;
 pub(crate) const EXIT_STALE: u8 = 3;
 
+/// An error with what caused it ("Database operation failed" alone says nothing), minus the
+/// connection string that some drivers echo.
+#[cfg(feature = "serve")]
+pub(crate) fn describe_error(error: &dyn std::error::Error, secret_url: &str) -> String {
+    let mut message = error.to_string();
+    for cause in std::iter::successors(error.source(), |cause| cause.source()) {
+        let cause = cause.to_string();
+        if !message.contains(&cause) {
+            message = format!("{message}: {cause}");
+        }
+    }
+    if secret_url.is_empty() {
+        message
+    } else {
+        message.replace(secret_url, "<redacted-url>")
+    }
+}
+
 /// Structured top-level CLI error carrying an explicit exit code and message.
 #[derive(Debug)]
 pub(crate) struct CliError {

@@ -609,3 +609,82 @@ fn typescript_client_binds_supported_operations_and_passes_strict_tsc() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn csharp_rows_writes_and_client_follow_the_graph() {
+    let graph = serde_json::json!({
+        "contract_version": axion_db::contract::CONTRACT_VERSION,
+        "source": "default",
+        "namespaces": ["dbo"],
+        "resources": [{
+            "schema": "dbo", "name": "items",
+            "columns": [
+                {"name": "id", "sql_type": "int", "is_pk": true, "generated": true, "read_only": true},
+                {"name": "name", "sql_type": "text"},
+                {"name": "note", "sql_type": "text", "is_nullable": true}
+            ],
+            "primary_key_columns": ["id"],
+            "identity_spec": {"strategy": "columns", "equality": "backend", "components": [{"name": "id", "type": {"kind": "integer", "nullable": false}, "generated": true}]},
+            "supported_operations": ["read", "create", "update", "delete"]
+        }],
+        "relationships": [],
+        "routines": [],
+        "capabilities": {"operations": ["read", "create", "update", "delete"]}
+    });
+    let out = axion_codegen::generate_from_json(&graph.to_string(), axion_codegen::Target::CSharp)
+        .unwrap();
+    for expected in [
+        "public sealed record DboItemsRow",
+        "public required long Id { get; init; }",
+        "public string? Note { get; init; }",
+        "public required string Name { init => Set(\"name\", value); }",
+        "public string? Note { init => Set(\"note\", value); }",
+        "public DboSchema Dbo => new(http);",
+        "public Task<DboItemsRow> GetAsync(long id,",
+        "public Task DeleteAsync(long id,",
+        "[JsonSerializable(typeof(List<DboItemsRow>))]",
+    ] {
+        assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+    }
+    // The generated key is never writable.
+    assert!(!out.contains("Set(\"id\""));
+}
+
+#[test]
+fn logged_types_match_the_generated_csharp() {
+    let columns = serde_json::json!([
+        {"name": "id", "sql_type": "int", "is_pk": true},
+        {"name": "label", "sql_type": "text", "is_nullable": true},
+        {"name": "price", "sql_type": "decimal"},
+        {"name": "active", "sql_type": "boolean", "is_nullable": true},
+        {"name": "ratio", "sql_type": "double precision"},
+        {"name": "owner", "sql_type": "uuid"},
+        {"name": "seen", "sql_type": "timestamp", "is_nullable": true}
+    ]);
+    let graph = serde_json::json!({
+        "contract_version": axion_db::contract::CONTRACT_VERSION,
+        "source": "default",
+        "namespaces": ["dbo"],
+        "resources": [{
+            "schema": "dbo", "name": "items", "columns": columns,
+            "primary_key_columns": ["id"],
+            "identity_spec": {"strategy": "columns", "equality": "backend",
+                "components": [{"name": "id", "type": {"kind": "integer", "nullable": false}}]},
+            "supported_operations": ["read"]
+        }],
+        "relationships": [], "routines": [],
+        "capabilities": {"operations": ["read"]}
+    });
+    let out = axion_codegen::generate_from_json(&graph.to_string(), axion_codegen::Target::CSharp)
+        .unwrap();
+    for raw in columns.as_array().unwrap() {
+        let column: axion_db::contract::Column = serde_json::from_value(raw.clone()).unwrap();
+        let logged = axion_db::Language::CSharp.column_type_name(&column);
+        let mut property = column.name.clone();
+        property[..1].make_ascii_uppercase();
+        assert!(
+            out.contains(&format!(" {logged} {property} {{ get; init; }}")),
+            "log says `{logged}` for {property}, generated:\n{out}"
+        );
+    }
+}

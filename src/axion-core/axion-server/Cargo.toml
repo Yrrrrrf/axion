@@ -11,16 +11,21 @@ license = "MIT"
 
 [features]
 default = ["display"]
-display = ["axion-db/display"]
+display = ["axion-db/display", "dep:owo-colors"]
 compression = [
   "tower-http/compression-br",
   "tower-http/compression-gzip",
   "tower-http/compression-zstd",
 ]
 metrics = []
+# `ServerSettings`: the options that can come from a config file or another language.
+settings = ["dep:serde", "dep:schemars"]
 
 [dependencies]
 arc-swap = "1"
+owo-colors = { version = "4.2.1", optional = true }
+schemars = { version = "1", optional = true }
+serde = { workspace = true, optional = true }
 axion-db = { path = "../axion-db", version = "0.0.5", default-features = false }
 axum = { workspace = true }
 base64 = "0.22"

@@ -13,7 +13,7 @@ const URL_KEY_KINDS: &[&str] = &[
 ];
 
 /// Percent-encode one path segment the way `encodeURIComponent` does.
-fn segment(raw: &str) -> String {
+pub(crate) fn segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.!~*'()$".contains(&byte) {

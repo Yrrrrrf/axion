@@ -1,0 +1,185 @@
+{
+  "$defs": {
+    "DocsConfig": {
+      "additionalProperties": false,
+      "description": "Controls which documentation endpoints are mounted by [`crate::api::GeneratedApi`].\n\nBy default all documentation endpoints are enabled. Use [`DocsConfig::none()`],\n[`DocsConfig::scalar_only()`], or the `.with_*` builders to mount only what you need.",
+      "properties": {
+        "openapi": {
+          "default": true,
+          "description": "Serve `/openapi.json`. Automatically enabled if any UI (`scalar`, `swagger`, `redoc`) is enabled.",
+          "type": "boolean"
+        },
+        "redoc": {
+          "default": true,
+          "description": "Serve ReDoc UI at `/redoc`.",
+          "type": "boolean"
+        },
+        "scalar": {
+          "default": true,
+          "description": "Serve Scalar UI at `/scalar`.",
+          "type": "boolean"
+        },
+        "studio": {
+          "default": true,
+          "description": "Serve the schema explorer and query playground at `/studio`. It reads `/dt/graph`, so it\nis only mounted while metadata is enabled.",
+          "type": "boolean"
+        },
+        "swagger": {
+          "default": true,
+          "description": "Serve Swagger UI at `/docs` (and `/docs/oauth2-redirect`).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Server settings that can be written in a config file or sent from another language.",
+  "properties": {
+    "all_routes": {
+      "description": "List every route in the startup report, however many resources there are.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "compression": {
+      "description": "Compress responses.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "cors": {
+      "description": "Send permissive CORS headers.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "default_limit": {
+      "description": "Page size when a request does not ask for one.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "description": {
+      "description": "Description shown in the OpenAPI document.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "docs": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DocsConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Which documentation endpoints are served."
+    },
+    "etag": {
+      "description": "Tag single records with `ETag` and honor conditional requests.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "exclude_resources": {
+      "description": "Resources to leave unpublished, as `name` or `schema.name`.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "exclude_schemas": {
+      "description": "Schemas to leave unpublished.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "health": {
+      "description": "Serve the endpoints under `/health`.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "max_body_bytes": {
+      "description": "Largest accepted request body, in bytes.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "max_limit": {
+      "description": "Largest page a request may ask for.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "metadata": {
+      "description": "Serve the schema metadata under `/dt`.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "metrics": {
+      "description": "Serve Prometheus metrics at `/metrics`.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "prism_routes": {
+      "description": "Serve the `$prism` query, lookup and record routes.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "read_only": {
+      "description": "Disable every write, including routines.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "title": {
+      "description": "Title shown in the OpenAPI document and the docs pages.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "version": {
+      "description": "API version shown in the OpenAPI document.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "ServerSettings",
+  "type": "object"
+}

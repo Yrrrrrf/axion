@@ -11,6 +11,11 @@ pub(crate) mod swagger;
 /// By default all documentation endpoints are enabled. Use [`DocsConfig::none()`],
 /// [`DocsConfig::scalar_only()`], or the `.with_*` builders to mount only what you need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "settings",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema),
+    serde(default, deny_unknown_fields)
+)]
 pub struct DocsConfig {
     /// Serve `/openapi.json`. Automatically enabled if any UI (`scalar`, `swagger`, `redoc`) is enabled.
     pub openapi: bool,

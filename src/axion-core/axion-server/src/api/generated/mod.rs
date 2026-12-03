@@ -5,6 +5,8 @@ mod etag;
 #[cfg(feature = "metrics")]
 mod metrics;
 mod options;
+#[cfg(feature = "display")]
+mod report;
 mod router;
 mod transport;
 
@@ -158,6 +160,16 @@ impl GeneratedApi {
     /// Serve on an already-bound [`TcpListener`] with HTTP tracing and graceful `SIGINT`/`SIGTERM`
     /// shutdown, without writing a startup banner to stdout.
     pub async fn serve_listener_quiet(&self, listener: TcpListener) -> std::io::Result<()> {
+        self.serve_listener_until(listener, std::future::pending())
+            .await
+    }
+
+    /// Like [`Self::serve_listener_quiet`], and also shut down gracefully once `stop` resolves.
+    pub async fn serve_listener_until(
+        &self,
+        listener: TcpListener,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
         tracing::info!("Axion API listening on {base_url}");
@@ -166,7 +178,12 @@ impl GeneratedApi {
             .on_response(DefaultOnResponse::new().level(Level::INFO));
         let app = self.router().layer(trace);
         axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(async {
+                tokio::select! {
+                    () = shutdown_signal() => {},
+                    () = stop => {},
+                }
+            })
             .await
     }
 
@@ -182,13 +199,26 @@ impl GeneratedApi {
 
     /// Print the discovered schema summary table and enabled API endpoint links to stdout.
     pub fn print_summary(&self, base_url: &str) {
+        let mut out = std::io::stdout();
+        let _ = self.write_counts(&mut out);
+        let _ = self.write_summary(&mut out, base_url);
+    }
+
+    /// Write the per-schema table of what was discovered. Writes nothing without `display`.
+    pub fn write_counts<W: std::io::Write + ?Sized>(&self, out: &mut W) -> std::io::Result<()> {
         #[cfg(feature = "display")]
-        self.state.snapshot().engine.graph().display_summary();
-        let _ = self.write_summary(&mut std::io::stdout(), base_url);
+        self.state
+            .snapshot()
+            .engine
+            .graph()
+            .write_summary_table(out)?;
+        #[cfg(not(feature = "display"))]
+        let _ = out;
+        Ok(())
     }
 
     /// Write the enabled API endpoint summary lines to an arbitrary writer (e.g. `stderr`).
-    pub fn write_summary<W: std::io::Write>(
+    pub fn write_summary<W: std::io::Write + ?Sized>(
         &self,
         out: &mut W,
         base_url: &str,
@@ -223,24 +253,6 @@ impl GeneratedApi {
             writeln!(out, "  Health:         {base}/health/")?;
         }
         Ok(())
-    }
-
-    /// Print detailed enum, table/view (SQL + Rust types), and routine breakdowns.
-    #[cfg(feature = "display")]
-    pub fn print_details(&self) {
-        let snapshot = self.state.snapshot();
-        let graph = snapshot.engine.graph();
-        if !graph.enums.is_empty() {
-            println!("\n--- Enums ---\n");
-            graph.display_enums(&[]);
-        }
-        println!("--- Tables & Views (SQL -> Rust) ---\n");
-        graph.display_resources(&[]);
-        if !graph.routines.is_empty() {
-            println!("--- Routines ---\n");
-            graph.display_routines(&[]);
-            println!();
-        }
     }
 
     /// Stage and publish a new generation. Failure leaves the previous generation installed.

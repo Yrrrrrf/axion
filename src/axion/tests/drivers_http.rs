@@ -235,6 +235,31 @@ async fn turso_generated_api_end_to_end() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(looked_up["id"], json!(alice_id));
 
+    // A reference to a missing record answers 404 on every record route, as the route tree says.
+    let missing = engine
+        .reference(
+            engine.graph().resources[0].resource_id("default"),
+            vec![("id".into(), json!(999_999))],
+        )
+        .expect("missing ref");
+    let missing = serde_json::to_value(&missing).unwrap();
+    for (method, path, body) in [
+        (Method::POST, "/main/authors/$prism/lookup", missing.clone()),
+        (
+            Method::PATCH,
+            "/main/authors/$prism/record",
+            json!({"ref": missing, "values": {"name": "x"}}),
+        ),
+        (
+            Method::DELETE,
+            "/main/authors/$prism/record",
+            missing.clone(),
+        ),
+    ] {
+        let (status, _) = send(&app, method.clone(), path, Some(body)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+
     let (status, mutated) = send(
         &app,
         Method::PATCH,
@@ -541,4 +566,42 @@ async fn sqlite_etags_cursors_metrics_compression_and_studio() {
 
     let studio = call(Method::GET, "/studio", &[], "").await.unwrap();
     assert_eq!(studio.status(), StatusCode::OK);
+}
+
+#[cfg(all(feature = "sqlite", feature = "display"))]
+#[tokio::test]
+async fn route_report_follows_the_mounted_routes() {
+    use axion::api::{GeneratedApi, GeneratedOptions};
+
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    for n in 0..11 {
+        let table = format!("CREATE TABLE t{n:02} (id INTEGER PRIMARY KEY, name TEXT)");
+        sqlx::query(&table).execute(&pool).await.unwrap();
+    }
+    let engine = Engine::sqlite(pool, vec![]).await.unwrap();
+    let report = |options: GeneratedOptions| {
+        let api = GeneratedApi::with_options(engine.clone(), options).unwrap();
+        let mut out = Vec::new();
+        api.write_routes(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+
+    // Past ten resources each gets one line.
+    let compact = report(GeneratedOptions::default());
+    assert!(compact.contains("set all_routes"), "{compact}");
+    assert!(!compact.contains("/main/t00"), "{compact}");
+
+    let all = GeneratedOptions {
+        list_all_routes: true,
+        ..GeneratedOptions::default()
+    };
+    let full = report(all.clone());
+    assert!(full.contains("/main/t00/{id}"), "{full}");
+    assert!(full.contains("201 row"), "{full}");
+
+    // What is not mounted is not shown.
+    let read_only = report(all.read_only());
+    assert!(read_only.contains("/main/t00/{id}"), "{read_only}");
+    assert!(!read_only.contains("201 row"), "{read_only}");
+    assert!(!read_only.contains("204"), "{read_only}");
 }

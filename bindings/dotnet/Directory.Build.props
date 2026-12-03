@@ -1,0 +1,14 @@
+<Project>
+  <PropertyGroup>
+    <!-- pack.sh passes -p:Version; this is only the editor default. -->
+    <Version Condition="'$(Version)' == ''">0.0.5-dev</Version>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsAotCompatible>true</IsAotCompatible>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Authors>Yrrrrrf</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/Yrrrrrf/axion</RepositoryUrl>
+  </PropertyGroup>
+</Project>

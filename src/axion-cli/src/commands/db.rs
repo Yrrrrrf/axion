@@ -68,7 +68,7 @@ fn run_inspect(args: crate::args::DbInspectArgs) -> Result<(), CliError> {
         let engine = Engine::discover(adapter, cfg.schemas.clone(), "default")
             .await
             .map_err(|err| {
-                let safe = sanitize_error(&err.to_string(), &cfg.url);
+                let safe = crate::describe_error(&err, &cfg.url);
                 CliError::operational(format!(
                     "failed to discover schema with driver `{}`: {safe}",
                     cfg.driver.as_str()
@@ -252,19 +252,10 @@ async fn connect_adapter(
     };
 
     result.map_err(|err| {
-        let safe = sanitize_error(&err.to_string(), &cfg.url);
+        let safe = crate::describe_error(&err, &cfg.url);
         CliError::operational(format!(
             "failed to connect with driver `{}`: {safe}",
             cfg.driver.as_str()
         ))
     })
-}
-
-#[cfg(feature = "serve")]
-fn sanitize_error(message: &str, secret_url: &str) -> String {
-    if !secret_url.is_empty() && message.contains(secret_url) {
-        message.replace(secret_url, "<redacted-url>")
-    } else {
-        message.to_owned()
-    }
 }

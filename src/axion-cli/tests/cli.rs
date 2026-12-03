@@ -560,6 +560,109 @@ fn end_to_end_sqlite_serve_export_generate_and_check() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The contract language helpers rely on: JSON config, URL from the environment, one ready line
+/// on stdout, and exit once stdin closes.
+#[cfg(all(feature = "sqlite", feature = "remote"))]
+#[test]
+fn serve_launcher_contract() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = temp_dir("launcher");
+    let cfg = dir.join("axion.json");
+    fs::write(
+        &cfg,
+        json!({
+            "server": {"bind": "127.0.0.1:0"},
+            "database": {"driver": "sqlite", "url_env": "LAUNCHER_DB"},
+            "api": {"title": "Launcher", "cors": true, "docs": {"swagger": false}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut server = Command::new(axion_bin())
+        .args(["serve", "--ready-json", "--exit-on-stdin-close"])
+        .args(["--log-level", "warn", "--config"])
+        .arg(&cfg)
+        .env("LAUNCHER_DB", "sqlite::memory:")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Nothing was asked for, so the ready line is the first thing on stdout.
+    let line = BufReader::new(server.stdout.take().unwrap())
+        .lines()
+        .next()
+        .expect("server printed a ready line")
+        .unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).expect("ready line is JSON");
+    assert_eq!(ready["event"], "ready");
+    assert_eq!(ready["driver"], "sqlite");
+    assert_eq!(ready["version"], env!("CARGO_PKG_VERSION"));
+    let url = ready["url"].as_str().unwrap();
+
+    let client = reqwest::blocking::Client::new();
+    let spec = client
+        .get(format!("{url}/openapi.json"))
+        .header("origin", "http://example.test")
+        .send()
+        .unwrap();
+    assert!(spec.headers().contains_key("access-control-allow-origin"));
+    assert!(spec.text().unwrap().contains("Launcher"));
+    let swagger = client.get(format!("{url}/docs")).send().unwrap();
+    assert_eq!(swagger.status().as_u16(), 404);
+
+    drop(server.stdin.take());
+    let started = std::time::Instant::now();
+    while server.try_wait().unwrap().is_none() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "server outlived its closed stdin"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(server.wait().unwrap().success());
+
+    // Each report flag adds its part; a closed stdin ends the server after it is ready.
+    for (flag, routes, links) in [("--details", true, false), ("--summary", false, true)] {
+        let output = Command::new(axion_bin())
+            .args(["serve", "--ready-json", "--exit-on-stdin-close", flag])
+            .args(["--types", "csharp", "--log-level", "warn", "--config"])
+            .arg(&cfg)
+            .env("LAUNCHER_DB", "sqlite::memory:")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|mut server| {
+                let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+                let mut seen = String::new();
+                for line in lines.by_ref().map(Result::unwrap) {
+                    seen.push_str(&line);
+                    seen.push('\n');
+                    if line.starts_with("{\"") {
+                        break;
+                    }
+                }
+                drop(server.stdin.take());
+                assert!(server.wait().unwrap().success());
+                seen
+            })
+            .unwrap();
+        assert!(output.contains("Prism schema ready"), "{flag}: {output}");
+        assert_eq!(
+            output.contains("--- Routes ---"),
+            routes,
+            "{flag}: {output}"
+        );
+        assert_eq!(output.contains("SQL -> C#"), routes, "{flag}: {output}");
+        assert_eq!(output.contains("OpenAPI spec:"), links, "{flag}: {output}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "serve")]
 #[test]
 fn serve_config_rejects_unknown_keys_and_disabled_drivers() {
@@ -622,4 +725,27 @@ fn serve_config_rejects_unknown_keys_and_disabled_drivers() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The committed C# option types and settings schema must match `ServerSettings`.
+#[cfg(feature = "serve")]
+#[test]
+fn committed_setting_artifacts_are_current() {
+    let dotnet = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bindings/dotnet");
+    for (target, file) in [
+        ("settings-schema", "settings.schema.json"),
+        ("csharp-options", "Axion.Core/GeneratedOptions.g.cs"),
+    ] {
+        let out = Command::new(axion_bin())
+            .args(["generate", "--target", target, "--check", "--out"])
+            .arg(dotnet.join(file))
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "run `just gen`: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

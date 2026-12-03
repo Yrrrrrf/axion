@@ -22,6 +22,8 @@ serve = [
   "dep:axion",
   "axion/compression",
   "axion/metrics",
+  "axion/settings",
+  "axion/display",
   "dep:serde",
   "dep:serde_json",
   "dep:toml",

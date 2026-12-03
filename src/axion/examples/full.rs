@@ -17,6 +17,7 @@ struct CliArgs {
     schemas: Option<String>,
     listen: Option<String>,
     summary_only: bool,
+    all_routes: bool,
     docs: DocsConfig,
 }
 
@@ -25,6 +26,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
     let mut schemas = None;
     let mut listen = None;
     let mut summary_only = false;
+    let mut all_routes = false;
     let mut docs = DocsConfig::all();
 
     let mut args = std::env::args().skip(1);
@@ -39,7 +41,8 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                        --listen <ADDR>     Bind address (default: 127.0.0.1:8000, falls back to :3000)\n\
                        --scalar-only       Mount only Scalar docs (/scalar + /openapi.json)\n\
                        --no-docs           Disable all documentation endpoints\n\
-                       -q, --summary-only  Print only the schema summary table (skip column/routine details)\n\
+                       --all-routes        List every route, however many tables there are\n\
+                       -q, --summary-only  Print only the schema summary table (skip column/route details)\n\
                        -h, --help          Show this help message"
                 );
                 std::process::exit(0);
@@ -59,6 +62,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
             }
             "--scalar-only" => docs = DocsConfig::scalar_only(),
             "--no-docs" => docs = DocsConfig::none(),
+            "--all-routes" => all_routes = true,
             "-q" | "--summary-only" => summary_only = true,
             other if !other.starts_with('-') && env_file.is_none() => {
                 env_file = Some(PathBuf::from(other));
@@ -72,6 +76,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
         schemas,
         listen,
         summary_only,
+        all_routes,
         docs,
     })
 }
@@ -181,7 +186,8 @@ async fn main() -> anyhow::Result<()> {
         info!("Discovering schemas: {}", namespaces.join(", "));
     }
 
-    let options = GeneratedOptions::new().docs(cli.docs).with_cors(true);
+    let mut options = GeneratedOptions::new().docs(cli.docs).with_cors(true);
+    options.list_all_routes = cli.all_routes;
     let api = GeneratedApi::connect_postgres_with_options(&database, namespaces, options)
         .await
         .context("Failed to connect to PostgreSQL and initialize Axion API")?;

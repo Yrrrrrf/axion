@@ -4,8 +4,7 @@
 //! (`macros` feature), and whichever pluggable `axion-drivers/*` crates are enabled via Cargo
 //! features (`postgres`, `sqlite`, `turso`, `surrealql`).
 
-#[cfg(feature = "display")]
-pub use axion_db::rust_type_name;
+pub use axion_db::{Language, rust_type_name};
 pub use axion_db::{contract, driver, engine, resource};
 #[cfg(feature = "macros")]
 pub use axion_macros::{AxionResource, axion_authorizer, axion_context, axion_routine};

@@ -1,7 +1,7 @@
 //! Server TOML configuration deserialization and validation for `axion serve`.
 
 use crate::CliError;
-use axion::driver::PoolConfig;
+use axion::{api::ServerSettings, driver::PoolConfig};
 use serde::Deserialize;
 use std::{collections::HashSet, env, fs, net::SocketAddr, path::Path, time::Duration};
 
@@ -16,7 +16,7 @@ struct RawConfig {
     server: RawServerSection,
     database: RawDatabaseSection,
     #[serde(default)]
-    api: RawApiSection,
+    api: ServerSettings,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -39,42 +39,6 @@ struct RawDatabaseSection {
     acquire_timeout_secs: Option<u64>,
     idle_timeout_secs: Option<u64>,
     test_before_acquire: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawApiSection {
-    title: Option<String>,
-    #[serde(default = "default_true")]
-    metadata: bool,
-    #[serde(default = "default_true")]
-    health: bool,
-    #[serde(default)]
-    read_only: bool,
-    #[serde(default)]
-    compression: bool,
-    #[serde(default)]
-    etag: bool,
-    #[serde(default)]
-    metrics: bool,
-}
-
-impl Default for RawApiSection {
-    fn default() -> Self {
-        Self {
-            title: None,
-            metadata: true,
-            health: true,
-            read_only: false,
-            compression: false,
-            etag: false,
-            metrics: false,
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// Validated database driver choice.
@@ -120,13 +84,8 @@ pub struct ResolvedConfig {
     pub pool: PoolConfig,
     #[cfg(feature = "surrealql")]
     pub surreal_ns_db: Option<(String, String)>,
-    pub title: Option<String>,
-    pub metadata: bool,
-    pub health: bool,
-    pub read_only: bool,
-    pub compression: bool,
-    pub etag: bool,
-    pub metrics: bool,
+    /// The `[api]` section.
+    pub api: ServerSettings,
 }
 
 pub fn compiled_drivers() -> Vec<&'static str> {
@@ -149,6 +108,25 @@ pub fn compiled_drivers() -> Vec<&'static str> {
     out
 }
 
+/// TOML, or JSON when the file name ends in `.json`.
+fn parse(path: &Path, content: &str) -> Result<RawConfig, CliError> {
+    let json = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    let parsed = if json {
+        serde_json::from_str(content).map_err(|err| err.to_string())
+    } else {
+        toml::from_str(content).map_err(|err| err.to_string())
+    };
+    parsed.map_err(|err| {
+        let format = if json { "JSON" } else { "TOML" };
+        CliError::operational(format!(
+            "invalid {format} configuration in `{}`: {err}",
+            path.display()
+        ))
+    })
+}
+
 pub fn load_and_resolve(
     path: &Path,
     bind_override: Option<&str>,
@@ -167,12 +145,7 @@ pub fn load_and_resolve(
         }
     })?;
 
-    let raw: RawConfig = toml::from_str(&content).map_err(|err| {
-        CliError::operational(format!(
-            "invalid TOML configuration in `{}`: {err}",
-            path.display()
-        ))
-    })?;
+    let raw: RawConfig = parse(path, &content)?;
 
     // Resolve socket address (`--bind` wins over `[server].bind`, defaulting to 127.0.0.1:3000).
     let bind_str = bind_override
@@ -345,12 +318,6 @@ pub fn load_and_resolve(
         schemas,
         #[cfg(feature = "surrealql")]
         surreal_ns_db: _surreal_ns_db,
-        title: raw.api.title,
-        metadata: raw.api.metadata,
-        health: raw.api.health,
-        read_only: raw.api.read_only,
-        compression: raw.api.compression,
-        etag: raw.api.etag,
-        metrics: raw.api.metrics,
+        api: raw.api,
     })
 }

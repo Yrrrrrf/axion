@@ -1,82 +1,20 @@
 //! Pretty terminal formatting for [`SchemaGraph`] (matching `prism-py` / `ModelManager` output).
-use crate::contract::{Column, EnumInfo, LogicalType, Resource, Routine, SchemaGraph};
+use crate::{
+    Language,
+    contract::{EnumInfo, Resource, Routine, SchemaGraph},
+};
 use comfy_table::{Attribute, Cell, CellAlignment, Color, Table};
 use owo_colors::OwoColorize;
-use std::collections::BTreeSet;
-
-/// Maps a [`LogicalType`] (with optional SQL type hint and enum name) to its Rust equivalent.
-pub fn rust_type_name(ty: &LogicalType, sql_hint: Option<&str>, enum_name: Option<&str>) -> String {
-    let base = if let Some(name) = enum_name {
-        name.to_owned()
-    } else {
-        let sql = sql_hint
-            .or(ty.native.as_deref())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        match ty.kind.as_str() {
-            "integer" => match sql.as_str() {
-                "smallint" | "int2" | "smallserial" => "i16".into(),
-                "integer" | "int" | "int4" | "serial" => "i32".into(),
-                _ => "i64".into(),
-            },
-            "number" => match sql.as_str() {
-                "real" | "float4" => "f32".into(),
-                _ => "f64".into(),
-            },
-            "decimal" => "Decimal".into(),
-            "boolean" => "bool".into(),
-            "string" => "String".into(),
-            "uuid" => "Uuid".into(),
-            "date" => "NaiveDate".into(),
-            "time" => "NaiveTime".into(),
-            "datetime" => {
-                if sql.contains("without time zone") {
-                    "NaiveDateTime".into()
-                } else {
-                    "DateTime<Utc>".into()
-                }
-            }
-            "duration" => "PgInterval".into(),
-            "binary" => "Vec<u8>".into(),
-            "json" | "object" => "serde_json::Value".into(),
-            "enum" => ty
-                .native
-                .as_deref()
-                .map(|s| s.rsplit('.').next().unwrap_or(s).to_owned())
-                .unwrap_or_else(|| "Enum".into()),
-            "array" => {
-                let inner = ty
-                    .element
-                    .as_deref()
-                    .map(|el| rust_type_name(el, None, None))
-                    .unwrap_or_else(|| "serde_json::Value".into());
-                format!("Vec<{inner}>")
-            }
-            _ => "serde_json::Value".into(),
-        }
-    };
-
-    if ty.nullable {
-        format!("Option<{base}>")
-    } else {
-        base
-    }
-}
-
-fn column_rust_type(col: &Column) -> String {
-    let mut ty = col.logical_type.clone();
-    ty.nullable = col.is_nullable;
-    rust_type_name(
-        &ty,
-        Some(col.sql_type.as_str()),
-        col.enum_info.as_ref().map(|e| e.name.as_str()),
-    )
-}
+use std::{collections::BTreeSet, io::Write};
 
 impl SchemaGraph {
     /// Prints a colorized per-schema summary table of tables, views, enums, routines, and triggers.
     pub fn display_summary(&self) {
+        let _ = self.write_summary_table(&mut std::io::stdout());
+    }
+
+    /// Like [`Self::display_summary`], to any writer.
+    pub fn write_summary_table<W: Write + ?Sized>(&self, out: &mut W) -> std::io::Result<()> {
         let mut schemas: BTreeSet<&str> = self.namespaces.iter().map(String::as_str).collect();
         for resource in &self.resources {
             schemas.insert(resource.schema.as_str());
@@ -92,6 +30,12 @@ impl SchemaGraph {
         }
 
         let mut table = Table::new();
+        // The table drops its colors when not writing to a terminal. A launcher that forwards
+        // the output to one asks for them to be kept.
+        if std::env::var_os("CLICOLOR_FORCE").is_some_and(|value| !value.is_empty() && value != "0")
+        {
+            table.enforce_styling();
+        }
         table
             .load_preset(comfy_table::presets::UTF8_BORDERS_ONLY)
             .set_header(vec![
@@ -214,14 +158,15 @@ impl SchemaGraph {
                 .add_attribute(Attribute::Bold),
         ]);
 
-        println!();
-        println!(
-            "{} {} structs, {} relationships",
+        writeln!(out)?;
+        writeln!(
+            out,
+            "{} {} resources, {} relationships",
             "Prism schema ready:".green().bold(),
             self.resources.len(),
             self.relationships.len()
-        );
-        println!("{table}");
+        )?;
+        writeln!(out, "{table}")
     }
 
     /// Prints discovered PostgreSQL enums for the selected schemas (empty = all).
@@ -248,6 +193,11 @@ impl SchemaGraph {
 
     /// Prints detailed table and view column definitions (SQL type + Rust type + PK/FK/enum flags).
     pub fn display_resources(&self, schemas: &[&str]) {
+        self.display_resources_as(schemas, Language::Rust);
+    }
+
+    /// [`Self::display_resources`] with the types of another language.
+    pub fn display_resources_as(&self, schemas: &[&str], language: Language) {
         let mut resources: Vec<&Resource> = self
             .resources
             .iter()
@@ -274,7 +224,7 @@ impl SchemaGraph {
                 } else {
                     "*".red().to_string()
                 };
-                let rust_ty = column_rust_type(col);
+                let native_ty = language.column_type_name(col);
                 let mut flags = Vec::new();
                 if col.is_pk {
                     flags.push("PK".green().bold().to_string());
@@ -294,7 +244,7 @@ impl SchemaGraph {
                     col.name,
                     nullable,
                     col.sql_type.dimmed(),
-                    rust_ty.magenta(),
+                    native_ty.magenta(),
                     flags.join(" ")
                 );
             }
@@ -304,6 +254,11 @@ impl SchemaGraph {
 
     /// Prints discovered functions and procedures (with SQL + Rust parameter/return types).
     pub fn display_routines(&self, schemas: &[&str]) {
+        self.display_routines_as(schemas, Language::Rust);
+    }
+
+    /// [`Self::display_routines`] with the types of another language.
+    pub fn display_routines_as(&self, schemas: &[&str], language: Language) {
         let mut routines: Vec<&Routine> = self
             .routines
             .iter()
@@ -316,7 +271,7 @@ impl SchemaGraph {
                 .parameters
                 .iter()
                 .map(|p| {
-                    let rs = rust_type_name(&p.logical_type, Some(&p.r#type), None);
+                    let rs = language.type_name(&p.logical_type, Some(&p.r#type), None);
                     if p.has_default {
                         format!("{}: {} ({}) = ...", p.name, p.r#type, rs)
                     } else {
@@ -326,9 +281,14 @@ impl SchemaGraph {
                 .collect();
             let sql_ret = routine.return_type.as_deref().unwrap_or("void");
             let rs_ret = if sql_ret == "void" {
-                "()".to_owned()
+                if language == Language::Rust {
+                    "()"
+                } else {
+                    "void"
+                }
+                .to_owned()
             } else {
-                rust_type_name(&routine.result_type, Some(sql_ret), None)
+                language.type_name(&routine.result_type, Some(sql_ret), None)
             };
             println!(
                 "  {}.{}({}) -> {} {} {}",

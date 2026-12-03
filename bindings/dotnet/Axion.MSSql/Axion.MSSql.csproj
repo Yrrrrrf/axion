@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Auto-generated REST API for Microsoft SQL Server, powered by Axion.</Description>
+    <AxionExecutable Condition="'$(AxionExecutable)' == ''">$(MSBuildThisFileDirectory)../dist/linux-x64/axion-mssql</AxionExecutable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Exactly the same version: the helper and the server speak one launcher contract. -->
+    <PackageReference Include="Axion.Core" Version="[$(Version)]" />
+    <None Include="$(AxionExecutable)" Pack="true" PackagePath="runtimes/linux-x64/native/" />
+  </ItemGroup>
+  <Target Name="RequireAxionExecutable" BeforeTargets="GenerateNuspec">
+    <Error Condition="!Exists('$(AxionExecutable)')" Text="Build the server first: $(AxionExecutable) is missing." />
+  </Target>
+</Project>

@@ -5,12 +5,12 @@ pub mod contract;
 mod display;
 pub mod driver;
 pub mod engine;
+mod language;
 pub mod resource;
 #[doc(hidden)]
 pub mod validation;
 
-#[cfg(feature = "display")]
-pub use display::rust_type_name;
+pub use language::{Language, csharp_type, rust_type_name, typescript_scalar};
 
 /// Common database types and traits for Axion consumers and driver authors.
 pub mod prelude {

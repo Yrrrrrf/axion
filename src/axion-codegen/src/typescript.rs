@@ -3,6 +3,7 @@
 use crate::CodegenError;
 use axion_db::{
     contract::{CONTRACT_VERSION, Column, LogicalType, Resource, ResourceId, Routine, SchemaGraph},
+    typescript_scalar,
     validation::column_type,
 };
 use std::{
@@ -45,12 +46,12 @@ impl HelperUsage {
     }
 }
 
-struct SymbolAllocator {
+pub(crate) struct SymbolAllocator {
     used: HashSet<String>,
 }
 
 impl SymbolAllocator {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut used = HashSet::new();
         for &sym in RESERVED_SYMBOLS {
             used.insert(sym.to_owned());
@@ -61,7 +62,12 @@ impl SymbolAllocator {
     /// Allocate a base prefix such that every `<prefix><suffix>` is unique.
     /// When a collision occurs, a deterministic 8-hex-char FNV-1a/stable hash
     /// derived from `canonical_key` is appended (with numeric fallback if ever needed).
-    fn allocate_group(&mut self, base: &str, suffixes: &[&str], canonical_key: &str) -> String {
+    pub(crate) fn allocate_group(
+        &mut self,
+        base: &str,
+        suffixes: &[&str],
+        canonical_key: &str,
+    ) -> String {
         if self.group_available(base, suffixes) {
             self.reserve_group(base, suffixes);
             return base.to_owned();
@@ -306,7 +312,7 @@ pub(crate) fn supports_op(graph: &SchemaGraph, resource: &Resource, op: &str) ->
         && resource.supported_operations.iter().any(|o| o == op)
 }
 
-fn is_identity_column(resource: &Resource, col: &Column) -> bool {
+pub(crate) fn is_identity_column(resource: &Resource, col: &Column) -> bool {
     resource
         .identity_spec
         .components
@@ -314,7 +320,10 @@ fn is_identity_column(resource: &Resource, col: &Column) -> bool {
         .any(|part| part.name == col.name)
 }
 
-fn effective_column_type<'a>(resource: &Resource, col: &'a Column) -> Cow<'a, LogicalType> {
+pub(crate) fn effective_column_type<'a>(
+    resource: &Resource,
+    col: &'a Column,
+) -> Cow<'a, LogicalType> {
     let strict = is_identity_column(resource, col) && resource.identity_spec.strategy == "native";
     if strict {
         Cow::Borrowed(&col.logical_type)
@@ -485,15 +494,11 @@ fn render_type(
     helpers: &mut HelperUsage,
 ) -> String {
     let base = match ty.kind.as_str() {
-        "string" => "string".to_owned(),
-        "boolean" => "boolean".to_owned(),
-        "number" => "number".to_owned(),
-        "integer" => match mode {
-            RenderMode::Read | RenderMode::Input { strict: true } => "number".to_owned(),
-            RenderMode::Input { strict: false } => "number | string".to_owned(),
-        },
-        "decimal" | "uuid" | "date" | "time" | "datetime" | "duration" | "binary" => {
-            "string".to_owned()
+        "integer" if matches!(mode, RenderMode::Input { strict: false }) => {
+            "number | string".to_owned()
+        }
+        kind if typescript_scalar(kind).is_some() => {
+            typescript_scalar(kind).unwrap_or_default().to_owned()
         }
         "enum" => {
             if ty.values.is_empty() {
@@ -760,7 +765,7 @@ fn write_doc_comment(out: &mut String, comment: Option<&str>, indent: &str) {
     let _ = writeln!(out, "{indent}/** {safe} */");
 }
 
-fn pascal_segment(raw: &str) -> String {
+pub(crate) fn pascal_segment(raw: &str) -> String {
     let mut out = String::new();
     let mut capitalize_next = true;
     for ch in raw.chars() {
@@ -792,7 +797,7 @@ fn sanitize_ident_tail(raw: &str) -> String {
     }
 }
 
-fn ensure_valid_ident_start(ident: &str) -> String {
+pub(crate) fn ensure_valid_ident_start(ident: &str) -> String {
     if ident.is_empty() {
         "Item".to_owned()
     } else if ident.as_bytes()[0].is_ascii_digit() {

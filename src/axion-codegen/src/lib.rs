@@ -5,9 +5,12 @@
 //! standalone, dependency-free target declarations in memory.
 
 mod client;
+mod csharp;
+mod csharp_options;
 mod typescript;
 
 use axion_db::contract::{CONTRACT_VERSION, ResourceId, SchemaGraph};
+pub use csharp_options::csharp_options;
 use serde_json::Value;
 
 /// Supported output targets for declaration generation.
@@ -18,6 +21,8 @@ pub enum Target {
     TypeScript,
     /// TypeScript module (`.ts`): the declarations plus a dependency-free `fetch` client.
     TypeScriptClient,
+    /// C# rows, write models and client over the `Axion.Core` runtime.
+    CSharp,
 }
 
 /// Structured errors returned by [`generate`] and [`generate_from_json`].
@@ -63,6 +68,7 @@ pub fn generate(graph: &SchemaGraph, target: Target) -> Result<String, CodegenEr
     match target {
         Target::TypeScript => typescript::emit(graph, false),
         Target::TypeScriptClient => typescript::emit(graph, true),
+        Target::CSharp => csharp::emit(graph),
     }
 }
 

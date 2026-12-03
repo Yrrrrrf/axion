@@ -13,15 +13,20 @@ pub fn run(_args: ServeArgs) -> Result<(), CliError> {
 pub fn run(args: ServeArgs) -> Result<(), CliError> {
     use crate::config::load_and_resolve;
     use axion::api::GeneratedOptions;
-    use std::{
-        io::{self, Write},
-        sync::Arc,
-    };
+    use std::io::{self, Write};
 
     let cfg = load_and_resolve(&args.config, args.bind.as_deref())?;
 
     // Initialize tracing to stderr so stdout remains clean.
+    let filter = args
+        .log_level
+        .clone()
+        .or_else(|| std::env::var("RUST_LOG").ok())
+        .unwrap_or_else(|| "info".to_owned());
+    let filter = tracing_subscriber::EnvFilter::try_new(&filter)
+        .map_err(|err| CliError::operational(format!("invalid log filter `{filter}`: {err}")))?;
     let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
         .with_writer(io::stderr)
         .with_target(false)
         .try_init();
@@ -33,20 +38,13 @@ pub fn run(args: ServeArgs) -> Result<(), CliError> {
             CliError::operational(format!("failed to start async runtime for server: {err}"))
         })?;
 
+    // Watch from the start, so a parent that dies while we are still connecting is noticed.
+    let stdin_closed = args.exit_on_stdin_close.then(watch_stdin);
+    let (ready_json, details, summary) = (args.ready_json, args.details, args.summary);
+    let language: axion::Language = args.types.parse().map_err(CliError::operational)?;
+
     runtime.block_on(async move {
-        let mut options = GeneratedOptions::default()
-            .with_metadata(cfg.metadata)
-            .with_health(cfg.health)
-            .with_compression(cfg.compression)
-            .with_etag(cfg.etag)
-            .with_metrics(cfg.metrics);
-        if let Some(title) = cfg.title.clone() {
-            options = options.title(title);
-        }
-        if cfg.read_only {
-            options = options.read_only();
-            options.exposure.routine = Arc::new(|_| false);
-        }
+        let options = cfg.api.apply(GeneratedOptions::default());
 
         tracing::debug!(pool = ?cfg.pool, "connection pool settings");
         let api = connect_api(&cfg, options).await?;
@@ -61,16 +59,65 @@ pub fn run(args: ServeArgs) -> Result<(), CliError> {
         })?;
         let base_url = format!("http://{local_addr}");
 
-        let mut stderr = io::stderr().lock();
-        let _ = writeln!(stderr, "Axion listening on {base_url}");
-        let _ = api.write_summary(&mut stderr, &base_url);
-        let _ = stderr.flush();
-        drop(stderr);
+        // A launcher reads the two streams independently, so what it should show in order goes
+        // to one of them, and it only gets what it asks for: its address may be private.
+        // Otherwise stdout stays clean and the counts and links go to stderr.
+        let mut out: Box<dyn Write> = if ready_json {
+            Box::new(io::stdout())
+        } else {
+            Box::new(io::stderr())
+        };
+        if details {
+            api.print_details_as(language);
+        }
+        if !ready_json {
+            let _ = writeln!(out, "Axion listening on {base_url}");
+        }
+        if !ready_json || details || summary {
+            let _ = api.write_counts(&mut out);
+        }
+        if !ready_json || summary {
+            let _ = api.write_summary(&mut out, &base_url);
+        }
+        let _ = out.flush();
 
-        api.serve_listener_quiet(listener)
+        if ready_json {
+            let ready = serde_json::json!({
+                "event": "ready",
+                "url": base_url,
+                "version": env!("CARGO_PKG_VERSION"),
+                "driver": cfg.driver.as_str(),
+            });
+            let mut stdout = io::stdout().lock();
+            let _ = writeln!(stdout, "{ready}").and_then(|()| stdout.flush());
+        }
+
+        let stop = async move {
+            match stdin_closed {
+                Some(closed) => {
+                    let _ = closed.await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        api.serve_listener_until(listener, stop)
             .await
             .map_err(|err| CliError::operational(format!("server terminated with error: {err}")))
     })
+}
+
+/// Resolve when standard input reaches end of file. Connections that do not drain, or a startup
+/// that is still connecting, are cut off a few seconds later.
+#[cfg(feature = "serve")]
+fn watch_stdin() -> tokio::sync::oneshot::Receiver<()> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = sender.send(());
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::process::exit(0);
+    });
+    receiver
 }
 
 #[cfg(feature = "serve")]
@@ -177,19 +224,10 @@ async fn connect_api(
 
     result.map_err(|err| {
         // Avoid echoing connection strings/credentials that some drivers include in raw errors.
-        let safe_err = sanitize_error(&err.to_string(), &cfg.url);
+        let safe_err = crate::describe_error(&err, &cfg.url);
         CliError::operational(format!(
             "failed to connect or discover schema with driver `{}`: {safe_err}",
             cfg.driver.as_str()
         ))
     })
-}
-
-#[cfg(feature = "serve")]
-fn sanitize_error(message: &str, secret_url: &str) -> String {
-    if !secret_url.is_empty() && message.contains(secret_url) {
-        message.replace(secret_url, "<redacted-url>")
-    } else {
-        message.to_owned()
-    }
 }

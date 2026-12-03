@@ -7,7 +7,7 @@ use super::{
 use crate::api::docs;
 use axion_db::{
     contract::{Operation, QuerySpec, RecordRef, ResultSpec},
-    engine::{EngineError, ExecutionContext, HttpResult},
+    engine::{Engine, EngineError, ExecutionContext, HttpResult},
 };
 use axum::{
     Json,
@@ -18,8 +18,18 @@ use axum::{
 };
 use bytes::Bytes;
 use serde_json::json;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tracing::Instrument;
+
+/// How long a readiness probe waits for the database. A pool whose connections are all gone
+/// would otherwise hold the probe for its whole acquire timeout.
+const PING_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn database_answers(engine: &Engine) -> bool {
+    tokio::time::timeout(PING_TIMEOUT, engine.ping())
+        .await
+        .unwrap_or(false)
+}
 
 fn json_bytes(body: Bytes) -> Response {
     (
@@ -139,7 +149,7 @@ async fn handle(
         Action::Ping => Json(json!({"result": "pong"})).into_response(),
         Action::Live => Json(json!({"status": "ok"})).into_response(),
         Action::Ready => {
-            let ready = snapshot.engine.ping().await;
+            let ready = database_answers(&snapshot.engine).await;
             let status = if ready { "ok" } else { "error" };
             let code = if ready {
                 StatusCode::OK
@@ -157,7 +167,7 @@ async fn handle(
                 .into_response()
         }
         Action::Health => {
-            let ready = snapshot.engine.ping().await;
+            let ready = database_answers(&snapshot.engine).await;
             let status = if ready { "ok" } else { "error" };
             let code = if ready {
                 StatusCode::OK
