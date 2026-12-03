@@ -1,257 +1,30 @@
-//! Native Microsoft SQL Server (`sys.*`) catalog introspection into a contract 1.1 [`SchemaGraph`].
+//! Schema discovery from the `sys` catalog views.
 
-use crate::{MssqlClient, tiberius_err};
+pub(crate) mod queries;
+pub(crate) mod types;
+
+use crate::{
+    connection::MssqlClient,
+    discover::{
+        queries::{
+            CHECKS_SQL, COLUMNS_SQL, FOREIGN_KEYS_SQL, INDEXES_SQL, OBJECTS_SQL,
+            SYSTEM_SCHEMAS_FILTER, TRIGGERS_SQL, col_bool, col_i16, col_i32, col_opt_str, col_str,
+            col_u8,
+        },
+        types::{map_sql_type, mssql_capabilities},
+    },
+    error::{invalid, tiberius_err},
+};
 use axion_db::{
     contract::{
-        Capabilities, Column, ColumnReference, Constraint, FieldBehavior, LogicalType,
-        Relationship, Resource, ResourceId, SchemaGraph, Trigger,
+        Column, ColumnReference, Constraint, FieldBehavior, Relationship, Resource, ResourceId,
+        SchemaGraph, Trigger,
     },
     engine::EngineError,
+    sql::hash_prefix,
 };
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use tiberius::{Query, Row};
-
-/// Quote a SQL Server identifier using bracket escaping (`]` -> `]]`).
-pub(crate) fn quote_ident(name: &str) -> String {
-    format!("[{}]", name.replace(']', "]]"))
-}
-
-/// Qualify `[schema].[object]`.
-pub(crate) fn qualified(schema: &str, name: &str) -> String {
-    format!("{}.{}", quote_ident(schema), quote_ident(name))
-}
-
-fn invalid(message: impl Into<String>) -> EngineError {
-    EngineError::Invalid(message.into())
-}
-
-fn hash_prefix(input: &str, length: usize) -> String {
-    format!("{:x}", Sha256::digest(input.as_bytes()))[..length].to_owned()
-}
-
-fn names(values: &[&str]) -> Vec<String> {
-    values.iter().map(|&v| v.to_owned()).collect()
-}
-
-pub(crate) fn mssql_capabilities() -> Capabilities {
-    Capabilities {
-        operations: names(&["read", "create", "update", "delete"]),
-        filter_operators: names(&[
-            "eq", "ne", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in", "notin", "isnull",
-        ]),
-        relationships: names(&["foreign_key", "edge"]),
-        transactions: true,
-        native_queries: true,
-        sorting: true,
-        projection: true,
-        expansion: true,
-        unset_fields: false,
-        keyset_types: names(&["integer", "string", "uuid", "decimal", "date"]),
-    }
-}
-
-/// Map a SQL Server base type name and catalog metadata to a contract 1.1 [`LogicalType`].
-pub(crate) fn map_sql_type(
-    type_name: &str,
-    nullable: bool,
-    max_length: i16,
-    precision: u8,
-    scale: u8,
-) -> LogicalType {
-    let lower = type_name.to_ascii_lowercase();
-    let kind = match lower.as_str() {
-        "bit" => "boolean",
-        "tinyint" | "smallint" | "int" | "bigint" => "integer",
-        "real" | "float" => "number",
-        "decimal" | "numeric" | "money" | "smallmoney" => "decimal",
-        "char" | "nchar" | "varchar" | "nvarchar" | "text" | "ntext" | "xml" | "sysname" => {
-            "string"
-        }
-        "uniqueidentifier" => "uuid",
-        "date" => "date",
-        "time" => "time",
-        "datetime" | "datetime2" | "smalldatetime" | "datetimeoffset" => "datetime",
-        "binary" | "varbinary" | "image" | "timestamp" | "rowversion" => "binary",
-        _ => "unknown",
-    };
-
-    let char_max = match lower.as_str() {
-        "nchar" | "nvarchar" if max_length > 0 => Some((max_length as u64) / 2),
-        "char" | "varchar" if max_length > 0 => Some(max_length as u64),
-        _ => None,
-    };
-
-    let (prec, sc) = if kind == "decimal" {
-        (Some(i32::from(precision)), Some(i32::from(scale)))
-    } else {
-        (None, None)
-    };
-
-    LogicalType {
-        kind: kind.into(),
-        nullable,
-        max_length: char_max,
-        precision: prec,
-        scale: sc,
-        bits: match lower.as_str() {
-            "tinyint" => Some(8),
-            "smallint" => Some(16),
-            "int" => Some(32),
-            "bigint" => Some(64),
-            _ => None,
-        },
-        native: Some(lower),
-        ..LogicalType::default()
-    }
-}
-
-fn col_str(row: &Row, idx: usize) -> Result<String, EngineError> {
-    row.try_get::<&str, _>(idx)
-        .map_err(tiberius_err)?
-        .map(str::to_owned)
-        .ok_or_else(|| EngineError::InvalidRecord(format!("Unexpected NULL at column {idx}")))
-}
-
-fn col_opt_str(row: &Row, idx: usize) -> Result<Option<String>, EngineError> {
-    Ok(row
-        .try_get::<&str, _>(idx)
-        .map_err(tiberius_err)?
-        .map(str::to_owned))
-}
-
-fn col_bool(row: &Row, idx: usize) -> Result<bool, EngineError> {
-    Ok(row
-        .try_get::<bool, _>(idx)
-        .map_err(tiberius_err)?
-        .unwrap_or(false))
-}
-
-fn col_i32(row: &Row, idx: usize) -> Result<i32, EngineError> {
-    row.try_get::<i32, _>(idx)
-        .map_err(tiberius_err)?
-        .ok_or_else(|| EngineError::InvalidRecord(format!("Unexpected NULL i32 at column {idx}")))
-}
-
-fn col_i16(row: &Row, idx: usize) -> Result<i16, EngineError> {
-    Ok(row
-        .try_get::<i16, _>(idx)
-        .map_err(tiberius_err)?
-        .unwrap_or(0))
-}
-
-fn col_u8(row: &Row, idx: usize) -> Result<u8, EngineError> {
-    Ok(row
-        .try_get::<u8, _>(idx)
-        .map_err(tiberius_err)?
-        .unwrap_or(0))
-}
-
-const SYSTEM_SCHEMAS_FILTER: &str = "\
-    s.name NOT IN ('sys', 'INFORMATION_SCHEMA', 'guest') \
-    AND s.name NOT LIKE 'db_%'";
-
-const OBJECTS_SQL: &str = r#"
-    SELECT s.name AS schema_name, o.name AS object_name, o.type AS object_type, o.object_id
-    FROM sys.objects o
-    JOIN sys.schemas s ON s.schema_id = o.schema_id
-    WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0
-    ORDER BY s.name, o.name
-"#;
-
-const COLUMNS_SQL: &str = r#"
-    SELECT
-        c.object_id,
-        c.name AS col_name,
-        t.name AS type_name,
-        c.is_nullable,
-        c.is_identity,
-        c.is_computed,
-        c.max_length,
-        c.precision,
-        c.scale,
-        dc.definition AS default_expr,
-        cc.definition AS computed_expr
-    FROM sys.columns c
-    JOIN sys.objects o ON o.object_id = c.object_id
-    JOIN sys.types t ON t.user_type_id = c.user_type_id
-    LEFT JOIN sys.default_constraints dc ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id
-    LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
-    WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0
-    ORDER BY c.object_id, c.column_id
-"#;
-
-const INDEXES_SQL: &str = r#"
-    SELECT
-        i.object_id,
-        i.name AS index_name,
-        i.is_primary_key,
-        i.is_unique,
-        c.name AS col_name,
-        ic.key_ordinal
-    FROM sys.indexes i
-    JOIN sys.objects o ON o.object_id = i.object_id
-    JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-    JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-    WHERE o.type IN ('U', 'V')
-      AND o.is_ms_shipped = 0
-      AND (i.is_primary_key = 1 OR i.is_unique = 1)
-      AND ic.is_included_column = 0
-    ORDER BY i.object_id, i.index_id, ic.key_ordinal
-"#;
-
-const FOREIGN_KEYS_SQL: &str = r#"
-    SELECT
-        fk.name AS fk_name,
-        ps.name AS parent_schema,
-        po.name AS parent_table,
-        pc.name AS parent_col,
-        rs.name AS ref_schema,
-        ro.name AS ref_table,
-        rc.name AS ref_col,
-        fk.delete_referential_action_desc,
-        fk.update_referential_action_desc,
-        fkc.constraint_column_id
-    FROM sys.foreign_keys fk
-    JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
-    JOIN sys.objects po ON po.object_id = fk.parent_object_id
-    JOIN sys.schemas ps ON ps.schema_id = po.schema_id
-    JOIN sys.columns pc ON pc.object_id = po.object_id AND pc.column_id = fkc.parent_column_id
-    JOIN sys.objects ro ON ro.object_id = fk.referenced_object_id
-    JOIN sys.schemas rs ON rs.schema_id = ro.schema_id
-    JOIN sys.columns rc ON rc.object_id = ro.object_id AND rc.column_id = fkc.referenced_column_id
-    ORDER BY ps.name, po.name, fk.name, fkc.constraint_column_id
-"#;
-
-const CHECKS_SQL: &str = r#"
-    SELECT cc.parent_object_id, cc.name, cc.definition
-    FROM sys.check_constraints cc
-    JOIN sys.objects o ON o.object_id = cc.parent_object_id
-    WHERE o.is_ms_shipped = 0
-    ORDER BY cc.parent_object_id, cc.name
-"#;
-
-const TRIGGERS_SQL: &str = r#"
-    SELECT s.name AS schema_name, o.name AS table_name, tr.name AS trigger_name, tr.is_disabled,
-           CASE WHEN tr.is_instead_of_trigger = 1 THEN N'INSTEAD OF' ELSE N'AFTER' END AS timing,
-           (SELECT STRING_AGG(te.type_desc, N' OR ') WITHIN GROUP (ORDER BY te.type)
-              FROM sys.trigger_events te WHERE te.object_id = tr.object_id) AS events
-    FROM sys.triggers tr
-    JOIN sys.objects o ON o.object_id = tr.parent_id
-    JOIN sys.schemas s ON s.schema_id = o.schema_id
-    WHERE tr.parent_class = 1 AND o.is_ms_shipped = 0
-    ORDER BY s.name, o.name, tr.name
-"#;
-
-fn fk_action(desc: &str) -> Option<String> {
-    match desc {
-        "NO_ACTION" => None,
-        "CASCADE" => Some("CASCADE".into()),
-        "SET_NULL" => Some("SET NULL".into()),
-        "SET_DEFAULT" => Some("SET DEFAULT".into()),
-        other => Some(other.to_owned()),
-    }
-}
+use tiberius::Query;
 
 /// Introspect the live SQL Server database into a contract 1.1 [`SchemaGraph`].
 pub(crate) async fn discover(
@@ -662,47 +435,12 @@ pub(crate) async fn discover(
     Ok(graph)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quotes_mssql_identifiers_and_escapes_brackets() {
-        assert_eq!(quote_ident("users"), "[users]");
-        assert_eq!(quote_ident("a]b"), "[a]]b]");
-        assert_eq!(qualified("dbo", "order]items"), "[dbo].[order]]items]");
-    }
-
-    #[test]
-    fn maps_sql_server_types_to_logical_types() {
-        assert_eq!(map_sql_type("bit", false, 1, 0, 0).kind, "boolean");
-        assert_eq!(map_sql_type("int", false, 4, 10, 0).kind, "integer");
-        assert_eq!(map_sql_type("bigint", false, 8, 19, 0).kind, "integer");
-        assert_eq!(map_sql_type("float", true, 8, 53, 0).kind, "number");
-
-        let dec = map_sql_type("decimal", false, 9, 18, 4);
-        assert_eq!(dec.kind, "decimal");
-        assert_eq!(dec.precision, Some(18));
-        assert_eq!(dec.scale, Some(4));
-
-        let nv = map_sql_type("nvarchar", true, 200, 0, 0);
-        assert_eq!(nv.kind, "string");
-        assert_eq!(nv.max_length, Some(100));
-
-        let nv_max = map_sql_type("nvarchar", true, -1, 0, 0);
-        assert_eq!(nv_max.max_length, None);
-
-        assert_eq!(
-            map_sql_type("uniqueidentifier", false, 16, 0, 0).kind,
-            "uuid"
-        );
-        assert_eq!(map_sql_type("date", false, 3, 0, 0).kind, "date");
-        assert_eq!(map_sql_type("time", false, 5, 0, 0).kind, "time");
-        assert_eq!(map_sql_type("datetime2", false, 8, 0, 0).kind, "datetime");
-        assert_eq!(
-            map_sql_type("datetimeoffset", false, 10, 0, 0).kind,
-            "datetime"
-        );
-        assert_eq!(map_sql_type("varbinary", true, 64, 0, 0).kind, "binary");
+fn fk_action(desc: &str) -> Option<String> {
+    match desc {
+        "NO_ACTION" => None,
+        "CASCADE" => Some("CASCADE".into()),
+        "SET_NULL" => Some("SET NULL".into()),
+        "SET_DEFAULT" => Some("SET DEFAULT".into()),
+        other => Some(other.to_owned()),
     }
 }
