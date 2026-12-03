@@ -297,7 +297,7 @@ impl SchemaGraph {
             let sql_width = width(columns.iter().map(|c| c.sql_type.as_str()), 24);
             let types: Vec<String> = columns
                 .iter()
-                .map(|c| language.column_type_name(c))
+                .map(|c| short_union(language.column_type_name(c)))
                 .collect();
             let type_width = width(types.iter().map(String::as_str), 28);
             for (col, ty) in columns.iter().zip(&types) {
@@ -322,9 +322,19 @@ impl SchemaGraph {
     pub fn display_resource_list_as(&self, schemas: &[&str], language: Language) {
         let names = (language != Language::Rust).then(|| TypeNames::for_graph(self));
         let resources = self.sorted_resources(schemas);
-        let name_width = width(resources.iter().map(|r| r.name.as_str()), 32);
+        let name_width = width(resources.iter().map(|r| r.name.as_str()), 40);
+        let rows: Vec<Option<&str>> = resources
+            .iter()
+            .map(|r| {
+                names
+                    .as_ref()
+                    .and_then(|names| names.resource(&r.resource_id(&self.source)))
+                    .map(|names| names.row.as_str())
+            })
+            .collect();
+        let row_width = width(rows.iter().flatten().copied(), 48);
         let mut schema = "";
-        for resource in resources {
+        for (resource, row) in resources.into_iter().zip(rows) {
             if resource.schema != schema {
                 schema = &resource.schema;
                 println!("  {}", schema.paint(styles::schema().bold()));
@@ -358,7 +368,12 @@ impl SchemaGraph {
                 "    {} {}{}  {}{refs}",
                 padded(&resource.name, name_width, styles::name()),
                 padded(kind(resource), 5, styles::kind()),
-                self.row_name(names.as_ref(), resource),
+                row.map(|row| format!(
+                    " {} {}",
+                    "→".paint(styles::kind()),
+                    padded(row, row_width, styles::generated())
+                ))
+                .unwrap_or_default(),
                 details.join(" · ").paint(styles::note()),
             );
         }
@@ -443,14 +458,20 @@ impl SchemaGraph {
             .map(|t| format!("{}.{}", t.schema, t.resource))
             .collect();
         let target_width = width(targets.iter().map(String::as_str), 40);
-        for trigger in triggers {
-            let function = self
-                .routines
-                .iter()
-                .find(|r| r.native_id == Some(trigger.routine_id))
-                .map_or(trigger.name.as_str(), |r| r.name.as_str());
+        // A trigger runs its routine where it has one (PostgreSQL), else its own body.
+        let functions: Vec<&str> = triggers
+            .iter()
+            .map(|trigger| {
+                self.routines
+                    .iter()
+                    .find(|r| r.native_id == Some(trigger.routine_id))
+                    .map_or(trigger.name.as_str(), |r| r.name.as_str())
+            })
+            .collect();
+        let function_width = width(functions.iter().copied(), 40);
+        for (trigger, function) in triggers.into_iter().zip(functions) {
             let target = format!("{}.{}", trigger.schema, trigger.resource);
-            let disabled = if trigger.enabled == "D" {
+            let disabled = if matches!(trigger.enabled.as_str(), "D" | "disabled") {
                 format!("  {}", "disabled".paint(styles::note()))
             } else {
                 String::new()
@@ -459,7 +480,7 @@ impl SchemaGraph {
                 "  {}  {} {}  {}{disabled}",
                 padded(&target, target_width, styles::name()),
                 "←".paint(styles::kind()),
-                function.paint(styles::routine()),
+                padded(function, function_width, styles::routine()),
                 timing(&trigger.native).paint(styles::note())
             );
         }
@@ -523,7 +544,7 @@ fn is_input(p: &RoutineParameter) -> bool {
 }
 
 fn parameter(p: &RoutineParameter, language: Language) -> (String, String) {
-    let mut ty = language.type_name(&p.logical_type, Some(&p.r#type), None);
+    let mut ty = short_union(language.type_name(&p.logical_type, Some(&p.r#type), None));
     if p.has_default {
         ty.push_str(" = …");
     }
@@ -559,8 +580,28 @@ pub fn routine_result(routine: &Routine, language: Language) -> String {
             "void"
         }
         .to_owned(),
-        Some(sql) => language.type_name(&routine.result_type, Some(sql), None),
+        Some(sql) => short_union(language.type_name(&routine.result_type, Some(sql), None)),
     }
+}
+
+/// A TypeScript union of more than three literals, shortened for the report:
+/// `"a" | "b" | … +9 | null`. The enums block lists every value.
+fn short_union(ty: String) -> String {
+    const SHOWN: usize = 2;
+    let parts: Vec<&str> = ty.split(" | ").collect();
+    let (literals, rest): (Vec<&str>, Vec<&str>) =
+        parts.into_iter().partition(|p| p.starts_with('"'));
+    if literals.len() <= SHOWN + 1 {
+        return ty;
+    }
+    let more = format!("… +{}", literals.len() - SHOWN);
+    literals[..SHOWN]
+        .iter()
+        .copied()
+        .chain(std::iter::once(more.as_str()))
+        .chain(rest)
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// `BEFORE UPDATE` from `CREATE TRIGGER name BEFORE UPDATE ON table ...`.
@@ -574,5 +615,19 @@ fn timing(native: &str) -> String {
     match (start, end) {
         (Some(start), Some(end)) if start < end => native[start..end].to_owned(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_union;
+
+    #[test]
+    fn long_unions_are_shortened_for_the_report() {
+        let long = r#""a" | "b" | "c" | "d" | "e" | null"#.to_owned();
+        assert_eq!(short_union(long), r#""a" | "b" | … +3 | null"#);
+        let three = r#""a" | "b" | "c""#.to_owned();
+        assert_eq!(short_union(three.clone()), three);
+        assert_eq!(short_union("string | null".to_owned()), "string | null");
     }
 }

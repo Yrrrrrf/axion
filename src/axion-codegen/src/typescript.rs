@@ -3,6 +3,7 @@
 use crate::CodegenError;
 use axion_db::{
     contract::{CONTRACT_VERSION, Column, LogicalType, Resource, ResourceId, Routine, SchemaGraph},
+    naming::TypeNames,
     typescript_scalar,
     validation::column_type,
 };
@@ -11,15 +12,6 @@ use std::{
     collections::{BTreeMap, HashSet},
     fmt::Write,
 };
-
-const RESERVED_SYMBOLS: &[&str] = &[
-    "AxionJson",
-    "AxionResourceId",
-    "AxionNamedIdentity",
-    "AxionRecordRef",
-    "AxionIdentityValue",
-    "AxionSchema",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenderMode {
@@ -46,72 +38,6 @@ impl HelperUsage {
     }
 }
 
-pub(crate) struct SymbolAllocator {
-    used: HashSet<String>,
-}
-
-impl SymbolAllocator {
-    pub(crate) fn new() -> Self {
-        let mut used = HashSet::new();
-        for &sym in RESERVED_SYMBOLS {
-            used.insert(sym.to_owned());
-        }
-        Self { used }
-    }
-
-    /// Allocate a base prefix such that every `<prefix><suffix>` is unique.
-    /// When a collision occurs, a deterministic 8-hex-char FNV-1a/stable hash
-    /// derived from `canonical_key` is appended (with numeric fallback if ever needed).
-    pub(crate) fn allocate_group(
-        &mut self,
-        base: &str,
-        suffixes: &[&str],
-        canonical_key: &str,
-    ) -> String {
-        if self.group_available(base, suffixes) {
-            self.reserve_group(base, suffixes);
-            return base.to_owned();
-        }
-        let tag = stable_hex_tag(canonical_key);
-        let hashed = format!("{base}_{tag}");
-        if self.group_available(&hashed, suffixes) {
-            self.reserve_group(&hashed, suffixes);
-            return hashed;
-        }
-        let mut counter = 2usize;
-        loop {
-            let candidate = format!("{hashed}_{counter}");
-            if self.group_available(&candidate, suffixes) {
-                self.reserve_group(&candidate, suffixes);
-                return candidate;
-            }
-            counter += 1;
-        }
-    }
-
-    fn group_available(&self, base: &str, suffixes: &[&str]) -> bool {
-        suffixes
-            .iter()
-            .all(|suffix| !self.used.contains(&format!("{base}{suffix}")))
-    }
-
-    fn reserve_group(&mut self, base: &str, suffixes: &[&str]) {
-        for suffix in suffixes {
-            self.used.insert(format!("{base}{suffix}"));
-        }
-    }
-}
-
-/// Deterministic 64-bit FNV-1a hash truncated to 8 lowercase hex characters.
-fn stable_hex_tag(input: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in input.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{:08x}", (hash >> 32) as u32 ^ (hash as u32))
-}
-
 pub(crate) struct EmittedRoutine {
     pub(crate) schema: String,
     pub(crate) name: String,
@@ -131,7 +57,8 @@ pub(crate) struct EmittedResource {
 
 pub(crate) fn emit(graph: &SchemaGraph, client: bool) -> Result<String, CodegenError> {
     let mut helpers = HelperUsage::default();
-    let mut allocator = SymbolAllocator::new();
+    // Names come from the contract the startup report also prints.
+    let names = TypeNames::for_graph(graph);
     let mut body = String::new();
 
     // Sort readable resources deterministically by complete ResourceId.
@@ -156,29 +83,13 @@ pub(crate) fn emit(graph: &SchemaGraph, client: bool) -> Result<String, CodegenE
         let has_identity = !resource.identity_spec.components.is_empty();
         let has_update = supports_op(graph, resource, "update") && has_identity;
 
-        let mut suffixes = vec!["Row"];
-        if has_create {
-            suffixes.push("Create");
-        }
-        if has_update {
-            suffixes.push("Update");
-        }
-        if has_identity {
-            suffixes.push("Identity");
-        }
-
-        let base_raw = format!(
-            "{}{}",
-            pascal_segment(&id.namespace),
-            pascal_segment(&id.name)
-        );
-        let base_sanitized = ensure_valid_ident_start(&base_raw);
-        let prefix = allocator.allocate_group(&base_sanitized, &suffixes, &id.key());
-
-        let row_name = format!("{prefix}Row");
-        let create_name = has_create.then(|| format!("{prefix}Create"));
-        let update_name = has_update.then(|| format!("{prefix}Update"));
-        let identity_name = has_identity.then(|| format!("{prefix}Identity"));
+        let Some(declared) = names.resource(&id) else {
+            continue;
+        };
+        let row_name = declared.row.clone();
+        let create_name = has_create.then(|| declared.create.clone());
+        let update_name = has_update.then(|| declared.update.clone());
+        let identity_name = has_identity.then(|| declared.identity.clone());
 
         write_resource_row(&mut body, &row_name, resource, &mut helpers);
         if let Some(ref name) = create_name {
@@ -247,20 +158,22 @@ pub(crate) fn emit(graph: &SchemaGraph, client: bool) -> Result<String, CodegenE
                 });
             }
 
-            let base_raw = format!(
-                "{}{}{}_{}",
-                pascal_segment(&routine.schema),
-                pascal_segment(&routine.object_type),
-                pascal_segment(&routine.name),
-                sanitize_ident_tail(&routine.signature_id),
-            );
-            let base_sanitized = ensure_valid_ident_start(&base_raw);
-            let canonical_key = format!(
-                "{}:{}:{}:{}",
-                routine.schema, routine.object_type, routine.name, routine.signature_id
-            );
-            let prefix =
-                allocator.allocate_group(&base_sanitized, &["Args", "Result"], &canonical_key);
+            let Some(declared) = names.routines().iter().find(|n| {
+                (&n.schema, &n.object_type, &n.name, &n.signature_id)
+                    == (
+                        &routine.schema,
+                        &routine.object_type,
+                        &routine.name,
+                        &routine.signature_id,
+                    )
+            }) else {
+                continue;
+            };
+            let prefix = declared
+                .args
+                .strip_suffix("Args")
+                .unwrap_or(&declared.args)
+                .to_owned();
 
             write_routine(&mut body, &prefix, routine, &mut helpers);
             emitted_routines.push(EmittedRoutine {
@@ -763,46 +676,4 @@ fn write_doc_comment(out: &mut String, comment: Option<&str>, indent: &str) {
     }
     let safe = trimmed.replace("*/", "*\\/");
     let _ = writeln!(out, "{indent}/** {safe} */");
-}
-
-pub(crate) fn pascal_segment(raw: &str) -> String {
-    let mut out = String::new();
-    let mut capitalize_next = true;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            if capitalize_next {
-                out.push(ch.to_ascii_uppercase());
-                capitalize_next = false;
-            } else {
-                out.push(ch);
-            }
-        } else {
-            capitalize_next = true;
-        }
-    }
-    out
-}
-
-fn sanitize_ident_tail(raw: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-        }
-    }
-    if out.is_empty() {
-        stable_hex_tag(raw)
-    } else {
-        out
-    }
-}
-
-pub(crate) fn ensure_valid_ident_start(ident: &str) -> String {
-    if ident.is_empty() {
-        "Item".to_owned()
-    } else if ident.as_bytes()[0].is_ascii_digit() {
-        format!("_{ident}")
-    } else {
-        ident.to_owned()
-    }
 }

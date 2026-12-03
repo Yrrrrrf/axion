@@ -536,7 +536,7 @@ fn end_to_end_sqlite_serve_export_generate_and_check() {
     assert_eq!(generated.status.code(), Some(0));
 
     let dts = fs::read_to_string(&dts_path).unwrap();
-    assert!(dts.contains("export interface MainItemsRow {"));
+    assert!(dts.contains("export interface MainItems {"));
     // Because `read_only = true`, Create and Update must NOT be emitted
     assert!(!dts.contains("MainItemsCreate"));
     assert!(!dts.contains("MainItemsUpdate"));
@@ -742,6 +742,84 @@ fn committed_setting_artifacts_are_current() {
             Some(0),
             "run `just gen`: {}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Every type the startup report names for a language is one that language's generator declares.
+#[cfg(all(feature = "sqlite", feature = "remote"))]
+#[test]
+fn route_tree_names_the_generated_types() {
+    use axion::{
+        Language,
+        api::{GeneratedApi, GeneratedOptions},
+        driver::Driver,
+        engine::Engine,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tree, graph) = rt.block_on(async {
+        let adapter = axion::drivers::sqlite::SqliteDriver::default()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            // Its row name is the create type `items` reserves.
+            "CREATE TABLE items_create (id INTEGER PRIMARY KEY)",
+            "CREATE VIEW item_names AS SELECT name FROM items",
+        ] {
+            adapter.exec_raw(sql, json!([])).await.unwrap();
+        }
+        let engine = Engine::discover(adapter, vec![], "default").await.unwrap();
+        let api = GeneratedApi::with_options(engine.clone(), GeneratedOptions::default()).unwrap();
+        let tree = |language| {
+            let mut out = Vec::new();
+            api.write_routes_as(&mut out, language).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        (
+            [tree(Language::CSharp), tree(Language::TypeScript)],
+            engine.graph().clone(),
+        )
+    });
+    let graph = serde_json::to_string(&graph).unwrap();
+    let csharp = generate_from_json(&graph, Target::CSharp).unwrap();
+    let typescript = generate_from_json(&graph, Target::TypeScript).unwrap();
+
+    // The word after a success status: `200 MainItems[]`.
+    let named = |tree: &str| -> Vec<String> {
+        let words: Vec<&str> = tree.split_whitespace().collect();
+        words
+            .windows(2)
+            .filter(|w| matches!(w[0], "200" | "201"))
+            .map(|w| w[1].trim_end_matches("[]").to_owned())
+            .filter(|w| w.starts_with(char::is_uppercase))
+            .collect()
+    };
+    let [cs_tree, ts_tree] = &tree;
+    assert!(!cs_tree.contains('\u{1b}'), "piped output is plain");
+    let names = named(cs_tree);
+    assert!(names.contains(&"MainItems".to_owned()), "{cs_tree}");
+    assert!(names.contains(&"MainItemNames".to_owned()), "{cs_tree}");
+    assert!(
+        names.iter().any(|n| n.starts_with("MainItemsCreate_")),
+        "{cs_tree}"
+    );
+    assert_eq!(names, named(ts_tree));
+    for name in &names {
+        assert!(
+            csharp
+                .lines()
+                .any(|l| l == format!("public sealed record {name}")),
+            "C# declares no `{name}`:\n{csharp}"
+        );
+        assert!(
+            typescript.contains(&format!("export interface {name} {{")),
+            "TypeScript declares no `{name}`:\n{typescript}"
         );
     }
 }

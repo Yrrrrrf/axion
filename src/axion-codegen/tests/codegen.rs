@@ -70,7 +70,7 @@ fn programmatic_and_snapshot_wire_inputs_produce_identical_output() {
     assert_eq!(direct, from_json);
     assert!(direct.contains("// Contract version: 1.1\n"));
     assert!(direct.contains(&format!("// Graph revision: {}\n", graph.revision())));
-    assert!(direct.contains("export interface BillingInvoiceRow {"));
+    assert!(direct.contains("export interface BillingInvoice {"));
     assert!(direct.contains("export interface BillingInvoiceCreate {"));
     assert!(direct.contains("export interface BillingInvoiceUpdate {"));
     assert!(direct.contains("export interface BillingInvoiceIdentity {"));
@@ -220,7 +220,7 @@ fn lifecycle_model_covers_views_optional_reads_zero_field_mutations_and_composit
     let ts = generate(&graph, Target::TypeScript).unwrap();
 
     // View has Row only, with optional nullable field (no `| undefined`)
-    assert!(ts.contains("export interface AppSummaryRow {"));
+    assert!(ts.contains("export interface AppSummary {"));
     assert!(ts.contains("\"optional_note\"?: string | null;"));
     assert!(!ts.contains("AppSummaryCreate"));
     assert!(!ts.contains("AppSummaryUpdate"));
@@ -454,9 +454,7 @@ fn recursive_wire_types_and_routines_and_collisions_are_deterministic() {
     ));
     assert!(ts1.contains("export type AxionIdentityValue ="));
     assert!(ts1.contains("\"line\\u2028sep\""));
-    assert!(
-        ts1.contains("\"_99ns123itemsRow\"") || ts1.contains("export interface _99ns123itemsRow")
-    );
+    assert!(ts1.contains("\"_99ns123items\"") || ts1.contains("export interface _99ns123items"));
     assert!(ts1.contains("export interface PublicFunctionCalc_int4Args {"));
     assert!(ts1.contains("export type PublicFunctionCalc_int4Result = string;"));
     assert!(ts1.contains("export type PublicProcedureNotify_void0Args = Record<string, never>;"));
@@ -494,7 +492,7 @@ import type {
   AxionSchema,
   BillingInvoiceCreate,
   BillingInvoiceIdentity,
-  BillingInvoiceRow,
+  BillingInvoice,
   BillingInvoiceUpdate,
 } from "./axion";
 
@@ -508,7 +506,7 @@ const patchNull: BillingInvoiceUpdate = { note: null };
 const id: BillingInvoiceIdentity = { id: 42 };
 const idStr: BillingInvoiceIdentity = { id: "9007199254740993" };
 
-export function displayAmount(invoice: BillingInvoiceRow): string {
+export function displayAmount(invoice: BillingInvoice): string {
   const _same: InvoiceRowViaRegistry = invoice;
   void _same;
   void draft;
@@ -574,7 +572,7 @@ fn typescript_client_binds_supported_operations_and_passes_strict_tsc() {
     let graph = billing_invoice_graph();
     let client = generate(&graph, Target::TypeScriptClient).unwrap();
     assert!(client.contains("export function createAxionClient"));
-    assert!(client.contains(r#"axionList<BillingInvoiceRow>(http, "/billing/invoice")"#));
+    assert!(client.contains(r#"axionList<BillingInvoice>(http, "/billing/invoice")"#));
 
     if Command::new("tsc").arg("--version").output().is_err() {
         return;
@@ -634,15 +632,15 @@ fn csharp_rows_writes_and_client_follow_the_graph() {
     let out = axion_codegen::generate_from_json(&graph.to_string(), axion_codegen::Target::CSharp)
         .unwrap();
     for expected in [
-        "public sealed record DboItemsRow",
+        "public sealed record DboItems",
         "public required long Id { get; init; }",
         "public string? Note { get; init; }",
         "public required string Name { init => Set(\"name\", value); }",
         "public string? Note { init => Set(\"note\", value); }",
         "public DboSchema Dbo => new(http);",
-        "public Task<DboItemsRow> GetAsync(long id,",
+        "public Task<DboItems> GetAsync(long id,",
         "public Task DeleteAsync(long id,",
-        "[JsonSerializable(typeof(List<DboItemsRow>))]",
+        "[JsonSerializable(typeof(List<DboItems>))]",
     ] {
         assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
     }

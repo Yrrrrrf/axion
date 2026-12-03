@@ -225,7 +225,10 @@ const CHECKS_SQL: &str = r#"
 "#;
 
 const TRIGGERS_SQL: &str = r#"
-    SELECT s.name AS schema_name, o.name AS table_name, tr.name AS trigger_name, tr.is_disabled
+    SELECT s.name AS schema_name, o.name AS table_name, tr.name AS trigger_name, tr.is_disabled,
+           CASE WHEN tr.is_instead_of_trigger = 1 THEN N'INSTEAD OF' ELSE N'AFTER' END AS timing,
+           (SELECT STRING_AGG(te.type_desc, N' OR ') WITHIN GROUP (ORDER BY te.type)
+              FROM sys.trigger_events te WHERE te.object_id = tr.object_id) AS events
     FROM sys.triggers tr
     JOIN sys.objects o ON o.object_id = tr.parent_id
     JOIN sys.schemas s ON s.schema_id = o.schema_id
@@ -607,12 +610,19 @@ pub(crate) async fn discover(
         let resource = col_str(row, 1)?;
         let name = col_str(row, 2)?;
         let disabled = col_bool(row, 3)?;
+        // Shaped like PostgreSQL's definition, so both read the same.
+        let timing = col_str(row, 4)?;
+        let events: Option<&str> = row.get(5);
+        let native = format!(
+            "CREATE TRIGGER {name} {timing} {} ON {schema}.{resource}",
+            events.unwrap_or_default()
+        );
         triggers.push(Trigger {
+            native,
             schema,
             resource,
             name,
             routine_id: 0,
-            native: "trigger".into(),
             enabled: if disabled {
                 "disabled".into()
             } else {

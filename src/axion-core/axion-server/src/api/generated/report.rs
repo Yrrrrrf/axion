@@ -127,7 +127,7 @@ impl GeneratedApi {
                 .chain(schema.routines.iter().map(|f| f.name.len()))
                 .max()
                 .unwrap_or_default()
-                .min(32);
+                .min(40);
             let key_width = schema
                 .resources
                 .iter()

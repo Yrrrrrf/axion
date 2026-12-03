@@ -10,13 +10,13 @@ use crate::{
     CodegenError,
     client::segment,
     typescript::{
-        SymbolAllocator, effective_column_type, ensure_valid_ident_start, is_identity_column,
-        pascal_segment, supports_op, ts_string_literal as quote,
+        effective_column_type, is_identity_column, supports_op, ts_string_literal as quote,
     },
 };
 use axion_db::{
     contract::{Column, LogicalType, Resource, ResourceId, SchemaGraph},
     csharp_type,
+    naming::{TypeNames, identifier as ensure_valid_ident_start, pascal_segment},
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -260,10 +260,8 @@ struct Names<'a> {
 }
 
 pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
-    let mut allocator = SymbolAllocator::new();
-    for reserved in ["AxionClient", "AxionJsonContext", "AxionWrite", "AxionHttp"] {
-        allocator.allocate_group(reserved, &[""], reserved);
-    }
+    // Names come from the contract the startup report also prints.
+    let names = TypeNames::for_graph(graph);
     let mut resources: Vec<(ResourceId, &Resource)> = graph
         .resources
         .iter()
@@ -275,19 +273,15 @@ pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
     let mut body = String::new();
     let mut entries = Vec::with_capacity(resources.len());
     for (id, resource) in resources {
-        let base = ensure_valid_ident_start(&format!(
-            "{}{}",
-            pascal_segment(&id.namespace),
-            pascal_segment(&id.name)
-        ));
-        let prefix =
-            allocator.allocate_group(&base, &["Row", "Create", "Update", "Resource"], &id.key());
-        let row = format!("{prefix}Row");
-        let class = format!("{prefix}Resource");
+        let Some(declared) = names.resource(&id) else {
+            continue;
+        };
+        let row = declared.row.clone();
+        let class = declared.client.clone();
         let keys = &resource.identity_spec.components;
-        let create = supports_op(graph, resource, "create").then(|| format!("{prefix}Create"));
+        let create = supports_op(graph, resource, "create").then(|| declared.create.clone());
         let update = (supports_op(graph, resource, "update") && !keys.is_empty())
-            .then(|| format!("{prefix}Update"));
+            .then(|| declared.update.clone());
 
         write_row(&mut body, &row, resource);
         if let Some(name) = &create {
@@ -327,9 +321,10 @@ pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
     let mut root = String::new();
     let mut root_members: HashSet<String> = members();
     for (namespace, list) in &namespaces {
-        let base = ensure_valid_ident_start(&pascal_segment(namespace));
-        let prefix = allocator.allocate_group(&base, &["Schema"], namespace);
-        let class = format!("{prefix}Schema");
+        let class = names.namespace(namespace).map_or_else(
+            || format!("{}Schema", pascal_segment(namespace)),
+            str::to_owned,
+        );
         let _ = writeln!(body, "public sealed class {class}(HttpClient http)\n{{");
         let mut used = members();
         for entry in list {
