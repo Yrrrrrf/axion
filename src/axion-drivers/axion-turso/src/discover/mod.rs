@@ -1,15 +1,35 @@
+//! Schema discovery: databases, tables, constraints and foreign keys.
+
+pub(crate) mod queries;
+pub(crate) mod types;
+
+use crate::{
+    discover::{
+        queries::{
+            as_i64, as_opt_string, as_string, col_idx, list_databases, load_custom_types,
+            table_columns_pragma, target_primary_keys,
+        },
+        types::{capabilities, declared, enrich_vector_type},
+    },
+    error::bad,
+    query::read::collect_rows,
+};
 use axion_db::{
     contract::{
-        Capabilities, Column, ColumnReference, Constraint, FieldBehavior, LogicalType,
-        Relationship, Resource, ResourceId, SchemaGraph,
+        Column, ColumnReference, Constraint, FieldBehavior, Relationship, Resource, ResourceId,
+        SchemaGraph,
     },
     engine::EngineError,
+    sql::{
+        ddl::{
+            check_constraints, computed_sql, constraint_name, fk_constraint_name, reflected_unique,
+        },
+        quote_ident, tuple_repr,
+    },
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use turso::{Connection, Value as TursoValue, params::Params};
-
-use super::{bad, collect_rows, ident, map_error};
 
 pub(super) async fn discover(
     conn: &Connection,
@@ -41,27 +61,7 @@ pub(super) async fn discover(
     let mut graph = SchemaGraph {
         source: source.into(),
         namespaces: ns,
-        capabilities: Capabilities {
-            operations: ["read", "create", "update", "delete"]
-                .map(str::to_owned)
-                .into(),
-            filter_operators: [
-                "eq", "ne", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in", "notin",
-                "isnull",
-            ]
-            .map(str::to_owned)
-            .into(),
-            relationships: ["foreign_key", "edge"].map(str::to_owned).into(),
-            transactions: true,
-            native_queries: true,
-            sorting: true,
-            projection: true,
-            expansion: true,
-            unset_fields: false,
-            keyset_types: ["integer", "string", "enum", "uuid"]
-                .map(str::to_owned)
-                .into(),
-        },
+        capabilities: capabilities(),
         ..Default::default()
     };
 
@@ -73,7 +73,7 @@ pub(super) async fn discover(
                AND name NOT LIKE 'sqlite!_%' ESCAPE '!' \
                AND name NOT LIKE '!_!_turso!_internal!_%' ESCAPE '!' \
              ORDER BY name",
-            ident(schema)
+            quote_ident(schema)
         );
         let (cols, entities) = collect_rows(conn, &sql, Params::None).await?;
         let idx_name = col_idx(&cols, "name")?;
@@ -204,79 +204,6 @@ pub(super) async fn discover(
     Ok(graph)
 }
 
-async fn list_databases(conn: &Connection) -> Result<Vec<String>, EngineError> {
-    let (cols, rows) = match collect_rows(conn, "PRAGMA database_list", Params::None).await {
-        Ok(res) => res,
-        Err(_) => return Ok(vec!["main".into()]),
-    };
-    if rows.is_empty() {
-        return Ok(vec!["main".into()]);
-    }
-    let idx = cols
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case("name"))
-        .unwrap_or(1);
-    let mut names = Vec::with_capacity(rows.len());
-    for row in rows {
-        if let Some(val) = row.get(idx)
-            && let Some(name) = as_opt_string(val)
-        {
-            names.push(name);
-        }
-    }
-    if names.is_empty() {
-        names.push("main".into());
-    }
-    Ok(names)
-}
-
-async fn load_custom_types(conn: &Connection) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok((cols, rows)) = collect_rows(conn, "PRAGMA list_types", Params::None).await else {
-        return map;
-    };
-    let Some(t_idx) = cols
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case("type") || c.eq_ignore_ascii_case("name"))
-    else {
-        return map;
-    };
-    let Some(p_idx) = cols
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case("parent") || c.eq_ignore_ascii_case("base"))
-    else {
-        return map;
-    };
-    for row in rows {
-        if let (Some(t), Some(p)) = (
-            row.get(t_idx).and_then(as_opt_string),
-            row.get(p_idx).and_then(as_opt_string),
-        ) {
-            map.insert(t.to_ascii_uppercase(), p.to_ascii_uppercase());
-        }
-    }
-    map
-}
-
-async fn table_columns_pragma(
-    conn: &Connection,
-    schema: &str,
-    table_name: &str,
-) -> Result<(Vec<String>, Vec<Vec<TursoValue>>), EngineError> {
-    let xinfo = format!(
-        "PRAGMA {}.table_xinfo({})",
-        ident(schema),
-        ident(table_name)
-    );
-    if let Ok(res) = collect_rows(conn, &xinfo, Params::None).await
-        && !res.1.is_empty()
-    {
-        return Ok(res);
-    }
-    let info = format!("PRAGMA {}.table_info({})", ident(schema), ident(table_name));
-    collect_rows(conn, &info, Params::None).await
-}
-
 async fn collect_unique_constraints(
     conn: &Connection,
     schema: &str,
@@ -285,8 +212,8 @@ async fn collect_unique_constraints(
 ) -> Result<(), EngineError> {
     let sql = format!(
         "PRAGMA {}.index_list({})",
-        ident(schema),
-        ident(&resource.name)
+        quote_ident(schema),
+        quote_ident(&resource.name)
     );
     let Ok((cols, rows)) = collect_rows(conn, &sql, Params::None).await else {
         return Ok(());
@@ -320,7 +247,11 @@ async fn collect_unique_constraints(
     indexes.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (idx_name, origin, partial) in indexes {
-        let info_sql = format!("PRAGMA {}.index_info({})", ident(schema), ident(&idx_name));
+        let info_sql = format!(
+            "PRAGMA {}.index_info({})",
+            quote_ident(schema),
+            quote_ident(&idx_name)
+        );
         let Ok((icols, irows)) = collect_rows(conn, &info_sql, Params::None).await else {
             continue;
         };
@@ -348,7 +279,7 @@ async fn collect_unique_constraints(
         let expression = if partial {
             let ddl_sql = format!(
                 "SELECT sql FROM {}.sqlite_master WHERE name = ?1",
-                ident(schema)
+                quote_ident(schema)
             );
             let (_, ddl_rows) = collect_rows(
                 conn,
@@ -409,8 +340,8 @@ async fn collect_foreign_keys(
 ) -> Result<Vec<Relationship>, EngineError> {
     let sql = format!(
         "PRAGMA {}.foreign_key_list({})",
-        ident(schema),
-        ident(&resource.name)
+        quote_ident(schema),
+        quote_ident(&resource.name)
     );
     let Ok((cols, rows)) = collect_rows(conn, &sql, Params::None).await else {
         return Ok(Vec::new());
@@ -530,314 +461,4 @@ async fn collect_foreign_keys(
 
     relationships.sort_by(|(an, a), (bn, b)| (an, &a.source_fields).cmp(&(bn, &b.source_fields)));
     Ok(relationships.into_iter().map(|(_, r)| r).collect())
-}
-
-async fn target_primary_keys(
-    conn: &Connection,
-    schema: &str,
-    table_name: &str,
-) -> Result<Vec<String>, EngineError> {
-    let (cols, rows) = table_columns_pragma(conn, schema, table_name).await?;
-    let c_name = col_idx(&cols, "name")?;
-    let c_pk = col_idx(&cols, "pk")?;
-    let mut pk_map: BTreeMap<i64, String> = BTreeMap::new();
-    for row in rows {
-        let pos = as_i64(&row[c_pk])?;
-        if pos > 0 {
-            pk_map.insert(pos, as_string(&row[c_name])?);
-        }
-    }
-    Ok(pk_map.into_values().collect())
-}
-
-fn enrich_vector_type(ddl: &str, col_name: &str, native: &str) -> String {
-    let upper = native.trim().to_ascii_uppercase();
-    if upper.ends_with("_BLOB") && !upper.contains('(') {
-        let pattern = format!(
-            r#"(?i)[,(]\s*["`\[]?{}["`\]]?\s+{}\s*\(\s*(\d+)\s*\)"#,
-            regex::escape(col_name),
-            regex::escape(&upper),
-        );
-        if let Ok(re) = regex::Regex::new(&pattern)
-            && let Some(caps) = re.captures(ddl)
-            && let Some(dim) = caps.get(1)
-        {
-            return format!("{upper}({})", dim.as_str());
-        }
-    }
-    native.to_owned()
-}
-
-pub(super) fn declared(
-    native: &str,
-    nullable: bool,
-    custom_types: &HashMap<String, String>,
-) -> (String, LogicalType) {
-    let upper = native.trim().to_ascii_uppercase();
-    let base_name = upper.split('(').next().unwrap_or("").trim();
-    let args = upper
-        .split_once('(')
-        .and_then(|(_, rest)| rest.strip_suffix(')'))
-        .map(|rest| rest.split(',').map(str::trim).collect::<Vec<_>>())
-        .unwrap_or_default();
-
-    // Handle Turso vector types (F32_BLOB(N), F64_BLOB(N), F16_BLOB(N), F8_BLOB(N), F1BIT_BLOB(N)).
-    if base_name.ends_with("_BLOB") {
-        let sql = if args.is_empty() {
-            base_name.to_owned()
-        } else {
-            format!("{base_name}({})", args.join(", "))
-        };
-        let mut ty = LogicalType::new("binary", nullable);
-        ty.native = Some(sql.clone());
-        return (sql, ty);
-    }
-
-    // Handle Turso array syntax (e.g., TEXT[], INTEGER[]).
-    if let Some(elem_sql) = upper.strip_suffix("[]") {
-        let (_, elem_ty) = declared(elem_sql, true, custom_types);
-        let mut ty = LogicalType::new("array", nullable);
-        ty.element = Some(Box::new(elem_ty));
-        ty.native = Some(upper.clone());
-        return (upper, ty);
-    }
-
-    // Check registered custom types (CREATE TYPE foo BASE integer ...).
-    if let Some(parent) = custom_types.get(base_name) {
-        let (_, mut ty) = declared(parent, nullable, &HashMap::new());
-        ty.native = Some(upper.clone());
-        return (upper, ty);
-    }
-
-    let (sql, kind) = match base_name {
-        "INTEGER" | "SMALLINT" | "BIGINT" | "TINYINT" | "MEDIUMINT" => (base_name, "integer"),
-        "INT" => ("INTEGER", "integer"),
-        "TEXT" | "CLOB" | "VARCHAR" | "CHAR" | "NCHAR" | "NVARCHAR" | "INET" => {
-            (base_name, "string")
-        }
-        "REAL" | "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" => (base_name, "number"),
-        "JSON" => ("JSON", "json"),
-        "JSONB" => ("JSONB", "binary"),
-        "UUID" => ("UUID", "uuid"),
-        "DATE" => ("DATE", "date"),
-        "TIME" => ("TIME", "time"),
-        "DATETIME" | "TIMESTAMP" => (base_name, "datetime"),
-        "BOOLEAN" | "BOOL" => ("BOOLEAN", "boolean"),
-        "BLOB" | "BYTEA" => (base_name, "binary"),
-        "DECIMAL" | "NUMERIC" => (base_name, "decimal"),
-        "ANY" => ("ANY", "unknown"),
-        "" => ("NULL", "unknown"),
-        _ if base_name.contains("INT") => ("INTEGER", "integer"),
-        _ if ["CHAR", "CLOB", "TEXT"]
-            .iter()
-            .any(|s| base_name.contains(s)) =>
-        {
-            ("TEXT", "string")
-        }
-        _ if ["REAL", "FLOA", "DOUB"]
-            .iter()
-            .any(|s| base_name.contains(s)) =>
-        {
-            ("REAL", "number")
-        }
-        _ if base_name.contains("BLOB") => ("BLOB", "binary"),
-        _ => (base_name, "unknown"),
-    };
-
-    let sql = if args.is_empty() || !matches!(kind, "number" | "decimal" | "string") {
-        sql.to_owned()
-    } else {
-        format!("{sql}({})", args.join(", "))
-    };
-    let mut ty = LogicalType::new(kind, nullable);
-    ty.native = Some(sql.clone());
-    // Like SQLite, every integer is stored in 64 bits, whatever the declared name.
-    if kind == "integer" {
-        ty.bits = Some(64);
-    }
-    if kind == "string" {
-        ty.max_length = args.first().and_then(|s| s.parse().ok());
-    }
-    if kind == "decimal" {
-        ty.precision = args.first().and_then(|s| s.parse().ok());
-        ty.scale = args.get(1).and_then(|s| s.parse().ok());
-    }
-    (sql, ty)
-}
-
-fn col_idx(cols: &[String], target: &str) -> Result<usize, EngineError> {
-    cols.iter()
-        .position(|c| c.eq_ignore_ascii_case(target))
-        .ok_or_else(|| {
-            map_error(turso::Error::ConversionFailure(format!(
-                "Missing column '{target}' in pragma result"
-            )))
-        })
-}
-
-fn as_string(val: &TursoValue) -> Result<String, EngineError> {
-    match val {
-        TursoValue::Text(s) => Ok(s.clone()),
-        TursoValue::Integer(i) => Ok(i.to_string()),
-        TursoValue::Real(f) => Ok(f.to_string()),
-        TursoValue::Null => Ok(String::new()),
-        TursoValue::Blob(_) => Err(map_error(turso::Error::ConversionFailure(
-            "Expected text column, got blob".into(),
-        ))),
-    }
-}
-
-fn as_opt_string(val: &TursoValue) -> Option<String> {
-    match val {
-        TursoValue::Null => None,
-        TursoValue::Text(s) => Some(s.clone()),
-        TursoValue::Integer(i) => Some(i.to_string()),
-        TursoValue::Real(f) => Some(f.to_string()),
-        TursoValue::Blob(_) => None,
-    }
-}
-
-fn as_i64(val: &TursoValue) -> Result<i64, EngineError> {
-    match val {
-        TursoValue::Integer(i) => Ok(*i),
-        TursoValue::Text(s) => s.parse::<i64>().map_err(|_| {
-            map_error(turso::Error::ConversionFailure(format!(
-                "Expected integer, got '{s}'"
-            )))
-        }),
-        TursoValue::Null => Ok(0),
-        other => Err(map_error(turso::Error::ConversionFailure(format!(
-            "Expected integer, got {other:?}"
-        )))),
-    }
-}
-
-fn tuple_repr(fields: &[String]) -> String {
-    let parts = fields
-        .iter()
-        .map(|s| {
-            let quote = if s.contains('\'') && !s.contains('"') {
-                '"'
-            } else {
-                '\''
-            };
-            let mut out = String::from(quote);
-            for c in s.chars() {
-                match c {
-                    '\\' => out.push_str("\\\\"),
-                    '\t' => out.push_str("\\t"),
-                    '\r' => out.push_str("\\r"),
-                    '\n' => out.push_str("\\n"),
-                    c if c == quote => {
-                        out.push('\\');
-                        out.push(c);
-                    }
-                    c if c.is_control() => {
-                        use std::fmt::Write;
-                        let _ = write!(out, "\\x{:02x}", c as u32);
-                    }
-                    c => out.push(c),
-                }
-            }
-            out.push(quote);
-            out
-        })
-        .collect::<Vec<_>>();
-    format!(
-        "({}{})",
-        parts.join(", "),
-        if parts.len() == 1 { "," } else { "" }
-    )
-}
-
-fn captured_name(c: &regex::Captures<'_>) -> Option<String> {
-    (1..=4).find_map(|n| c.get(n).map(|m| m.as_str().to_owned()))
-}
-
-const CONSTRAINT: &str = r#"\bCONSTRAINT\s+(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([^\s(]+))\s+"#;
-
-fn constraint_name(ddl: &str, kind: &str) -> Option<String> {
-    let re =
-        regex::Regex::new(&format!(r"(?i){CONSTRAINT}{}\b", kind.replace(' ', r"\s+"))).ok()?;
-    captured_name(&re.captures(ddl)?)
-}
-
-fn reflected_unique(ddl: &str, fields: &[String]) -> Option<String> {
-    let table = regex::Regex::new(&format!(r"(?i)(?:{CONSTRAINT})?\bUNIQUE\s*\(([^)]*)\)")).ok()?;
-    for candidate in table.captures_iter(ddl) {
-        if candidate[5]
-            .split(',')
-            .map(|s| s.trim().trim_matches(['"', '`', '[', ']']))
-            .eq(fields.iter().map(String::as_str))
-        {
-            return Some(captured_name(&candidate).unwrap_or_default());
-        }
-    }
-    let [field] = fields else {
-        return None;
-    };
-    let field = regex::escape(field);
-    let pattern = format!(r#"(?i)[,(][\t ]*"?{field}"?[\t ]+\w+(?:[\t ]+\w+)*?[\t ]+UNIQUE\b"#);
-    regex::Regex::new(&pattern)
-        .ok()?
-        .is_match(ddl)
-        .then(String::new)
-}
-
-fn fk_constraint_name(ddl: &str, fields: &[String]) -> Option<String> {
-    let re = regex::Regex::new(&format!(r"(?i){CONSTRAINT}FOREIGN\s+KEY\s*\(([^)]*)\)")).ok()?;
-    let c = re.captures_iter(ddl).find(|c| {
-        c[5].split(',')
-            .map(|s| s.trim().trim_matches(['"', '`', '[', ']']))
-            .eq(fields.iter().map(String::as_str))
-    })?;
-    captured_name(&c)
-}
-
-fn computed_sql(ddl: &str, name: &str) -> Option<String> {
-    let re = regex::Regex::new(&format!(
-        r#"(?i)[,(]\s*"?{}"?\s+[^,]*?\bAS\s*\("#,
-        regex::escape(name)
-    ))
-    .ok()?;
-    expression(&ddl[re.find(ddl)?.end()..])
-}
-
-fn check_constraints(ddl: &str) -> Vec<(String, String)> {
-    let Ok(re) = regex::Regex::new(&format!(r"(?i)(?:{CONSTRAINT})?\bCHECK\s*\(")) else {
-        return Vec::new();
-    };
-    re.captures_iter(ddl)
-        .filter_map(|c| {
-            Some((
-                captured_name(&c).unwrap_or_default(),
-                expression(&ddl[c.get(0)?.end()..])?,
-            ))
-        })
-        .collect()
-}
-
-fn expression(body: &str) -> Option<String> {
-    let mut depth = 1;
-    let mut quote = None;
-    for (i, c) in body.char_indices() {
-        if quote.is_some() {
-            if quote == Some(c) {
-                quote = None;
-            }
-            continue;
-        }
-        match c {
-            '\'' | '"' | '`' => quote = Some(c),
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(body[..i].trim().into());
-                }
-            }
-            _ => (),
-        }
-    }
-    None
 }
