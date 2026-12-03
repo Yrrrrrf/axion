@@ -2,12 +2,13 @@
 
 [package]
 name = "axion-cli"
-version = { workspace = true }
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Native CLI for Axion: code generation, schema export, and standalone API serving"
-authors = ["Yrrrrrf"]
-repository = "https://github.com/Yrrrrrf/axion"
-license = "MIT"
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
 keywords = ["database", "schema", "cli", "codegen", "axion"]
 categories = ["command-line-utilities", "database"]
 
@@ -40,17 +41,17 @@ mssql = ["serve", "axion/mssql"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
-axion-codegen = { path = "../axion-codegen" }
-clap = { version = "4", features = ["derive"] }
-tempfile = "3"
+axion-codegen = { workspace = true }
+clap = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 
 # Optional: `schema export` (`remote` feature)
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
-url = { version = "2", optional = true }
+reqwest = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 # Optional: `serve` (`sqlite`, `postgres`, `turso`, `surrealql`, `mssql` features)
-axion = { path = "../axion", default-features = false, optional = true }
+axion = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 toml = { version = "0.8", optional = true }

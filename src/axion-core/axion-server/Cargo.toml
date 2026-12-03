@@ -2,12 +2,13 @@
 
 [package]
 name = "axion-server"
-version = { workspace = true }
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Driver-agnostic Axum HTTP runtime, matchit router, and OpenAPI/Scalar/Swagger/ReDoc docs for Axion"
-authors = ["Yrrrrrf"]
-repository = "https://github.com/Yrrrrrf/axion"
-license = "MIT"
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
 
 [features]
 default = ["display"]
@@ -26,13 +27,13 @@ arc-swap = "1"
 owo-colors = { version = "4.2.1", optional = true }
 schemars = { version = "1", optional = true }
 serde = { workspace = true, optional = true }
-axion-db = { path = "../axion-db", version = "0.0.5", default-features = false }
+axion-db = { workspace = true }
 axum = { workspace = true }
-base64 = "0.22"
+base64 = { workspace = true }
 bytes = { workspace = true }
 matchit = { workspace = true }
 tower-http = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
-sha2 = "0.10"
+sha2 = { workspace = true }
 tracing = { workspace = true }

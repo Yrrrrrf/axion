@@ -1,7 +1,6 @@
 # axion/Cargo.toml (Main workspace manifest)
 
 [workspace]
-package.version = "0.0.5"
 members = [
   "benchmarks/runner",
   "src/axion",
@@ -16,9 +15,31 @@ members = [
   "src/axion-drivers/axion-surrealql",
   "src/axion-drivers/axion-mssql",
 ]
-resolver = "2"
+resolver = "3"
+
+# Metadata every crate inherits with `<key>.workspace = true`; each crate keeps only its own
+# name, description, keywords and categories.
+[workspace.package]
+version = "0.0.6"
+edition = "2024"
+authors = ["Yrrrrrf"]
+license = "MIT"
+repository = "https://github.com/Yrrrrrf/axion"
+readme = "README.md"
 
 [workspace.dependencies]
+# Axion crates: path for the workspace, version for crates.io (the one place to bump it)
+axion = { path = "src/axion", version = "0.0.6", default-features = false }
+axion-codegen = { path = "src/axion-codegen", version = "0.0.6" }
+axion-db = { path = "src/axion-core/axion-db", version = "0.0.6", default-features = false }
+axion-server = { path = "src/axion-core/axion-server", version = "0.0.6", default-features = false }
+axion-macros = { path = "src/axion-macros", version = "0.0.6" }
+axion-postgres = { path = "src/axion-drivers/axion-postgres", version = "0.0.6" }
+axion-sqlite = { path = "src/axion-drivers/axion-sqlite", version = "0.0.6" }
+axion-turso = { path = "src/axion-drivers/axion-turso", version = "0.0.6" }
+axion-surrealql = { path = "src/axion-drivers/axion-surrealql", version = "0.0.6" }
+axion-mssql = { path = "src/axion-drivers/axion-mssql", version = "0.0.6" }
+
 # Web framework and HTTP utilities
 axum = "0.8.4"
 bytes = "1"
@@ -60,6 +81,12 @@ tiberius = { version = "0.13", default-features = false, features = [
   "bigdecimal",
 ] }
 
+# Encoding, hashing and text
+base64 = "0.22"
+regex = "1"
+sha2 = "0.10"
+url = "2"
+
 # Serialization and data handling
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = { version = "1.0.140", features = ["arbitrary_precision"] }
@@ -84,10 +111,23 @@ proc-macro2 = "1.0"
 quote = "1.0"
 syn = { version = "3", features = ["full"] }
 
+# CLI and HTTP client (axion-cli, benchmarks)
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
 # Testing utilities
+tempfile = "3"
 pretty_assertions = "1.4.1"
 tokio-test = "0.4.4"
 trybuild = "1"
 
 [profile.release]
 lto = "thin"
+
+# Shipped binaries (the axion CLI): `cargo build --profile dist`. Slower to build than
+# release, so benchmarks and day-to-day release builds keep thin LTO. (No `codegen-units = 1`:
+# trybuild copies these profiles and cannot read it; set CARGO_PROFILE_DIST_CODEGEN_UNITS=1.)
+[profile.dist]
+inherits = "release"
+lto = "fat"
+strip = true

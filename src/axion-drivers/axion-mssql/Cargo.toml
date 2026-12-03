@@ -1,16 +1,17 @@
 [package]
 name = "axion-mssql"
-version = { workspace = true }
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Microsoft SQL Server (T-SQL / TDS) driver plugin for Axion"
-authors = ["Yrrrrrf"]
-repository = "https://github.com/Yrrrrrf/axion"
-license = "MIT"
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
 keywords = ["axion", "mssql", "sqlserver", "tds", "tiberius"]
 categories = ["database"]
 
 [dependencies]
-axion-db = { path = "../../axion-core/axion-db", version = "0.0.5", default-features = false }
+axion-db = { workspace = true }
 tiberius = { workspace = true }
 bb8 = "0.9"
 tokio = { workspace = true }
@@ -21,8 +22,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
-base64 = "0.22"
-url = "2"
+base64 = { workspace = true }
+url = { workspace = true }
 percent-encoding = "2"
 tracing = { workspace = true }
 

@@ -1,12 +1,12 @@
 [package]
 name = "axion"
-version = { workspace = true }
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Automatic API generator that creates a REST API mirror of a database in Rust"
-authors = ["Yrrrrrf"]
-repository = "https://github.com/Yrrrrrf/axion"
-license = "MIT"
-readme = "../../README.md"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
 keywords = ["api", "rest", "database", "axum", "sqlx"]
 categories = ["web-programming", "database", "development-tools"]
 
@@ -49,14 +49,14 @@ name = "mssql"
 required-features = ["mssql"]
 
 [dependencies]
-axion-db = { path = "../axion-core/axion-db", version = "0.0.5", default-features = false }
-axion-server = { path = "../axion-core/axion-server", version = "0.0.5", default-features = false }
-axion-macros = { path = "../axion-macros", version = "0.0.5", optional = true }
-axion-postgres = { path = "../axion-drivers/axion-postgres", version = "0.0.5", optional = true }
-axion-sqlite = { path = "../axion-drivers/axion-sqlite", version = "0.0.5", optional = true }
-axion-turso = { path = "../axion-drivers/axion-turso", version = "0.0.5", optional = true }
-axion-surrealql = { path = "../axion-drivers/axion-surrealql", version = "0.0.5", optional = true }
-axion-mssql = { path = "../axion-drivers/axion-mssql", version = "0.0.5", optional = true }
+axion-db = { workspace = true }
+axion-server = { workspace = true }
+axion-macros = { workspace = true, optional = true }
+axion-postgres = { workspace = true, optional = true }
+axion-sqlite = { workspace = true, optional = true }
+axion-turso = { workspace = true, optional = true }
+axion-surrealql = { workspace = true, optional = true }
+axion-mssql = { workspace = true, optional = true }
 
 async-trait = { workspace = true }
 axum = { workspace = true }

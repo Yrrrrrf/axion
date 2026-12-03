@@ -2,17 +2,18 @@
 
 [package]
 name = "axion-codegen"
-version = { workspace = true }
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Consumer declaration generator from Axion SchemaGraph snapshots"
-authors = ["Yrrrrrf"]
-repository = "https://github.com/Yrrrrrf/axion"
-license = "MIT"
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
 keywords = ["database", "schema", "codegen", "typescript", "axion"]
 categories = ["development-tools", "database"]
 
 [dependencies]
-axion-db = { path = "../axion-core/axion-db", default-features = false }
+axion-db = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 

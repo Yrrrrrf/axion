@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "axion"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "axion-bench"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "clap",
  "pretty_assertions",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "axion-cli"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "axion",
  "axion-codegen",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "axion-codegen"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "axion-db",
  "pretty_assertions",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "axion-db"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "axion-macros"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "axion-mssql"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "axion-db",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "axion-postgres"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "axion-server"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "arc-swap",
  "axion-db",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "axion-sqlite"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "axion-db",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "axion-surrealql"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "axion-db",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "axion-turso"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "axion-db",

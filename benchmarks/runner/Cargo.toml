@@ -2,23 +2,23 @@
 
 [package]
 name = "axion-bench"
-version = { workspace = true }
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 publish = false
 description = "Cross-database Hurl parity and oha benchmark runner for Axion"
-authors = ["Yrrrrrf"]
-license = "MIT"
+authors.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "bench"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+clap = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tempfile = "3"
+tempfile = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
