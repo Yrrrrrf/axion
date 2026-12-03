@@ -78,6 +78,12 @@ impl PoolConfig {
 macro_rules! impl_pool_config_builders {
     ($driver:ty, $field:ident) => {
         impl $driver {
+            /// Replace every pool setting at once, e.g. from a configuration file.
+            pub fn pool_config(mut self, pool: $crate::driver::PoolConfig) -> Self {
+                self.$field = pool;
+                self
+            }
+
             /// Maximum number of concurrent connections in the pool.
             pub fn max_connections(mut self, max: u32) -> Self {
                 self.$field = self.$field.max_connections(max);

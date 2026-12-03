@@ -34,6 +34,8 @@ postgres = ["serve", "axion/postgres"]
 turso = ["serve", "axion/turso"]
 surrealql = ["serve", "axion/surrealql"]
 mssql = ["serve", "axion/mssql"]
+# Use mimalloc instead of the system allocator.
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 axion-codegen = { path = "../axion-codegen" }
@@ -53,6 +55,9 @@ toml = { version = "0.8", optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+
+# Optional: `mimalloc` feature
+mimalloc = { version = "0.1", optional = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

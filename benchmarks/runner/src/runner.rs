@@ -19,6 +19,8 @@ const BASE_URL: &str = "http://127.0.0.1:8000";
 pub struct RunOptions {
     pub duration: String,
     pub warmup: String,
+    pub rounds: usize,
+    pub db_options: Vec<String>,
     pub concurrency: usize,
     pub cores: Option<usize>,
     pub workloads: Vec<WorkloadId>,
@@ -89,7 +91,11 @@ pub fn run_engine(
 
     let tmp = TempDir::new().map_err(|err| format!("failed to create temp dir: {err}"))?;
     let cfg_path = tmp.path().join(format!("{}.toml", engine.id()));
-    let toml_content = prepare_engine_and_config(engine, opts, env_map, tmp.path())?;
+    let mut toml_content = prepare_engine_and_config(engine, opts, env_map, tmp.path())?;
+    if !opts.db_options.is_empty() {
+        let extra = opts.db_options.join("\n");
+        toml_content = toml_content.replacen("[database]\n", &format!("[database]\n{extra}\n"), 1);
+    }
     fs::write(&cfg_path, toml_content)
         .map_err(|err| format!("failed to write `{}`: {err}", cfg_path.display()))?;
 
@@ -183,11 +189,12 @@ pub fn run_engine(
         let sample = execute_workload(engine, wl, &targets, opts, &http)?;
         if let Some(ref s) = sample {
             println!(
-                "    {:<16} {:>9.0} req/s  (p50 {:>6.2} ms | p99 {:>6.2} ms)",
+                "    {:<16} {:>9.0} req/s  (p50 {:>6.2} ms | p99 {:>6.2} ms | spread {:>5.1}%)",
                 wl.label(),
                 s.rps,
                 s.p50,
-                s.p99.unwrap_or(0.0)
+                s.p99.unwrap_or(0.0),
+                s.spread.unwrap_or(0.0)
             );
         } else {
             println!(
@@ -652,15 +659,17 @@ fn execute_workload(
         }
         WorkloadId::RefreshLoad => {
             let url = format!("{BASE_URL}/{}/{}?limit=144", t.ns_infrastruct, t.tbl_room);
-            let bg = thread::spawn(|| {
-                let c = Client::new();
-                thread::sleep(Duration::from_secs(3));
-                let _ = c.post(format!("{BASE_URL}/health/clear-cache")).send();
-                thread::sleep(Duration::from_secs(3));
-                let _ = c.post(format!("{BASE_URL}/health/clear-cache")).send();
-            });
-            let mut sample = run_oha(opts, &[], &url, None)?;
-            let _ = bg.join();
+            // Rebuild the schema generation twice during every timed run.
+            let refresh = || {
+                thread::spawn(|| {
+                    let c = Client::new();
+                    for pause in [1, 3] {
+                        thread::sleep(Duration::from_secs(pause));
+                        let _ = c.post(format!("{BASE_URL}/health/clear-cache")).send();
+                    }
+                })
+            };
+            let mut sample = run_oha_during(opts, &[], &url, None, Some(&refresh))?;
             sample.errs = Some(sample.errs.unwrap_or(0));
             Ok(Some(sample))
         }
@@ -685,6 +694,18 @@ fn run_oha(
     url: &str,
     kb: Option<f64>,
 ) -> Result<MetricSample, String> {
+    run_oha_during(opts, extra_args, url, kb, None)
+}
+
+/// Warm up once, time `opts.rounds` runs and report the median run by throughput.
+/// `during` starts a side task alongside each timed run.
+fn run_oha_during(
+    opts: &RunOptions,
+    extra_args: &[&str],
+    url: &str,
+    kb: Option<f64>,
+    during: Option<&dyn Fn() -> thread::JoinHandle<()>>,
+) -> Result<MetricSample, String> {
     let c_str = opts.concurrency.to_string();
 
     // Warmup run (ignored output).
@@ -703,7 +724,33 @@ fn run_oha(
         .stderr(Stdio::null())
         .status();
 
-    // Timed JSON run.
+    let mut runs = Vec::with_capacity(opts.rounds);
+    for _ in 0..opts.rounds {
+        let side_task = during.map(|start| start());
+        runs.push(timed_run(opts, extra_args, url));
+        if let Some(task) = side_task {
+            let _ = task.join();
+        }
+    }
+    let mut runs = runs.into_iter().collect::<Result<Vec<_>, _>>()?;
+    runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (rps, p50, p99) = runs[(runs.len() - 1) / 2];
+    let spread = (runs.len() > 1 && rps > 0.0)
+        .then(|| round2((runs[runs.len() - 1].0 - runs[0].0) / rps * 100.0));
+
+    Ok(MetricSample {
+        rps,
+        p50,
+        p99: Some(p99),
+        kb,
+        errs: None,
+        spread,
+    })
+}
+
+/// One timed run: `(requests per second, p50 ms, p99 ms)`.
+fn timed_run(opts: &RunOptions, extra_args: &[&str], url: &str) -> Result<(f64, f64, f64), String> {
+    let c_str = opts.concurrency.to_string();
     let output = build_oha_command(&opts.oha_bin, opts.cores)
         .args([
             "-z",
@@ -754,13 +801,7 @@ fn run_oha(
         ));
     }
 
-    Ok(MetricSample {
-        rps,
-        p50,
-        p99: Some(p99),
-        kb,
-        errs: None,
-    })
+    Ok((rps, p50, p99))
 }
 
 fn round2(v: f64) -> f64 {

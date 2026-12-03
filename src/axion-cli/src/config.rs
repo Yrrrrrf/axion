@@ -1,8 +1,9 @@
 //! Server TOML configuration deserialization and validation for `axion serve`.
 
 use crate::CliError;
+use axion::driver::PoolConfig;
 use serde::Deserialize;
-use std::{collections::HashSet, env, fs, net::SocketAddr, path::Path};
+use std::{collections::HashSet, env, fs, net::SocketAddr, path::Path, time::Duration};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:3000";
 
@@ -33,6 +34,11 @@ struct RawDatabaseSection {
     schemas: Option<Vec<String>>,
     namespace: Option<String>,
     database: Option<String>,
+    max_connections: Option<u32>,
+    min_connections: Option<u32>,
+    acquire_timeout_secs: Option<u64>,
+    idle_timeout_secs: Option<u64>,
+    test_before_acquire: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +116,8 @@ pub struct ResolvedConfig {
     pub driver: DriverKind,
     pub url: String,
     pub schemas: Vec<String>,
+    /// Connection pool settings; unset fields keep the driver's defaults.
+    pub pool: PoolConfig,
     #[cfg(feature = "surrealql")]
     pub surreal_ns_db: Option<(String, String)>,
     pub title: Option<String>,
@@ -297,7 +305,40 @@ pub fn load_and_resolve(
         }
     };
 
+    let pool = PoolConfig {
+        max_connections: raw.database.max_connections,
+        min_connections: raw.database.min_connections,
+        acquire_timeout: raw.database.acquire_timeout_secs.map(Duration::from_secs),
+        idle_timeout: raw.database.idle_timeout_secs.map(Duration::from_secs),
+        max_lifetime: None,
+        test_before_acquire: raw.database.test_before_acquire,
+    };
+    if pool != PoolConfig::default()
+        && !matches!(
+            driver,
+            DriverKind::Sqlite | DriverKind::Postgres | DriverKind::Mssql
+        )
+    {
+        return Err(CliError::operational(format!(
+            "connection pool settings are not supported by the `{}` driver",
+            driver.as_str()
+        )));
+    }
+    if pool.max_connections == Some(0) {
+        return Err(CliError::operational(
+            "`database.max_connections` must be at least 1",
+        ));
+    }
+    if let (Some(min), Some(max)) = (pool.min_connections, pool.max_connections)
+        && min > max
+    {
+        return Err(CliError::operational(
+            "`database.min_connections` must not exceed `database.max_connections`",
+        ));
+    }
+
     Ok(ResolvedConfig {
+        pool,
         bind,
         driver,
         url,

@@ -256,7 +256,7 @@ impl BackendTransaction for TursoTransaction {
         let (col_names, rows) = collect_rows(&self.conn, &sql, params).await?;
         let record = rows
             .first()
-            .map(|row| decode_row(r, &col_names, row, None))
+            .map(|row| RowDecoder::new(r, &col_names, None)?.decode(row))
             .transpose()?;
         Ok(BackendResult::Record(record))
     }
@@ -349,14 +349,16 @@ impl BackendTransaction for TursoTransaction {
 
         let (sql, params) = q.into_parts();
         let (col_names, rows) = collect_rows(&self.conn, &sql, params).await?;
+        let records = RowDecoder::new(target, &col_names, Some("b"))?;
+        let edges = backing
+            .filter(|_| op.with_edge)
+            .map(|edge| RowDecoder::new(edge, &col_names, Some("e")))
+            .transpose()?;
         rows.iter()
             .map(|row| {
-                let record = decode_row(target, &col_names, row, Some("b"))?;
-                if let Some(edge) = backing.filter(|_| op.with_edge) {
-                    Ok(json!({
-                        "record": record,
-                        "edge": decode_row(edge, &col_names, row, Some("e"))?,
-                    }))
+                let record = records.decode(row)?;
+                if let Some(edges) = &edges {
+                    Ok(json!({ "record": record, "edge": edges.decode(row)? }))
                 } else {
                     Ok(record)
                 }
@@ -386,6 +388,7 @@ impl BackendTransaction for TursoTransaction {
             .iter()
             .position(|c| c == "__axion_parent_idx")
             .ok_or_else(|| bad("Batched traversal lost its parent index"))?;
+        let records = RowDecoder::new(target, &col_names, Some("b"))?;
         for row in &rows {
             let bucket = match row.get(parent_slot) {
                 Some(TursoValue::Integer(i)) => {
@@ -395,7 +398,7 @@ impl BackendTransaction for TursoTransaction {
             };
             bucket
                 .ok_or_else(|| bad("Batched traversal parent index out of range"))?
-                .push(decode_row(target, &col_names, row, Some("b"))?);
+                .push(records.decode(row)?);
         }
         Ok(Some(buckets))
     }
@@ -480,9 +483,10 @@ async fn read_rows(
     page(&mut q, &op.query)?;
     let (sql, params) = q.into_parts();
     let (col_names, rows) = collect_rows(conn, &sql, params).await?;
+    let decoder = RowDecoder::new(r, &col_names, None)?;
     let decoded = rows
         .iter()
-        .map(|row| decode_row(r, &col_names, row, None))
+        .map(|row| decoder.decode(row))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(BackendResult::Rows(decoded))
 }
@@ -973,33 +977,52 @@ fn decode_value(
     Ok(v)
 }
 
-fn decode_row(
-    r: &Resource,
-    col_names: &[String],
-    row: &[TursoValue],
-    alias: Option<&str>,
-) -> Result<Value, EngineError> {
-    let mut out = Map::with_capacity(r.columns.len());
-    for (i, col) in r.columns.iter().enumerate() {
-        let slot = alias.map(|a| format!("{a}{i}"));
-        let target = slot.as_deref().unwrap_or(&col.name);
-        let idx = col_names
+/// Turns result rows into records of `resource`. Column positions are resolved once per
+/// result set, not once per cell.
+struct RowDecoder<'a> {
+    resource: &'a Resource,
+    /// Result-set position of each resource column, in column order.
+    slots: Vec<usize>,
+}
+
+impl<'a> RowDecoder<'a> {
+    /// With `alias`, column `i` of the resource is selected as `{alias}{i}`.
+    fn new(
+        resource: &'a Resource,
+        col_names: &[String],
+        alias: Option<&str>,
+    ) -> Result<Self, EngineError> {
+        let slots = resource
+            .columns
             .iter()
-            .position(|c| c == target)
-            .or_else(|| {
+            .enumerate()
+            .map(|(i, col)| {
+                let name = alias.map_or_else(
+                    || Cow::Borrowed(col.name.as_str()),
+                    |a| Cow::Owned(format!("{a}{i}")),
+                );
                 col_names
                     .iter()
-                    .position(|c| c.eq_ignore_ascii_case(target))
+                    .position(|c| *c == name)
+                    .or_else(|| col_names.iter().position(|c| c.eq_ignore_ascii_case(&name)))
+                    .ok_or_else(|| {
+                        EngineError::InvalidRecord(format!("Missing column '{name}' in result row"))
+                    })
             })
-            .ok_or_else(|| {
-                EngineError::InvalidRecord(format!("Missing column '{target}' in result row"))
-            })?;
-        let raw = row.get(idx).ok_or_else(|| {
-            EngineError::InvalidRecord(format!("Row missing value at index {idx}"))
-        })?;
-        out.insert(col.name.clone(), decode_value(raw, &col.logical_type)?);
+            .collect::<Result<_, _>>()?;
+        Ok(Self { resource, slots })
     }
-    Ok(Value::Object(out))
+
+    fn decode(&self, row: &[TursoValue]) -> Result<Value, EngineError> {
+        let mut out = Map::with_capacity(self.slots.len());
+        for (col, &idx) in self.resource.columns.iter().zip(&self.slots) {
+            let raw = row.get(idx).ok_or_else(|| {
+                EngineError::InvalidRecord(format!("Row missing value at index {idx}"))
+            })?;
+            out.insert(col.name.clone(), decode_value(raw, &col.logical_type)?);
+        }
+        Ok(Value::Object(out))
+    }
 }
 
 #[cfg(test)]
@@ -1583,7 +1606,28 @@ mod tests {
 #[cfg(test)]
 mod batch_tests {
     use super::*;
-    use axion_db::contract::Sort;
+    use axion_db::contract::{Column, Sort};
+
+    #[test]
+    fn row_decoder_resolves_columns_by_name_or_alias() {
+        let column = |name: &str| Column {
+            name: name.into(),
+            ..Column::default()
+        };
+        let resource = Resource {
+            columns: vec![column("id"), column("Name")],
+            ..Resource::default()
+        };
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let row = [TursoValue::Text("x".into()), TursoValue::Integer(7)];
+
+        // Result order differs from column order, and the case does not match.
+        let plain = RowDecoder::new(&resource, &names(&["name", "id"]), None).unwrap();
+        assert_eq!(plain.decode(&row).unwrap(), json!({"id": 7, "Name": "x"}));
+        let aliased = RowDecoder::new(&resource, &names(&["b1", "b0"]), Some("b")).unwrap();
+        assert_eq!(aliased.decode(&row).unwrap(), json!({"id": 7, "Name": "x"}));
+        assert!(RowDecoder::new(&resource, &names(&["id"]), None).is_err());
+    }
 
     const SCHEMA: [&str; 4] = [
         "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",

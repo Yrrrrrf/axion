@@ -13,11 +13,12 @@ use axion_db::{
 };
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use sqlx::{Connection, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::{
     any::Any,
     collections::HashMap,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 pub(crate) type CastMap = HashMap<String, (String, char)>;
@@ -207,8 +208,11 @@ impl PostgresDriver {
     }
 }
 
-// `test_before_acquire(false)` saves one ping round-trip per `pool.acquire()` on healthy
-// local/VPC pools, at the cost of surfacing stale closed connections on first query.
+/// With `test_before_acquire` unset, only a connection idle for longer than this is pinged
+/// before reuse. Busy pools skip the round-trip; a pool left idle across a database restart
+/// still replaces its dead connections.
+const PING_AFTER_IDLE: Duration = Duration::from_secs(1);
+
 axion_db::impl_pool_config_builders!(PostgresDriver, pool);
 
 #[async_trait]
@@ -236,9 +240,19 @@ impl Driver for PostgresDriver {
         if let Some(lifetime) = self.pool.max_lifetime {
             opts = opts.max_lifetime(lifetime);
         }
-        if let Some(test) = self.pool.test_before_acquire {
-            opts = opts.test_before_acquire(test);
-        }
+        opts = match self.pool.test_before_acquire {
+            Some(test) => opts.test_before_acquire(test),
+            None => opts
+                .test_before_acquire(false)
+                .before_acquire(|conn, meta| {
+                    Box::pin(async move {
+                        if meta.idle_for > PING_AFTER_IDLE {
+                            conn.ping().await?;
+                        }
+                        Ok(true)
+                    })
+                }),
+        };
         let pool = opts.connect(url).await.map_err(sqlx_err)?;
         Ok(Arc::new(PostgresAdapter::new(pool)))
     }

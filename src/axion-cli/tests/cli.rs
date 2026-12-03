@@ -580,6 +580,29 @@ fn serve_config_rejects_unknown_keys_and_disabled_drivers() {
     assert_eq!(res.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&res.stderr).contains("typo_key"));
 
+    // Pool settings are validated before connecting
+    for (settings, expected) in [
+        ("max_connections = 0", "at least 1"),
+        (
+            "max_connections = 2\nmin_connections = 3",
+            "must not exceed",
+        ),
+    ] {
+        let pool_toml = dir.join("pool.toml");
+        fs::write(
+            &pool_toml,
+            format!("[database]\ndriver = \"sqlite\"\nurl = \"sqlite::memory:\"\n{settings}\n"),
+        )
+        .unwrap();
+        let res = Command::new(axion_bin())
+            .args(["serve", "--config"])
+            .arg(&pool_toml)
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&res.stderr).contains(expected));
+    }
+
     // Disabled driver (`mssql` not enabled in default features) fails before connect
     #[cfg(not(feature = "mssql"))]
     {

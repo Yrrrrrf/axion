@@ -92,9 +92,9 @@ impl Driver for SqliteDriver {
             if let Some(min) = self.pool.min_connections {
                 opts = opts.min_connections(min);
             }
-            if let Some(test) = self.pool.test_before_acquire {
-                opts = opts.test_before_acquire(test);
-            }
+            // A file-backed connection has no server that can drop it, so the ping before
+            // each checkout only costs throughput. Callers can still turn it on.
+            opts = opts.test_before_acquire(self.pool.test_before_acquire.unwrap_or(false));
             if let Some(timeout) = self.pool.acquire_timeout {
                 opts = opts.acquire_timeout(timeout);
             }

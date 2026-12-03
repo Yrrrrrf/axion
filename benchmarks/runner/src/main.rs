@@ -40,6 +40,14 @@ struct Cli {
     #[arg(short = 'c', long, default_value_t = 16, value_name = "N")]
     concurrency: usize,
 
+    /// Timed runs per workload; the median is reported with the min-to-max spread
+    #[arg(short = 'r', long, default_value_t = 3, value_name = "N")]
+    rounds: usize,
+
+    /// Extra `key = value` line for the `[database]` section (repeatable), e.g. `max_connections=32`
+    #[arg(long = "db-option", value_name = "KEY=VALUE")]
+    db_options: Vec<String>,
+
     /// Pin Axion server to N Tokio worker threads / CPU cores (`taskset` + `TOKIO_WORKER_THREADS`)
     #[arg(long, value_name = "N")]
     cores: Option<usize>,
@@ -105,6 +113,8 @@ fn run(cli: Cli) -> Result<(), String> {
     let opts = RunOptions {
         duration: cli.duration,
         warmup: cli.warmup,
+        rounds: cli.rounds.max(1),
+        db_options: cli.db_options,
         concurrency: cli.concurrency,
         cores: cli.cores,
         workloads: workloads.clone(),

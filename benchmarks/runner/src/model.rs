@@ -166,6 +166,9 @@ pub struct MetricSample {
     pub kb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errs: Option<u64>,
+    /// `(max - min) / median` of throughput across rounds, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

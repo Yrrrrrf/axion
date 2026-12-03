@@ -48,6 +48,7 @@ pub fn run(args: ServeArgs) -> Result<(), CliError> {
             options.exposure.routine = Arc::new(|_| false);
         }
 
+        tracing::debug!(pool = ?cfg.pool, "connection pool settings");
         let api = connect_api(&cfg, options).await?;
 
         let listener = tokio::net::TcpListener::bind(cfg.bind)
@@ -78,20 +79,17 @@ async fn connect_api(
     options: axion::api::GeneratedOptions,
 ) -> Result<axion::api::GeneratedApi, CliError> {
     use crate::config::DriverKind;
-    #[cfg(any(
-        feature = "sqlite",
-        feature = "postgres",
-        feature = "turso",
-        feature = "surrealql",
-        feature = "mssql"
-    ))]
+    #[cfg(any(feature = "turso", feature = "surrealql"))]
     use axion::GeneratedApiConnectExt;
 
     let result = match cfg.driver {
         DriverKind::Sqlite => {
             #[cfg(feature = "sqlite")]
             {
-                axion::api::GeneratedApi::connect_sqlite_with_options(
+                let driver =
+                    axion::drivers::sqlite::SqliteDriver::default().pool_config(cfg.pool.clone());
+                axion::api::GeneratedApi::connect_driver(
+                    &driver,
                     &cfg.url,
                     cfg.schemas.clone(),
                     options,
@@ -106,7 +104,10 @@ async fn connect_api(
         DriverKind::Postgres => {
             #[cfg(feature = "postgres")]
             {
-                axion::api::GeneratedApi::connect_postgres_with_options(
+                let driver = axion::drivers::postgresql::PostgresDriver::default()
+                    .pool_config(cfg.pool.clone());
+                axion::api::GeneratedApi::connect_driver(
+                    &driver,
                     &cfg.url,
                     cfg.schemas.clone(),
                     options,
@@ -157,7 +158,10 @@ async fn connect_api(
         DriverKind::Mssql => {
             #[cfg(feature = "mssql")]
             {
-                axion::api::GeneratedApi::connect_mssql_with_options(
+                let driver =
+                    axion::drivers::mssql::MssqlDriver::default().pool_config(cfg.pool.clone());
+                axion::api::GeneratedApi::connect_driver(
+                    &driver,
                     &cfg.url,
                     cfg.schemas.clone(),
                     options,

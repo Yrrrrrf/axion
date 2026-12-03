@@ -1,5 +1,10 @@
 //! Entry point for the `axion` native CLI executable.
 
+/// Opt-in allocator for allocation-heavy serving.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod args;
 mod commands;
 #[cfg(feature = "serve")]
