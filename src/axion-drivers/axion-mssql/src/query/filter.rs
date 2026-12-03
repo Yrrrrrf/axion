@@ -1,10 +1,13 @@
 //! WHERE, keyset seek, ORDER BY, OFFSET/FETCH and the 2100-parameter budget.
 
 use crate::{
-    error::{Result, invalid},
+    error::Result,
     query::builder::{BoundParam, ROW, TsqlBuilder, bind_value, qualified},
 };
-use axion_db::contract::{Filter, QuerySpec, Resource};
+use axion_db::{
+    contract::{Filter, QuerySpec, Resource},
+    engine::EngineError,
+};
 
 /// SQL Server allows at most 2,100 parameters per RPC / batch.
 const MAX_MSSQL_PARAMS: usize = 2_099;
@@ -12,7 +15,9 @@ const MAX_MSSQL_PARAMS: usize = 2_099;
 pub(crate) fn check_bind_count(base: usize, filter_sets: &[&[Filter]]) -> Result<()> {
     let count = axion_db::sql::bind_count(base, filter_sets);
     if count > MAX_MSSQL_PARAMS {
-        return Err(invalid("SQL Server parameter limit (2100) exceeded"));
+        return Err(EngineError::invalid(
+            "SQL Server parameter limit (2100) exceeded",
+        ));
     }
     Ok(())
 }
@@ -42,7 +47,7 @@ pub(crate) fn push_filters(
     for f in filters {
         let col = resource
             .column(&f.field)
-            .ok_or_else(|| invalid("Unknown filter field"))?;
+            .ok_or_else(|| EngineError::invalid("Unknown filter field"))?;
         let selected = qualified(alias, &f.field);
         q.push(" AND ");
         match f.operator.as_str() {
@@ -50,7 +55,7 @@ pub(crate) fn push_filters(
                 let is_null = f
                     .value
                     .as_bool()
-                    .ok_or_else(|| invalid("isnull filter requires boolean value"))?;
+                    .ok_or_else(|| EngineError::invalid("isnull filter requires boolean value"))?;
                 q.push(&selected)
                     .push(if is_null { " IS NULL" } else { " IS NOT NULL" });
             }
@@ -64,7 +69,7 @@ pub(crate) fn push_filters(
                 let items = f
                     .value
                     .as_array()
-                    .ok_or_else(|| invalid("in/notin filter requires array value"))?;
+                    .ok_or_else(|| EngineError::invalid("in/notin filter requires array value"))?;
                 if items.is_empty() {
                     q.push(if f.operator == "in" { "1 = 0" } else { "1 = 1" });
                 } else {
@@ -86,7 +91,7 @@ pub(crate) fn push_filters(
                 let pattern = f
                     .value
                     .as_str()
-                    .ok_or_else(|| invalid("Expected pattern string"))?;
+                    .ok_or_else(|| EngineError::invalid("Expected pattern string"))?;
                 q.push(&selected)
                     .push(" LIKE ")
                     .push_bind(BoundParam::Str(pattern.to_owned()));
@@ -95,7 +100,7 @@ pub(crate) fn push_filters(
                 let pattern = f
                     .value
                     .as_str()
-                    .ok_or_else(|| invalid("Expected pattern string"))?;
+                    .ok_or_else(|| EngineError::invalid("Expected pattern string"))?;
                 q.push("LOWER(")
                     .push(&selected)
                     .push(") LIKE LOWER(")
@@ -110,7 +115,7 @@ pub(crate) fn push_filters(
                     "gte" => " >= ",
                     "lt" => " < ",
                     "lte" => " <= ",
-                    _ => return Err(invalid("Unknown filter operator")),
+                    _ => return Err(EngineError::invalid("Unknown filter operator")),
                 };
                 q.push(&selected)
                     .push(sql_op)
@@ -136,7 +141,7 @@ pub(crate) fn order_clause(
     } else {
         for sort in &query.sort {
             if resource.column(&sort.field).is_none() {
-                return Err(invalid("Unknown sort field"));
+                return Err(EngineError::invalid("Unknown sort field"));
             }
             let dir = if sort.descending { "DESC" } else { "ASC" };
             extra_order.push(format!("{} {dir}", qualified(ROW, &sort.field)));
@@ -158,8 +163,9 @@ pub(crate) fn push_sort_page(
 ) -> Result<()> {
     let order = order_clause(resource, query, extra_order)?;
     q.push(" ORDER BY ").push(&order);
-    let offset = i64::try_from(query.offset).map_err(|_| invalid("Offset too large"))?;
-    let limit = i64::try_from(query.limit).map_err(|_| invalid("Limit too large"))?;
+    let offset =
+        i64::try_from(query.offset).map_err(|_| EngineError::invalid("Offset too large"))?;
+    let limit = i64::try_from(query.limit).map_err(|_| EngineError::invalid("Limit too large"))?;
     q.push(" OFFSET ")
         .push_bind(BoundParam::I64(offset))
         .push(" ROWS FETCH NEXT ")

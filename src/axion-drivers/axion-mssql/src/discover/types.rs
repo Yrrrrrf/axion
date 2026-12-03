@@ -1,25 +1,9 @@
 //! SQL Server types as [`LogicalType`]s, and the driver's capabilities.
 
-use axion_db::{
-    contract::{Capabilities, LogicalType},
-    sql::names,
-};
+use axion_db::contract::{Capabilities, LogicalType};
 
 pub(crate) fn mssql_capabilities() -> Capabilities {
-    Capabilities {
-        operations: names(&["read", "create", "update", "delete"]),
-        filter_operators: names(&[
-            "eq", "ne", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in", "notin", "isnull",
-        ]),
-        relationships: names(&["foreign_key", "edge"]),
-        transactions: true,
-        native_queries: true,
-        sorting: true,
-        projection: true,
-        expansion: true,
-        unset_fields: false,
-        keyset_types: names(&["integer", "string", "uuid", "decimal", "date"]),
-    }
+    Capabilities::complete(&["integer", "string", "uuid", "decimal", "date"])
 }
 
 /// Map a SQL Server base type name and catalog metadata to a contract 1.1 [`LogicalType`].

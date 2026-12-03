@@ -109,14 +109,14 @@ src/
 ├── driver.rs         # XDriver: connection URL, pool, `Driver` impl, `XEngineExt`
 ├── adapter.rs        # XAdapter: `BackendAdapter` (discover, begin, ping, fork, direct reads)
 ├── transaction.rs    # `BackendTransaction`: dispatches to query/ and routine.rs; commit, rollback, session values
-├── error.rs          # native errors → `EngineError`, and the `invalid` / `unsupported` shorthands
+├── error.rs          # native errors → `EngineError` (shorthands are `EngineError::invalid`, `::unsupported`, …)
 ├── discover/
 │   ├── mod.rs        # discover(): reads the catalog and builds the `SchemaGraph`
 │   ├── queries.rs    # catalog SQL and the rows it returns (SurrealDB: ddl.rs, its DEFINE parser)
 │   └── types.rs      # native type → `LogicalType`, and the driver's `Capabilities`
 ├── query/
-│   ├── builder.rs    # statement builder, quoting, binding values
-│   ├── filter.rs     # WHERE, keyset seek, ORDER BY, paging, the bind budget
+│   ├── builder.rs    # statement builder, quoting, binding values (SQLite, Turso: shared statements → SDK values)
+│   ├── filter.rs     # WHERE, keyset seek, ORDER BY, paging, the bind budget (not in SQLite or Turso)
 │   ├── read.rs       # reads, including the raw-JSON fast paths
 │   ├── write.rs      # create, update, delete
 │   └── traverse.rs   # relationship traversal, one parent or a batch
@@ -127,7 +127,11 @@ src/
 
 Driver-specific files keep to the same idea: PostgreSQL's `cache.rs` (per-resource statement metadata) and `discover/routines.rs`, SQL Server's `connection.rs` (URL and ADO.NET connection strings, the bb8 manager). PostgreSQL and SQL Server still run every operation through one function, `query/execute.rs`, instead of `read.rs` + `write.rs`.
 
-Code the SQL drivers share lives in `axion_db::sql`: ANSI quoting (`quote_ident`, `qualified`, `table`, `field`), `order_keys`, `bind_count`, catalog ids (`hash_prefix`, `tuple_repr`), `session_value`, and `sql::ddl`, which reads constraint names and expressions back out of `CREATE TABLE` text for SQLite and Turso. SQL Server quotes with brackets, so it keeps its own quoting.
+Code the SQL drivers share lives in `axion_db::sql`: ANSI quoting (`quote_ident`, `qualified`, `table`, `field`), `order_keys`, `bind_count`, `join_predicate` (with the driver's quoting), catalog ids (`hash_prefix`, `tuple_repr`) and the catalog foreign-key `Relationship` (`foreign_key`), `session_value`, and `sql::ddl`, which reads constraint names and expressions back out of `CREATE TABLE` text for SQLite and Turso. SQL Server quotes with brackets, so it keeps its own quoting and its own relationship ids.
+
+SQLite and Turso speak the same dialect, so `axion_db::sql::lite` builds their statements: `SqlBuilder` with numbered placeholders (`?1`, `?2`, …) and SDK-free `SqlValue`s, the WHERE / seek / ORDER BY / LIMIT clauses, and whole statements (`read_query`, `write_query`, `traverse_query`, `traverse_batch_query`, `lock_query`), plus `decode_cell` for result cells. Each of the two drivers only converts values to its SDK, runs the statement and reads rows, so it has no `query/filter.rs`.
+
+Also shared, in the contract: `EngineError::{invalid, invalid_record, unsupported}`, `Relationship::oriented` (the join fields walked in a direction), `Capabilities::complete` (every driver starts from it), and `ExecutionContext::is_scoped`.
 
 ---
 

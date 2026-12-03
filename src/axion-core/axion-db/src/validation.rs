@@ -21,10 +21,6 @@ pub enum Purpose {
     Read,
 }
 
-fn invalid(message: impl Into<String>) -> EngineError {
-    EngineError::Invalid(message.into())
-}
-
 fn as_output(error: EngineError) -> EngineError {
     match error {
         EngineError::Invalid(message) => EngineError::InvalidRecord(message),
@@ -34,7 +30,7 @@ fn as_output(error: EngineError) -> EngineError {
 
 fn field_error(name: &str, error: EngineError) -> EngineError {
     match error {
-        EngineError::Invalid(message) => invalid(format!("{name}: {message}")),
+        EngineError::Invalid(message) => EngineError::invalid(format!("{name}: {message}")),
         error => error,
     }
 }
@@ -60,7 +56,7 @@ fn normalize_record_inner(
     values: Value,
 ) -> Result<Value, EngineError> {
     let Value::Object(mut values) = values else {
-        return Err(invalid("Record must be an object"));
+        return Err(EngineError::invalid("Record must be an object"));
     };
     // Values are normalized in place, so a record keeps its map and key strings.
     // Behavior is read by reference: this runs for every column of every row, and
@@ -88,7 +84,10 @@ fn normalize_record_inner(
         };
         if !allowed {
             if values.contains_key(&column.name) {
-                return Err(invalid(format!("Field is not writable: {}", column.name)));
+                return Err(EngineError::invalid(format!(
+                    "Field is not writable: {}",
+                    column.name
+                )));
             }
             continue;
         }
@@ -101,12 +100,18 @@ fn normalize_record_inner(
                 Purpose::Read => declared.is_none_or(|b| b.required_on_read),
             };
             if required {
-                return Err(invalid(format!("Missing field: {}", column.name)));
+                return Err(EngineError::invalid(format!(
+                    "Missing field: {}",
+                    column.name
+                )));
             }
             continue;
         };
         if slot.is_null() && !column.is_nullable {
-            return Err(invalid(format!("Field cannot be null: {}", column.name)));
+            return Err(EngineError::invalid(format!(
+                "Field cannot be null: {}",
+                column.name
+            )));
         }
         let strict = identity && native;
         let logical = if strict {
@@ -121,7 +126,7 @@ fn normalize_record_inner(
     if matched != values.len()
         && let Some(name) = values.keys().find(|name| resource.column(name).is_none())
     {
-        return Err(invalid(format!("Unknown field: {name}")));
+        return Err(EngineError::invalid(format!("Unknown field: {name}")));
     }
     Ok(Value::Object(values))
 }
@@ -145,7 +150,9 @@ pub fn validate_unset(
             .iter()
             .any(|part| &part.name == name);
         if !writable || identity || !seen.insert(name) {
-            return Err(invalid(format!("Field cannot be removed: {name}")));
+            return Err(EngineError::invalid(format!(
+                "Field cannot be removed: {name}"
+            )));
         }
     }
     if !names.is_empty() && !supports_unset {
@@ -168,15 +175,15 @@ pub fn normalize_filters(
             .iter()
             .find(|col| col.name == filter.field)
             .filter(|_| capabilities.filter_operators.contains(&filter.operator))
-            .ok_or_else(|| invalid("Unknown field or unsupported filter"))?;
+            .ok_or_else(|| EngineError::invalid("Unknown field or unsupported filter"))?;
         let logical = column_type(col);
         let value = std::mem::take(&mut filter.value);
         filter.value = match filter.operator.as_str() {
             "isnull" if value.is_boolean() => value,
-            "isnull" => return Err(invalid("isnull requires a boolean")),
+            "isnull" => return Err(EngineError::invalid("isnull requires a boolean")),
             "in" | "notin" => {
                 let Value::Array(values) = value else {
-                    return Err(invalid("Membership requires a list"));
+                    return Err(EngineError::invalid("Membership requires a list"));
                 };
                 Value::Array(
                     values
@@ -191,7 +198,9 @@ pub fn normalize_filters(
             {
                 value
             }
-            "like" | "ilike" => return Err(invalid("Pattern requires a string field")),
+            "like" | "ilike" => {
+                return Err(EngineError::invalid("Pattern requires a string field"));
+            }
             _ => normalize(&logical, value, false, 0, BinaryEncoding::Filter)?,
         };
     }
@@ -200,7 +209,7 @@ pub fn normalize_filters(
 
 pub fn normalize_routine_args(routine: &Routine, args: Value) -> Result<Value, EngineError> {
     let Value::Object(mut args) = args else {
-        return Err(invalid("Routine arguments must be an object"));
+        return Err(EngineError::invalid("Routine arguments must be an object"));
     };
     let mut result = Map::new();
     for parameter in &routine.parameters {
@@ -214,13 +223,16 @@ pub fn normalize_routine_args(routine: &Routine, args: Value) -> Result<Value, E
                 result.insert(parameter.name.clone(), value);
             }
             None if !parameter.has_default => {
-                return Err(invalid(format!("Missing argument: {}", parameter.name)));
+                return Err(EngineError::invalid(format!(
+                    "Missing argument: {}",
+                    parameter.name
+                )));
             }
             None => {}
         }
     }
     if let Some(name) = args.keys().next() {
-        return Err(invalid(format!("Unknown argument: {name}")));
+        return Err(EngineError::invalid(format!("Unknown argument: {name}")));
     }
     Ok(Value::Object(result))
 }
@@ -275,17 +287,17 @@ fn normalize(
     binary: BinaryEncoding,
 ) -> Result<Value, EngineError> {
     if depth > 64 {
-        return Err(invalid("Value nesting exceeds limit"));
+        return Err(EngineError::invalid("Value nesting exceeds limit"));
     }
     if value.is_null() {
         return if ty.nullable {
             Ok(Value::Null)
         } else {
-            Err(invalid("Value cannot be null"))
+            Err(EngineError::invalid("Value cannot be null"))
         };
     }
     let recurse = |child: &LogicalType, value| normalize(child, value, strict, depth + 1, binary);
-    let mismatch = || invalid(format!("Invalid {} value", ty.kind));
+    let mismatch = || EngineError::invalid(format!("Invalid {} value", ty.kind));
     match ty.kind.as_str() {
         "string" => {
             let value = value.as_str().ok_or_else(mismatch)?;
@@ -389,11 +401,11 @@ fn normalize(
                 let normalized = recurse(child, value)?;
                 if ty.kind == "set" {
                     let typed = IdentityValue::from_json(child, &normalized)
-                        .map_err(|error| invalid(error.to_string()))?;
+                        .map_err(|error| EngineError::invalid(error.to_string()))?;
                     let key = serde_json::to_string(&typed)
-                        .map_err(|error| invalid(error.to_string()))?;
+                        .map_err(|error| EngineError::invalid(error.to_string()))?;
                     if !unique.insert(key) {
-                        return Err(invalid("Set elements must be unique"));
+                        return Err(EngineError::invalid("Set elements must be unique"));
                     }
                 }
                 result.push(normalized);
@@ -415,12 +427,16 @@ fn normalize(
                         recurse(child, val).map_err(|error| field_error(name, error))?,
                     );
                 } else if !ty.optional_fields.contains(name) {
-                    return Err(invalid(format!("Missing object field: {name}")));
+                    return Err(EngineError::invalid(format!(
+                        "Missing object field: {name}"
+                    )));
                 }
             }
             let open = ty.open.unwrap_or(ty.fields.is_empty());
             if let Some(name) = values.keys().next().filter(|_| !open) {
-                return Err(invalid(format!("Unknown object field: {name}")));
+                return Err(EngineError::invalid(format!(
+                    "Unknown object field: {name}"
+                )));
             }
             let fallback = LogicalType::default();
             for (name, val) in values {
@@ -450,28 +466,30 @@ fn normalize(
                 object.len() == 2 && object.contains_key("type") && object.contains_key("value")
             });
             let value: IdentityValue = if tagged {
-                serde_json::from_value(value).map_err(|e| invalid(e.to_string()))?
+                serde_json::from_value(value).map_err(|e| EngineError::invalid(e.to_string()))?
             } else {
                 IdentityValue::from_json(&LogicalType::default(), &value)
-                    .map_err(|e| invalid(e.to_string()))?
+                    .map_err(|e| EngineError::invalid(e.to_string()))?
             };
-            let value = value.canonicalized().map_err(|e| invalid(e.to_string()))?;
-            serde_json::to_value(value).map_err(|e| invalid(e.to_string()))
+            let value = value
+                .canonicalized()
+                .map_err(|e| EngineError::invalid(e.to_string()))?;
+            serde_json::to_value(value).map_err(|e| EngineError::invalid(e.to_string()))
         }
         "record" => {
             let reference: RecordRef =
-                serde_json::from_value(value).map_err(|e| invalid(e.to_string()))?;
+                serde_json::from_value(value).map_err(|e| EngineError::invalid(e.to_string()))?;
             let reference = reference
                 .canonicalized()
-                .map_err(|e| invalid(e.to_string()))?;
+                .map_err(|e| EngineError::invalid(e.to_string()))?;
             if ty
                 .reference
                 .as_ref()
                 .is_some_and(|target| target != &reference.resource)
             {
-                return Err(invalid("Reference targets the wrong resource"));
+                return Err(EngineError::invalid("Reference targets the wrong resource"));
             }
-            serde_json::to_value(reference).map_err(|e| invalid(e.to_string()))
+            serde_json::to_value(reference).map_err(|e| EngineError::invalid(e.to_string()))
         }
         _ => Ok(value),
     }
@@ -518,7 +536,9 @@ fn check_length(ty: &LogicalType, len: usize) -> Result<(), EngineError> {
     if ty.min_length.is_some_and(|bound| len < bound)
         || ty.max_length.is_some_and(|bound| len > bound)
     {
-        return Err(invalid("Value length is outside the declared bounds"));
+        return Err(EngineError::invalid(
+            "Value length is outside the declared bounds",
+        ));
     }
     Ok(())
 }

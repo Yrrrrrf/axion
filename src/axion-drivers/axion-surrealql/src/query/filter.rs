@@ -51,9 +51,7 @@ pub(crate) fn append_filters(
             }
             "in" | "notin" => {
                 let JsonValue::Array(items) = &filter.value else {
-                    return Err(EngineError::Invalid(
-                        "Membership filter requires a list".into(),
-                    ));
+                    return Err(EngineError::invalid("Membership filter requires a list"));
                 };
                 let converted: Vec<SurrealValue> = items
                     .iter()
@@ -75,7 +73,7 @@ pub(crate) fn append_filters(
                 let is_null = filter
                     .value
                     .as_bool()
-                    .ok_or_else(|| EngineError::Invalid("isnull requires a boolean".into()))?;
+                    .ok_or_else(|| EngineError::invalid("isnull requires a boolean"))?;
                 if is_null {
                     clauses.push(format!("({field_expr} IS NONE OR {field_expr} IS NULL)"));
                 } else {
@@ -88,7 +86,7 @@ pub(crate) fn append_filters(
                 let pattern = filter
                     .value
                     .as_str()
-                    .ok_or_else(|| EngineError::Invalid("Pattern requires a string".into()))?;
+                    .ok_or_else(|| EngineError::invalid("Pattern requires a string"))?;
                 let regex = if filter.operator == "ilike" {
                     like_to_regex(&pattern.to_lowercase())
                 } else {
@@ -105,7 +103,7 @@ pub(crate) fn append_filters(
                 }
             }
             other => {
-                return Err(EngineError::Unsupported(format!(
+                return Err(EngineError::unsupported(format!(
                     "Unsupported filter operator: {other}"
                 )));
             }

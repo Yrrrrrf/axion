@@ -1,11 +1,15 @@
 //! SQLite rows as JSON records.
 
 use crate::error::sqlx_err;
-use axion_db::{contract::Resource, engine::EngineError};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE};
-use serde_json::{Map, Value, json};
-use sqlx::{Row, TypeInfo, ValueRef, sqlite::SqliteRow};
+use axion_db::{
+    contract::{LogicalType, Resource},
+    engine::EngineError,
+    sql::lite::{Cell, decode_cell},
+};
+use serde_json::{Map, Value};
+use sqlx::{ColumnIndex, Row, TypeInfo, ValueRef, sqlite::SqliteRow};
 
+/// One record of `r` from `row`: by position, or from the columns aliased `{alias}0`, `{alias}1`, ….
 pub(crate) fn decode(
     r: &Resource,
     row: &SqliteRow,
@@ -13,91 +17,40 @@ pub(crate) fn decode(
 ) -> Result<Value, EngineError> {
     let mut out = Map::with_capacity(r.columns.len());
     for (i, col) in r.columns.iter().enumerate() {
-        let k = col.logical_type.kind.as_str();
-        let decimal = |f: f64| {
-            json!(format!(
-                "{:.*}",
-                col.logical_type.scale.unwrap_or(10).clamp(0, 64) as usize,
-                f
-            ))
-        };
-        let v = if let Some(a) = alias {
-            let slot = format!("{a}{i}");
-            let raw = row.try_get_raw(slot.as_str()).map_err(sqlx_err)?;
-            if raw.is_null() {
-                Value::Null
-            } else {
-                match raw.type_info().name() {
-                    "INTEGER" | "INT" | "BOOLEAN" => {
-                        let n: i64 = row.try_get_unchecked(slot.as_str()).map_err(sqlx_err)?;
-                        if k == "boolean" {
-                            json!(n != 0)
-                        } else if k == "decimal" {
-                            Value::String(n.to_string())
-                        } else {
-                            json!(n)
-                        }
-                    }
-                    "REAL" | "FLOAT" => {
-                        let f: f64 = row.try_get_unchecked(slot.as_str()).map_err(sqlx_err)?;
-                        if k == "decimal" { decimal(f) } else { json!(f) }
-                    }
-                    "BLOB" => {
-                        let bytes: Vec<u8> =
-                            row.try_get_unchecked(slot.as_str()).map_err(sqlx_err)?;
-                        json!(URL_SAFE.encode(bytes))
-                    }
-                    _ => {
-                        let s: String = row.try_get_unchecked(slot.as_str()).map_err(sqlx_err)?;
-                        if k == "json" {
-                            serde_json::from_str(&s).map_err(|_| {
-                                EngineError::InvalidRecord("Invalid JSON value".into())
-                            })?
-                        } else {
-                            json!(s)
-                        }
-                    }
-                }
-            }
-        } else {
+        let value = match alias {
+            Some(a) => cell(row, format!("{a}{i}").as_str(), &col.logical_type)?,
             // Positional index access avoids 2 column-name hash lookups per cell.
-            let raw = row.try_get_raw(i).map_err(sqlx_err)?;
-            if raw.is_null() {
-                Value::Null
-            } else {
-                match raw.type_info().name() {
-                    "INTEGER" | "INT" | "BOOLEAN" => {
-                        let n: i64 = row.try_get_unchecked(i).map_err(sqlx_err)?;
-                        if k == "boolean" {
-                            json!(n != 0)
-                        } else if k == "decimal" {
-                            Value::String(n.to_string())
-                        } else {
-                            json!(n)
-                        }
-                    }
-                    "REAL" | "FLOAT" => {
-                        let f: f64 = row.try_get_unchecked(i).map_err(sqlx_err)?;
-                        if k == "decimal" { decimal(f) } else { json!(f) }
-                    }
-                    "BLOB" => {
-                        let bytes: Vec<u8> = row.try_get_unchecked(i).map_err(sqlx_err)?;
-                        json!(URL_SAFE.encode(bytes))
-                    }
-                    _ => {
-                        let s: String = row.try_get_unchecked(i).map_err(sqlx_err)?;
-                        if k == "json" {
-                            serde_json::from_str(&s).map_err(|_| {
-                                EngineError::InvalidRecord("Invalid JSON value".into())
-                            })?
-                        } else {
-                            json!(s)
-                        }
-                    }
-                }
-            }
+            None => cell(row, i, &col.logical_type)?,
         };
-        out.insert(col.name.clone(), v);
+        out.insert(col.name.clone(), value);
     }
     Ok(Value::Object(out))
+}
+
+fn cell<I: ColumnIndex<SqliteRow> + Copy>(
+    row: &SqliteRow,
+    i: I,
+    ty: &LogicalType,
+) -> Result<Value, EngineError> {
+    let raw = row.try_get_raw(i).map_err(sqlx_err)?;
+    if raw.is_null() {
+        return decode_cell(Cell::Null, ty);
+    }
+    match raw.type_info().name() {
+        "INTEGER" | "INT" | "BOOLEAN" => decode_cell(
+            Cell::Integer(row.try_get_unchecked(i).map_err(sqlx_err)?),
+            ty,
+        ),
+        "REAL" | "FLOAT" => {
+            decode_cell(Cell::Real(row.try_get_unchecked(i).map_err(sqlx_err)?), ty)
+        }
+        "BLOB" => {
+            let bytes: Vec<u8> = row.try_get_unchecked(i).map_err(sqlx_err)?;
+            decode_cell(Cell::Blob(&bytes), ty)
+        }
+        _ => {
+            let text: String = row.try_get_unchecked(i).map_err(sqlx_err)?;
+            decode_cell(Cell::Text(&text), ty)
+        }
+    }
 }

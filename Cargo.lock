@@ -590,7 +590,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2",
  "sqlx",
  "tokio",
 ]
@@ -608,7 +607,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2",
  "surrealdb",
  "tokio",
  "uuid",
@@ -625,7 +623,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "turso",
 ]

@@ -3,47 +3,21 @@
 use crate::{
     cache::{MetaCache, resolve_meta},
     decode::decode_record_if_needed,
-    error::{Result, bad_row, invalid, sqlx_err, unsupported},
+    error::{Result, sqlx_err},
     query::{
-        builder::{EDGE, ROW, SOURCE, bind_col, complete_identity, identities},
+        builder::{EDGE, ROW, SOURCE, bind_col, identities},
         filter::{check_bind_count, filters, sort_page},
         read::fetch_json,
     },
 };
 use axion_db::{
     contract::{Relationship, Resource, Traverse},
-    sql::{qualified, quote_ident},
+    driver::complete_identity,
+    engine::EngineError,
+    sql::{join_predicate, qualified, quote_ident},
 };
 use serde_json::Value;
 use sqlx::{PgConnection, QueryBuilder, types::Json};
-
-fn join_predicate(
-    left_alias: &str,
-    left: &Resource,
-    left_fields: &[String],
-    right_alias: &str,
-    right: &Resource,
-    right_fields: &[String],
-) -> Result<String> {
-    if left_fields.is_empty() || left_fields.len() != right_fields.len() {
-        return Err(invalid("Invalid relationship field pairing"));
-    }
-    left_fields
-        .iter()
-        .zip(right_fields)
-        .map(|(lhs, rhs)| {
-            if left.column(lhs).is_none() || right.column(rhs).is_none() {
-                return Err(invalid("Unknown relationship field"));
-            }
-            Ok(format!(
-                "{} = {}",
-                qualified(left_alias, lhs),
-                qualified(right_alias, rhs)
-            ))
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(|parts| parts.join(" AND "))
-}
 
 /// Keep relationship equality and pagination on the database. A join preserves
 /// multiple edges that refer to the same pair of records.
@@ -66,21 +40,7 @@ pub(crate) async fn traverse_with_cache(
     let target_meta = resolve_meta(conn, target, cache).await?;
     let source_casts = &source_meta.casts;
     let target_casts = &target_meta.casts;
-    let (from, to, edge_from, edge_to) = match request.direction.as_str() {
-        "out" => (
-            &relation.source_fields,
-            &relation.target_fields,
-            &relation.backing_source_fields,
-            &relation.backing_target_fields,
-        ),
-        "in" => (
-            &relation.target_fields,
-            &relation.source_fields,
-            &relation.backing_target_fields,
-            &relation.backing_source_fields,
-        ),
-        _ => return Err(invalid("Invalid traversal direction")),
-    };
+    let [from, to, edge_from, edge_to] = relation.oriented(&request.direction)?;
     let source_alias = quote_ident(SOURCE);
     let row_alias = quote_ident(ROW);
     let edge_alias = quote_ident(EDGE);
@@ -103,30 +63,37 @@ pub(crate) async fn traverse_with_cache(
     let edge_keys = match (relation.kind.as_str(), backing) {
         ("foreign_key", None) => {
             if request.with_edge || !request.edge_filters.is_empty() {
-                return Err(invalid("Relationship has no edge resource"));
+                return Err(EngineError::invalid("Relationship has no edge resource"));
             }
             q.push(" JOIN ")
                 .push(target_meta.quoted_table.as_ref())
                 .push(" AS ")
                 .push(&row_alias)
                 .push(" ON ")
-                .push(join_predicate(SOURCE, source, from, ROW, target, to)?)
+                .push(join_predicate(
+                    qualified,
+                    (SOURCE, source, from),
+                    (ROW, target, to),
+                )?)
                 .push(" WHERE TRUE");
             Vec::new()
         }
         ("edge", Some(edge)) => {
             let edge_meta = resolve_meta(conn, edge, cache).await?;
             edge_needs_decode = edge_meta.needs_value_decode;
-            let fwd_source = join_predicate(SOURCE, source, from, EDGE, edge, edge_from)?;
-            let fwd_target = join_predicate(ROW, target, to, EDGE, edge, edge_to)?;
+            let fwd_source =
+                join_predicate(qualified, (SOURCE, source, from), (EDGE, edge, edge_from))?;
+            let fwd_target = join_predicate(qualified, (ROW, target, to), (EDGE, edge, edge_to))?;
             q.push(" JOIN ")
                 .push(edge_meta.quoted_table.as_ref())
                 .push(" AS ")
                 .push(&edge_alias)
                 .push(" ON ");
             if !relation.directed && relation.source == relation.target {
-                let rev_source = join_predicate(SOURCE, source, to, EDGE, edge, edge_to)?;
-                let rev_target = join_predicate(ROW, target, from, EDGE, edge, edge_from)?;
+                let rev_source =
+                    join_predicate(qualified, (SOURCE, source, to), (EDGE, edge, edge_to))?;
+                let rev_target =
+                    join_predicate(qualified, (ROW, target, from), (EDGE, edge, edge_from))?;
                 q.push(format!("({fwd_source}) OR ({rev_source})"))
                     .push(" JOIN ")
                     .push(target_meta.quoted_table.as_ref())
@@ -152,7 +119,11 @@ pub(crate) async fn traverse_with_cache(
                 .map(|name| qualified(EDGE, name))
                 .collect()
         }
-        _ => return Err(unsupported("Relationship traversal unsupported")),
+        _ => {
+            return Err(EngineError::unsupported(
+                "Relationship traversal unsupported",
+            ));
+        }
     };
     identities(&mut q, source, source_casts, SOURCE, &request.identity)?;
     filters(&mut q, target, target_casts, ROW, &request.query.filters)?;
@@ -164,7 +135,7 @@ pub(crate) async fn traverse_with_cache(
         .map(|row| {
             if let Some(edge) = backing.filter(|_| request.with_edge) {
                 let Value::Object(mut row) = row else {
-                    return Err(bad_row("Expected traversal record"));
+                    return Err(EngineError::invalid_record("Expected traversal record"));
                 };
                 for (name, resource, needs) in [
                     ("record", target, target_meta.needs_value_decode),
@@ -172,7 +143,7 @@ pub(crate) async fn traverse_with_cache(
                 ] {
                     let value = row
                         .get_mut(name)
-                        .ok_or_else(|| bad_row("Missing traversal record"))?;
+                        .ok_or_else(|| EngineError::invalid_record("Missing traversal record"))?;
                     *value = decode_record_if_needed(std::mem::take(value), resource, needs)?;
                 }
                 Ok(Value::Object(row))
@@ -228,21 +199,7 @@ pub(crate) async fn traverse_batch_with_cache(
     let source_casts = &source_meta.casts;
     let target_casts = &target_meta.casts;
 
-    let (from, to, edge_from, edge_to) = match request.direction.as_str() {
-        "out" => (
-            &relation.source_fields,
-            &relation.target_fields,
-            &relation.backing_source_fields,
-            &relation.backing_target_fields,
-        ),
-        "in" => (
-            &relation.target_fields,
-            &relation.source_fields,
-            &relation.backing_target_fields,
-            &relation.backing_source_fields,
-        ),
-        _ => return Err(invalid("Invalid traversal direction")),
-    };
+    let [from, to, edge_from, edge_to] = relation.oriented(&request.direction)?;
 
     const PARENTS: &str = "axion_parents";
     const PARENT_IDX: &str = "axion_parent_idx";
@@ -271,13 +228,14 @@ pub(crate) async fn traverse_batch_with_cache(
         if idx != 0 {
             q.push(", ");
         }
-        let idx_i32 = i32::try_from(idx).map_err(|_| invalid("Too many parent keys"))?;
+        let idx_i32 =
+            i32::try_from(idx).map_err(|_| EngineError::invalid("Too many parent keys"))?;
         q.push("(").push_bind(idx_i32).push("::int4");
         for pk_name in pk_cols {
             let (_, val) = key
                 .iter()
                 .find(|(k, _)| k == pk_name)
-                .ok_or_else(|| invalid("Complete primary key identity required"))?;
+                .ok_or_else(|| EngineError::invalid("Complete primary key identity required"))?;
             q.push(", ");
             bind_col(&mut q, source, source_casts, pk_name, val, false)?;
         }
@@ -320,30 +278,37 @@ pub(crate) async fn traverse_batch_with_cache(
     let edge_keys = match (relation.kind.as_str(), backing) {
         ("foreign_key", None) => {
             if request.with_edge || !request.edge_filters.is_empty() {
-                return Err(invalid("Relationship has no edge resource"));
+                return Err(EngineError::invalid("Relationship has no edge resource"));
             }
             q.push(" JOIN ")
                 .push(target_meta.quoted_table.as_ref())
                 .push(" AS ")
                 .push(&row_alias)
                 .push(" ON ")
-                .push(join_predicate(SOURCE, source, from, ROW, target, to)?)
+                .push(join_predicate(
+                    qualified,
+                    (SOURCE, source, from),
+                    (ROW, target, to),
+                )?)
                 .push(" WHERE TRUE");
             Vec::new()
         }
         ("edge", Some(edge)) => {
             let edge_meta = resolve_meta(conn, edge, cache).await?;
             edge_needs_decode = edge_meta.needs_value_decode;
-            let fwd_source = join_predicate(SOURCE, source, from, EDGE, edge, edge_from)?;
-            let fwd_target = join_predicate(ROW, target, to, EDGE, edge, edge_to)?;
+            let fwd_source =
+                join_predicate(qualified, (SOURCE, source, from), (EDGE, edge, edge_from))?;
+            let fwd_target = join_predicate(qualified, (ROW, target, to), (EDGE, edge, edge_to))?;
             q.push(" JOIN ")
                 .push(edge_meta.quoted_table.as_ref())
                 .push(" AS ")
                 .push(&edge_alias)
                 .push(" ON ");
             if !relation.directed && relation.source == relation.target {
-                let rev_source = join_predicate(SOURCE, source, to, EDGE, edge, edge_to)?;
-                let rev_target = join_predicate(ROW, target, from, EDGE, edge, edge_from)?;
+                let rev_source =
+                    join_predicate(qualified, (SOURCE, source, to), (EDGE, edge, edge_to))?;
+                let rev_target =
+                    join_predicate(qualified, (ROW, target, from), (EDGE, edge, edge_from))?;
                 q.push(format!("({fwd_source}) OR ({rev_source})"))
                     .push(" JOIN ")
                     .push(target_meta.quoted_table.as_ref())
@@ -369,7 +334,11 @@ pub(crate) async fn traverse_batch_with_cache(
                 .map(|name| qualified(EDGE, name))
                 .collect()
         }
-        _ => return Err(unsupported("Relationship traversal unsupported")),
+        _ => {
+            return Err(EngineError::unsupported(
+                "Relationship traversal unsupported",
+            ));
+        }
     };
 
     for (pk_name, pk_alias) in pk_cols.iter().zip(&pk_aliases) {
@@ -401,10 +370,10 @@ pub(crate) async fn traverse_batch_with_cache(
         let slot = usize::try_from(idx)
             .ok()
             .and_then(|i| grouped.get_mut(i))
-            .ok_or_else(|| bad_row("Invalid batch parent index"))?;
+            .ok_or_else(|| EngineError::invalid_record("Invalid batch parent index"))?;
         let decoded = if let Some(edge) = backing.filter(|_| request.with_edge) {
             let Value::Object(mut row) = row else {
-                return Err(bad_row("Expected traversal record"));
+                return Err(EngineError::invalid_record("Expected traversal record"));
             };
             for (name, resource, needs) in [
                 ("record", target, target_meta.needs_value_decode),
@@ -412,7 +381,7 @@ pub(crate) async fn traverse_batch_with_cache(
             ] {
                 let value = row
                     .get_mut(name)
-                    .ok_or_else(|| bad_row("Missing traversal record"))?;
+                    .ok_or_else(|| EngineError::invalid_record("Missing traversal record"))?;
                 *value = decode_record_if_needed(std::mem::take(value), resource, needs)?;
             }
             Value::Object(row)

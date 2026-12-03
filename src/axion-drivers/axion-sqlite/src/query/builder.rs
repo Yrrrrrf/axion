@@ -1,57 +1,28 @@
-//! Quoting and binding values.
+//! Statements from `axion_db::sql::lite` as sqlx arguments, and quoting.
 
-use crate::error::bad;
-use axion_db::{contract::Resource, engine::EngineError};
-use serde_json::Value;
-use sqlx::{QueryBuilder, Sqlite};
+use axion_db::{
+    engine::EngineError,
+    sql::lite::{SqlBuilder, SqlValue},
+};
+use sqlx::{Arguments, sqlite::SqliteArguments};
 
 pub(crate) fn sql_str_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-pub(crate) fn bind(
-    q: &mut QueryBuilder<'_, Sqlite>,
-    r: &Resource,
-    n: &str,
-    v: &Value,
-) -> Result<(), EngineError> {
-    let kind = r
-        .column(n)
-        .ok_or_else(|| bad("Unknown column"))?
-        .logical_type
-        .kind
-        .as_str();
-    match (kind, v) {
-        ("json", _) => {
-            q.push_bind(v.to_string());
+/// A built statement's SQL and its arguments, for `sqlx::query_with`.
+pub(crate) fn parts(q: SqlBuilder) -> Result<(String, SqliteArguments<'static>), EngineError> {
+    let (sql, values) = q.into_parts();
+    let mut args = SqliteArguments::default();
+    for value in values {
+        match value {
+            SqlValue::Null => args.add(Option::<String>::None),
+            SqlValue::Integer(i) => args.add(i),
+            SqlValue::Real(f) => args.add(f),
+            SqlValue::Text(s) => args.add(s),
+            SqlValue::Blob(b) => args.add(b),
         }
-        (_, Value::Null) => {
-            q.push_bind(Option::<String>::None);
-        }
-        ("binary", Value::String(v)) => {
-            q.push_bind(
-                axion_db::validation::decode_binary(v)
-                    .ok_or_else(|| bad("Invalid binary value"))?,
-            );
-        }
-        (_, Value::String(v)) => {
-            q.push_bind(v.clone());
-        }
-        (_, Value::Bool(v)) => {
-            q.push_bind(*v);
-        }
-        (_, Value::Number(v)) => {
-            if let Some(i) = v.as_i64() {
-                q.push_bind(i);
-            } else if let Some(f) = v.as_f64() {
-                q.push_bind(f);
-            } else {
-                return Err(bad("Number outside SQLite range"));
-            }
-        }
-        (_, v) => {
-            q.push_bind(v.to_string());
-        }
+        .map_err(EngineError::Backend)?;
     }
-    Ok(())
+    Ok((sql, args))
 }

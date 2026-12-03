@@ -281,9 +281,7 @@ fn resolve_namespaces(
     let mut seen = HashSet::new();
     for ns in namespaces {
         if ns.is_empty() || !seen.insert(ns) {
-            return Err(EngineError::Invalid(
-                "Duplicate or invalid namespaces".into(),
-            ));
+            return Err(EngineError::invalid("Duplicate or invalid namespaces"));
         }
     }
     let active = if namespaces.iter().any(|n| n == default_namespace) {

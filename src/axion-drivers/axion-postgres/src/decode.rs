@@ -1,7 +1,10 @@
 //! PostgreSQL values as JSON: which columns need decoding, and the decoders.
 
-use crate::error::{Result, bad_row};
-use axion_db::contract::{LogicalType, Resource};
+use crate::error::Result;
+use axion_db::{
+    contract::{LogicalType, Resource},
+    engine::EngineError,
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use serde_json::Value;
 
@@ -59,7 +62,7 @@ pub(crate) fn decode_record_if_needed(
 
 fn decode_record(value: Value, resource: &Resource) -> Result<Value> {
     let Value::Object(mut record) = value else {
-        return Err(bad_row("Expected PostgreSQL record"));
+        return Err(EngineError::invalid_record("Expected PostgreSQL record"));
     };
     for c in &resource.columns {
         if let Some(v) = record.get_mut(&c.name) {
@@ -78,7 +81,7 @@ pub(crate) fn decode_column(value: Value, tp: &LogicalType) -> Result<Value> {
             let tp = tp
                 .element
                 .as_deref()
-                .ok_or_else(|| bad_row("Missing array element type"))?;
+                .ok_or_else(|| EngineError::invalid_record("Missing array element type"))?;
             Ok(Value::Array(
                 items
                     .into_iter()
@@ -99,7 +102,7 @@ pub(crate) fn decode_column(value: Value, tp: &LogicalType) -> Result<Value> {
 }
 
 fn decode_bytea(value: &str) -> Result<Vec<u8>> {
-    let err = || bad_row("Invalid PostgreSQL bytea value");
+    let err = || EngineError::invalid_record("Invalid PostgreSQL bytea value");
     if let Some(hex) = value.strip_prefix("\\x") {
         let bytes = hex.as_bytes();
         let (chunks, remainder) = bytes.as_chunks::<2>();
@@ -178,7 +181,7 @@ pub(crate) fn decode_interval(text: &str) -> Result<Value> {
     let mut months = 0i64;
     let mut days = 0i64;
     let mut micros = 0i64;
-    let err = || bad_row("Invalid PostgreSQL interval output");
+    let err = || EngineError::invalid_record("Invalid PostgreSQL interval output");
     if text.starts_with('P') || text.starts_with("-P") {
         return axion_db::validation::duration_to_micros(&Value::String(text.into()))
             .map(|_| Value::String(text.into()))

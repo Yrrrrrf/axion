@@ -27,6 +27,6 @@ pub(crate) async fn execute_operation(
         "create" => execute_create(runner, resource, operation).await,
         "update" => execute_update(runner, resource, operation).await,
         "delete" => execute_delete(runner, resource, operation).await,
-        _ => Err(EngineError::Unsupported("Operation unsupported".into())),
+        _ => Err(EngineError::unsupported("Operation unsupported")),
     }
 }

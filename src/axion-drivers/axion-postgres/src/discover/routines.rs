@@ -2,7 +2,7 @@
 
 use crate::{
     discover::{queries::RoutineRow, types::Types},
-    error::{invalid, sqlx_err},
+    error::sqlx_err,
 };
 use axion_db::{
     contract::{LogicalType, Routine, RoutineParameter},
@@ -58,7 +58,7 @@ pub(crate) fn make_routine(
                     "v" => "VARIADIC",
                     "t" => "TABLE",
                     m => {
-                        return Err(invalid(format!(
+                        return Err(EngineError::invalid(format!(
                             "Unknown PostgreSQL routine argument mode {m}"
                         )));
                     }
@@ -168,7 +168,8 @@ pub(crate) async fn routine_arg_casts(
     schema: &str,
     name: &str,
 ) -> Result<Vec<String>, EngineError> {
-    let oid = i64::try_from(oid).map_err(|_| invalid("Invalid PostgreSQL routine OID"))?;
+    let oid =
+        i64::try_from(oid).map_err(|_| EngineError::invalid("Invalid PostgreSQL routine OID"))?;
     let args:Vec<(String,String)>=sqlx::query_as(r#"
         SELECT tn.nspname::text,t.typname::text
         FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace

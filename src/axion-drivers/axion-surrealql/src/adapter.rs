@@ -125,11 +125,7 @@ impl BackendAdapter for SurrealAdapter {
         &self,
         ctx: &ExecutionContext,
     ) -> Result<Box<dyn BackendTransaction>, EngineError> {
-        if ctx.namespace.is_none()
-            && ctx.database.is_none()
-            && ctx.token.is_none()
-            && ctx.session.is_empty()
-        {
+        if !ctx.is_scoped() {
             return self.begin().await;
         }
         let scoped = self.next_client().clone();
@@ -160,12 +156,7 @@ impl BackendAdapter for SurrealAdapter {
         operation: &Operation,
         ctx: &ExecutionContext,
     ) -> Option<Result<BackendResult, EngineError>> {
-        if operation.kind != "read"
-            || ctx.namespace.is_some()
-            || ctx.database.is_some()
-            || ctx.token.is_some()
-            || !ctx.session.is_empty()
-        {
+        if operation.kind != "read" || ctx.is_scoped() {
             return None;
         }
         let runner = QueryRunner::Client(self.next_client());
@@ -178,12 +169,7 @@ impl BackendAdapter for SurrealAdapter {
         operation: &Operation,
         ctx: &ExecutionContext,
     ) -> Option<Result<BackendResult, EngineError>> {
-        if operation.kind != "read"
-            || ctx.namespace.is_some()
-            || ctx.database.is_some()
-            || ctx.token.is_some()
-            || !ctx.session.is_empty()
-        {
+        if operation.kind != "read" || ctx.is_scoped() {
             return None;
         }
         let runner = QueryRunner::Client(self.next_client());
@@ -207,8 +193,8 @@ impl BackendAdapter for SurrealAdapter {
                 obj
             }
             _ => {
-                return Err(EngineError::Invalid(
-                    "Raw SurrealQL parameters must be a JSON object or null".into(),
+                return Err(EngineError::invalid(
+                    "Raw SurrealQL parameters must be a JSON object or null",
                 ));
             }
         };
@@ -253,22 +239,18 @@ impl BackendAdapter for SurrealAdapter {
         values: Vec<(String, JsonValue)>,
     ) -> Result<Vec<(String, JsonValue)>, EngineError> {
         if values.len() != 1 {
-            return Err(EngineError::Invalid(
-                "Complete non-null identity required".into(),
-            ));
+            return Err(EngineError::invalid("Complete non-null identity required"));
         }
         let (name, val) = values
             .into_iter()
             .next()
-            .ok_or_else(|| EngineError::Invalid("Complete non-null identity required".into()))?;
+            .ok_or_else(|| EngineError::invalid("Complete non-null identity required"))?;
         if name != "id" {
-            return Err(EngineError::Invalid(
-                "Complete non-null identity required".into(),
-            ));
+            return Err(EngineError::invalid("Complete non-null identity required"));
         }
         let raw = val
             .as_str()
-            .ok_or_else(|| EngineError::Invalid("Record identity must be a string".into()))?;
+            .ok_or_else(|| EngineError::invalid("Record identity must be a string"))?;
         let rid = parse_record_id(raw, Some(&resource.name))?;
         Ok(vec![("id".into(), JsonValue::String(rid.to_sql()))])
     }

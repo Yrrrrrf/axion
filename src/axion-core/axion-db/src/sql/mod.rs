@@ -4,8 +4,12 @@
 //! SQL Server quotes with brackets, so it keeps its own quoting and uses the rest.
 
 pub mod ddl;
+pub mod lite;
 
-use crate::contract::{Filter, QuerySpec, Resource};
+use crate::{
+    contract::{Filter, QuerySpec, Relationship, Resource, ResourceId},
+    engine::EngineError,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -73,6 +77,72 @@ pub fn bind_count(base: usize, filter_sets: &[&[Filter]]) -> usize {
             _ => 1,
         })
         .fold(base, usize::saturating_add)
+}
+
+/// `left.a = right.b AND …` joining two resources on paired fields, each side qualified by
+/// `qualify(alias, column)` (ANSI [`qualified`], or a driver's own quoting).
+pub fn join_predicate(
+    qualify: impl Fn(&str, &str) -> String,
+    (left_alias, left, left_fields): (&str, &Resource, &[String]),
+    (right_alias, right, right_fields): (&str, &Resource, &[String]),
+) -> Result<String, EngineError> {
+    if left_fields.is_empty() || left_fields.len() != right_fields.len() {
+        return Err(EngineError::invalid("Invalid relationship join fields"));
+    }
+    let mut parts = Vec::with_capacity(left_fields.len());
+    for (lf, rf) in left_fields.iter().zip(right_fields) {
+        if left.column(lf).is_none() || right.column(rf).is_none() {
+            return Err(EngineError::invalid("Unknown relationship field"));
+        }
+        parts.push(format!(
+            "{} = {}",
+            qualify(left_alias, lf),
+            qualify(right_alias, rf)
+        ));
+    }
+    Ok(parts.join(" AND "))
+}
+
+/// A catalog foreign key of `resource` as a [`Relationship`]. It is named after its constraint,
+/// or `fk_<fields>` when unnamed; its id hashes source, name, fields and target, so it is stable
+/// across runs; it is `one_to_one` when the fields cover a primary key or unique constraint of
+/// `resource`. Referential actions are left to the caller.
+pub fn foreign_key(
+    resource: &Resource,
+    (source, target): (ResourceId, ResourceId),
+    constraint: &str,
+    fields: Vec<String>,
+    target_fields: Vec<String>,
+) -> Relationship {
+    let name = if constraint.is_empty() {
+        format!("fk_{}", fields.join("_"))
+    } else {
+        constraint.to_owned()
+    };
+    let seed = format!(
+        "{}{name}{}{}",
+        source.key(),
+        tuple_repr(&fields),
+        target.key()
+    );
+    let unique = resource.constraints.iter().any(|c| {
+        matches!(c.kind.as_str(), "primary_key" | "unique")
+            && !c.fields.is_empty()
+            && c.fields.iter().all(|f| fields.contains(f))
+    });
+    Relationship {
+        id: hash_prefix(&seed, 24),
+        name,
+        source,
+        target,
+        source_fields: fields,
+        target_fields,
+        kind: "foreign_key".into(),
+        cardinality: if unique { "one_to_one" } else { "many_to_one" }.into(),
+        enforced_by: "database".into(),
+        provenance: "catalog".into(),
+        ..Relationship::default()
+    }
 }
 
 /// The first `length` hex digits of the SHA-256 of `input`: stable ids for catalog objects.
@@ -163,6 +233,37 @@ mod tests {
             filter("in", json!([1, 2, 3])),
         ];
         assert_eq!(bind_count(2, &[&filters]), 2 + 1 + 3);
+    }
+
+    #[test]
+    fn foreign_key_id_and_cardinality_are_stable() {
+        let id = |name: &str| ResourceId {
+            source: "db".into(),
+            namespace: "main".into(),
+            name: name.into(),
+            kind: "table".into(),
+        };
+        let mut books = Resource::default();
+        let fk = |books: &Resource| {
+            foreign_key(
+                books,
+                (id("books"), id("authors")),
+                "",
+                vec!["author_id".into()],
+                vec!["id".into()],
+            )
+        };
+        // Python: sha256(key(books) + "fk_author_id" + repr(("author_id",)) + key(authors))
+        let many = fk(&books);
+        assert_eq!(many.id, "9389d51f2447bff3c1d54914");
+        assert_eq!(many.name, "fk_author_id");
+        assert_eq!(many.cardinality, "many_to_one");
+        books.constraints.push(crate::contract::Constraint {
+            kind: "unique".into(),
+            fields: vec!["author_id".into()],
+            ..Default::default()
+        });
+        assert_eq!(fk(&books).cardinality, "one_to_one");
     }
 
     #[test]

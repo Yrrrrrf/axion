@@ -1,8 +1,11 @@
 //! Turso rows as JSON records.
 
-use axion_db::{contract::Resource, engine::EngineError};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE};
-use serde_json::{Map, Value, json};
+use axion_db::{
+    contract::Resource,
+    engine::EngineError,
+    sql::lite::{Cell, decode_cell},
+};
+use serde_json::{Map, Value};
 use std::borrow::Cow;
 use turso::Value as TursoValue;
 
@@ -10,40 +13,14 @@ pub(crate) fn decode_value(
     raw: &TursoValue,
     ty: &axion_db::contract::LogicalType,
 ) -> Result<Value, EngineError> {
-    let k = ty.kind.as_str();
-    let v = match raw {
-        TursoValue::Null => Value::Null,
-        TursoValue::Integer(n) => {
-            if k == "boolean" {
-                json!(*n != 0)
-            } else if k == "decimal" {
-                Value::String(n.to_string())
-            } else {
-                json!(n)
-            }
-        }
-        TursoValue::Real(f) => {
-            if k == "decimal" {
-                json!(format!(
-                    "{:.*}",
-                    ty.scale.unwrap_or(10).clamp(0, 64) as usize,
-                    f
-                ))
-            } else {
-                json!(f)
-            }
-        }
-        TursoValue::Blob(bytes) => json!(URL_SAFE.encode(bytes)),
-        TursoValue::Text(s) => {
-            if k == "json" {
-                serde_json::from_str(s)
-                    .map_err(|_| EngineError::InvalidRecord("Invalid JSON value".into()))?
-            } else {
-                json!(s)
-            }
-        }
+    let cell = match raw {
+        TursoValue::Null => Cell::Null,
+        TursoValue::Integer(n) => Cell::Integer(*n),
+        TursoValue::Real(f) => Cell::Real(*f),
+        TursoValue::Text(s) => Cell::Text(s),
+        TursoValue::Blob(bytes) => Cell::Blob(bytes),
     };
-    Ok(v)
+    decode_cell(cell, ty)
 }
 
 /// Turns result rows into records of `resource`. Column positions are resolved once per
@@ -75,7 +52,9 @@ impl<'a> RowDecoder<'a> {
                     .position(|c| *c == name)
                     .or_else(|| col_names.iter().position(|c| c.eq_ignore_ascii_case(&name)))
                     .ok_or_else(|| {
-                        EngineError::InvalidRecord(format!("Missing column '{name}' in result row"))
+                        EngineError::invalid_record(format!(
+                            "Missing column '{name}' in result row"
+                        ))
                     })
             })
             .collect::<Result<_, _>>()?;
@@ -86,7 +65,7 @@ impl<'a> RowDecoder<'a> {
         let mut out = Map::with_capacity(self.slots.len());
         for (col, &idx) in self.resource.columns.iter().zip(&self.slots) {
             let raw = row.get(idx).ok_or_else(|| {
-                EngineError::InvalidRecord(format!("Row missing value at index {idx}"))
+                EngineError::invalid_record(format!("Row missing value at index {idx}"))
             })?;
             out.insert(col.name.clone(), decode_value(raw, &col.logical_type)?);
         }

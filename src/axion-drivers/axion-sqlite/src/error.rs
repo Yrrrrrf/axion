@@ -30,7 +30,3 @@ pub(crate) fn sqlx_err(error: sqlx::Error) -> EngineError {
     }
     EngineError::backend(error)
 }
-
-pub(crate) fn bad(s: impl Into<String>) -> EngineError {
-    EngineError::Invalid(s.into())
-}

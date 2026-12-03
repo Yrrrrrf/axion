@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use axion_db::{
     contract::{Operation, Relationship, Resource, Traverse},
     engine::{BackendResult, BackendTransaction, EngineError},
-    sql::{quote_ident, table},
+    sql::lite::lock_query,
 };
 use serde_json::Value;
 use turso::Connection;
@@ -20,18 +20,8 @@ pub(crate) struct TursoTransaction {
 #[async_trait]
 impl BackendTransaction for TursoTransaction {
     async fn lock(&mut self, r: &Resource, _: &[(String, Value)]) -> Result<(), EngineError> {
-        // A write matching no row takes the database write lock, so a concurrent writer
-        // cannot change the record between the following read and write.
-        let Some(key) = r.primary_key_columns.first() else {
-            return Err(EngineError::Unsupported(
-                "Resource has no primary key".into(),
-            ));
-        };
-        let sql = format!(
-            "UPDATE {} SET {key} = {key} WHERE 0",
-            table(r),
-            key = quote_ident(key)
-        );
+        // See lock_query: a write matching no row takes the database write lock.
+        let sql = lock_query(r)?;
         self.conn.execute(&sql, ()).await.map_err(map_error)?;
         Ok(())
     }

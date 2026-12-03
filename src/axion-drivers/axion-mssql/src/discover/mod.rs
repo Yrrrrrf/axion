@@ -13,7 +13,7 @@ use crate::{
         },
         types::{map_sql_type, mssql_capabilities},
     },
-    error::{invalid, tiberius_err},
+    error::tiberius_err,
 };
 use axion_db::{
     contract::{
@@ -33,7 +33,9 @@ pub(crate) async fn discover(
     source: &str,
 ) -> Result<SchemaGraph, EngineError> {
     if source.is_empty() || namespaces.iter().any(|n| n.is_empty() || n.contains('\0')) {
-        return Err(invalid("Invalid SQL Server discovery source or namespace"));
+        return Err(EngineError::invalid(
+            "Invalid SQL Server discovery source or namespace",
+        ));
     }
 
     let selected: Vec<String> = if namespaces.is_empty() {
@@ -56,7 +58,7 @@ pub(crate) async fn discover(
         let mut s = namespaces.to_vec();
         s.sort_unstable();
         if s.windows(2).any(|p| p[0] == p[1]) {
-            return Err(invalid("Duplicate namespace requested"));
+            return Err(EngineError::invalid("Duplicate namespace requested"));
         }
         s
     };
@@ -320,7 +322,7 @@ pub(crate) async fn discover(
         };
         resource
             .infer_identity()
-            .map_err(|e| invalid(e.to_string()))?;
+            .map_err(|e| EngineError::invalid(e.to_string()))?;
         resources.push(resource);
     }
 
@@ -431,7 +433,9 @@ pub(crate) async fn discover(
         diagnostics: Vec::new(),
         ..SchemaGraph::default()
     };
-    graph.validate().map_err(|e| invalid(e.to_string()))?;
+    graph
+        .validate()
+        .map_err(|e| EngineError::invalid(e.to_string()))?;
     Ok(graph)
 }
 

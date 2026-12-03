@@ -2,7 +2,7 @@
 
 use crate::{
     connection::MssqlClient,
-    error::{Result, bad_row, invalid, unsupported},
+    error::Result,
     query::{
         builder::{ROW, TsqlBuilder, push_identities, qualified, quote_ident},
         filter::{check_bind_count, push_filters, push_seek, push_sort_page},
@@ -10,7 +10,7 @@ use crate::{
 };
 use axion_db::{
     contract::{Operation, Resource},
-    engine::BackendResult,
+    engine::{BackendResult, EngineError},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
@@ -116,7 +116,9 @@ pub(crate) async fn execute_read_raw(
         &[&op.query.filters],
     )?;
     if !resource.supported_operations.contains(&op.kind) {
-        return Err(unsupported("Operation unsupported on resource"));
+        return Err(EngineError::unsupported(
+            "Operation unsupported on resource",
+        ));
     }
     let tbl = qualified(&resource.schema, &resource.name);
     let alias = quote_ident(ROW);
@@ -128,9 +130,9 @@ pub(crate) async fn execute_read_raw(
         for path in &op.query.projection {
             let name = path
                 .first()
-                .ok_or_else(|| invalid("Empty projection path"))?;
+                .ok_or_else(|| EngineError::invalid("Empty projection path"))?;
             if resource.column(name).is_none() {
-                return Err(invalid("Unknown projection field"));
+                return Err(EngineError::invalid("Unknown projection field"));
             }
             select_cols.push(qualified(ROW, name));
         }
@@ -151,13 +153,13 @@ pub(crate) async fn execute_read_raw(
             [] => Ok(BackendResult::Rows(Vec::new())),
             [single] => {
                 let json_str = serde_json::to_string(&DirectRow(single))
-                    .map_err(|_| bad_row("Failed to serialize row"))?;
+                    .map_err(|_| EngineError::invalid_record("Failed to serialize row"))?;
                 Ok(BackendResult::RawJson(json_str))
             }
-            _ => Err(invalid("Expected single record")),
+            _ => Err(EngineError::invalid("Expected single record")),
         };
     }
     let json_str = serde_json::to_string(&DirectRows(&rows))
-        .map_err(|_| bad_row("Failed to serialize rows"))?;
+        .map_err(|_| EngineError::invalid_record("Failed to serialize rows"))?;
     Ok(BackendResult::RawJson(json_str))
 }

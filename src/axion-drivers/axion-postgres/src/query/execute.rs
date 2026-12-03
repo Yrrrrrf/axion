@@ -3,16 +3,17 @@
 use crate::{
     cache::{MetaCache, resolve_meta},
     decode::decode_record_if_needed,
-    error::{Result, invalid, sqlx_err, unsupported},
+    error::{Result, sqlx_err},
     query::{
-        builder::{Fields, ROW, bind_col, complete_identity, identities, sql_value},
+        builder::{Fields, ROW, bind_col, identities, sql_value},
         filter::{check_bind_count, filters, seek, sort_page},
         read::{fetch_json, fetch_one, resolve_projection},
     },
 };
 use axion_db::{
     contract::{Operation, Resource},
-    engine::BackendResult,
+    driver::complete_identity,
+    engine::{BackendResult, EngineError},
     sql::quote_ident,
 };
 use sqlx::{PgConnection, QueryBuilder};
@@ -34,13 +35,17 @@ pub(crate) async fn execute_with_cache(
         &[&op.query.filters],
     )?;
     if !op.unset.is_empty() {
-        return Err(unsupported("Field removal is unsupported in PostgreSQL"));
+        return Err(EngineError::unsupported(
+            "Field removal is unsupported in PostgreSQL",
+        ));
     }
     if matches!(op.kind.as_str(), "update" | "delete") {
         complete_identity(resource, identity)?;
     }
     if !resource.supported_operations.contains(&op.kind) {
-        return Err(unsupported("Operation unsupported on resource"));
+        return Err(EngineError::unsupported(
+            "Operation unsupported on resource",
+        ));
     }
     let meta = resolve_meta(conn, resource, cache).await?;
     for (name, _) in values {
@@ -49,9 +54,9 @@ pub(crate) async fn execute_with_cache(
             .get(name)
             .and_then(|&idx| resource.columns.get(idx))
             .or_else(|| resource.column(name))
-            .ok_or_else(|| invalid("Unknown write field"))?;
+            .ok_or_else(|| EngineError::invalid("Unknown write field"))?;
         if field.read_only || (op.kind == "update" && resource.primary_key_columns.contains(name)) {
-            return Err(invalid("Field cannot be written"));
+            return Err(EngineError::invalid("Field cannot be written"));
         }
     }
     let casts = &meta.casts;
@@ -111,8 +116,10 @@ pub(crate) async fn execute_with_cache(
         && op.query.sort.is_empty()
         && let Some(sql) = &meta.default_list_raw_sql
     {
-        let limit = i64::try_from(op.query.limit).map_err(|_| invalid("Limit too large"))?;
-        let offset = i64::try_from(op.query.offset).map_err(|_| invalid("Offset too large"))?;
+        let limit =
+            i64::try_from(op.query.limit).map_err(|_| EngineError::invalid("Limit too large"))?;
+        let offset =
+            i64::try_from(op.query.offset).map_err(|_| EngineError::invalid("Offset too large"))?;
         let raw: String = sqlx::query_scalar(sql.as_ref())
             .persistent(true)
             .bind(limit)
@@ -315,7 +322,7 @@ pub(crate) async fn execute_with_cache(
                     .rows_affected(),
             ))
         }
-        _ => Err(unsupported("Unsupported relational operation")),
+        _ => Err(EngineError::unsupported("Unsupported relational operation")),
     }
 }
 

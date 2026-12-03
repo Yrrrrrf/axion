@@ -1,11 +1,12 @@
 //! WHERE, keyset seek, ORDER BY, LIMIT and the bind budget.
 
 use crate::{
-    error::{Result, invalid},
+    error::Result,
     query::builder::{Casts, ROW, bind_col},
 };
 use axion_db::{
     contract::{Filter, QuerySpec, Resource},
+    engine::EngineError,
     sql::qualified,
 };
 use sqlx::{Postgres, QueryBuilder};
@@ -19,7 +20,7 @@ pub(crate) fn filters(
 ) -> Result<()> {
     for f in filters {
         if resource.column(&f.field).is_none() {
-            return Err(invalid("Unknown filter field"));
+            return Err(EngineError::invalid("Unknown filter field"));
         }
         let selected = qualified(alias, &f.field);
         q.push(" AND ");
@@ -28,7 +29,7 @@ pub(crate) fn filters(
                 q.push(selected).push(match f.value.as_bool() {
                     Some(true) => " IS NULL",
                     Some(false) => " IS NOT NULL",
-                    None => return Err(invalid("isnull requires a boolean")),
+                    None => return Err(EngineError::invalid("isnull requires a boolean")),
                 });
             }
             "eq" | "ne" | "neq" if f.value.is_null() => {
@@ -42,7 +43,7 @@ pub(crate) fn filters(
                 let values = f
                     .value
                     .as_array()
-                    .ok_or_else(|| invalid("Expected membership list"))?;
+                    .ok_or_else(|| EngineError::invalid("Expected membership list"))?;
                 let positive = f.operator == "in";
                 if values.is_empty() {
                     q.push(if positive { "FALSE" } else { "TRUE" });
@@ -62,7 +63,7 @@ pub(crate) fn filters(
                 let pattern = f
                     .value
                     .as_str()
-                    .ok_or_else(|| invalid("Expected pattern string"))?;
+                    .ok_or_else(|| EngineError::invalid("Expected pattern string"))?;
                 q.push(selected)
                     .push(if f.operator == "like" {
                         " LIKE "
@@ -79,7 +80,7 @@ pub(crate) fn filters(
                     "gte" => " >= ",
                     "lt" => " < ",
                     "lte" => " <= ",
-                    _ => return Err(invalid("Unknown filter operator")),
+                    _ => return Err(EngineError::invalid("Unknown filter operator")),
                 };
                 q.push(selected).push(sql);
                 bind_col(q, resource, casts, &f.field, &f.value, false)?;
@@ -105,7 +106,7 @@ pub(crate) fn sort_page(
     } else {
         for sort in &query.sort {
             if resource.column(&sort.field).is_none() {
-                return Err(invalid("Unknown sort field"));
+                return Err(EngineError::invalid("Unknown sort field"));
             }
             let direction = if sort.descending { "DESC" } else { "ASC" };
             cols.push(format!("{} {direction}", qualified(ROW, &sort.field)));
@@ -114,8 +115,9 @@ pub(crate) fn sort_page(
     if !cols.is_empty() {
         q.push(" ORDER BY ").push(cols.join(", "));
     }
-    let limit = i64::try_from(query.limit).map_err(|_| invalid("Limit too large"))?;
-    let offset = i64::try_from(query.offset).map_err(|_| invalid("Offset too large"))?;
+    let limit = i64::try_from(query.limit).map_err(|_| EngineError::invalid("Limit too large"))?;
+    let offset =
+        i64::try_from(query.offset).map_err(|_| EngineError::invalid("Offset too large"))?;
     q.push(" LIMIT ")
         .push_bind(limit)
         .push(" OFFSET ")
@@ -147,7 +149,7 @@ pub(crate) fn seek(
 pub(crate) fn check_bind_count(base: usize, filter_sets: &[&[Filter]]) -> Result<()> {
     let count = axion_db::sql::bind_count(base, filter_sets);
     if count > usize::from(u16::MAX) {
-        return Err(invalid("PostgreSQL parameter limit exceeded"));
+        return Err(EngineError::invalid("PostgreSQL parameter limit exceeded"));
     }
     Ok(())
 }

@@ -165,13 +165,7 @@ impl<'a> FlatReadPlan<'a> {
         ctx: &ExecutionContext,
         allow_implicit_id: bool,
     ) -> Option<Result<Self, EngineError>> {
-        if operation.kind != "read"
-            || ctx.namespace.is_some()
-            || ctx.database.is_some()
-            || ctx.token.is_some()
-            || !ctx.session.is_empty()
-            || !operation.query.expand.is_empty()
-        {
+        if operation.kind != "read" || ctx.is_scoped() || !operation.query.expand.is_empty() {
             return None;
         }
         if !operation.query.projection.iter().all(|p| p.len() == 1) {

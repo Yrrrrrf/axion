@@ -21,7 +21,6 @@ serde_json = { workspace = true }
 base64 = "0.22"
 chrono = { workspace = true }
 regex = "1"
-sha2 = "0.10"
 uuid = { workspace = true }
 
 [dev-dependencies]

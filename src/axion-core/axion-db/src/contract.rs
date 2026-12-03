@@ -511,6 +511,27 @@ impl Default for Relationship {
     }
 }
 impl Relationship {
+    /// The join fields walked in `direction` (`"out"` from source to target, `"in"` back):
+    /// `[from, to, edge_from, edge_to]`, the edge pair empty unless a backing resource carries it.
+    pub fn oriented(&self, direction: &str) -> Result<[&[String]; 4], crate::engine::EngineError> {
+        match direction {
+            "out" => Ok([
+                &self.source_fields,
+                &self.target_fields,
+                &self.backing_source_fields,
+                &self.backing_target_fields,
+            ]),
+            "in" => Ok([
+                &self.target_fields,
+                &self.source_fields,
+                &self.backing_target_fields,
+                &self.backing_source_fields,
+            ]),
+            _ => Err(crate::engine::EngineError::invalid(
+                "Invalid traversal direction",
+            )),
+        }
+    }
     pub fn validate(&self) -> Result<(), ContractError> {
         self.source.validate()?;
         self.target.validate()?;
@@ -651,6 +672,28 @@ impl Default for Capabilities {
             expansion: false,
             unset_fields: false,
             keyset_types: vec![],
+        }
+    }
+}
+impl Capabilities {
+    /// A backend with every operation but `invoke`, every filter operator, both relationship
+    /// kinds and every query feature but `unset_fields`, sorting by the given keyset kinds.
+    pub fn complete(keyset_types: &[&str]) -> Self {
+        let owned = |values: &[&str]| values.iter().map(|&v| v.to_owned()).collect();
+        Self {
+            operations: owned(&["read", "create", "update", "delete"]),
+            filter_operators: owned(&[
+                "eq", "ne", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in", "notin",
+                "isnull",
+            ]),
+            relationships: owned(&["foreign_key", "edge"]),
+            transactions: true,
+            native_queries: true,
+            sorting: true,
+            projection: true,
+            expansion: true,
+            unset_fields: false,
+            keyset_types: owned(keyset_types),
         }
     }
 }

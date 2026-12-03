@@ -11,7 +11,6 @@ use crate::{
         },
         types::{capabilities, declared, enrich_vector_type},
     },
-    error::bad,
     query::read::collect_rows,
 };
 use axion_db::{
@@ -24,10 +23,9 @@ use axion_db::{
         ddl::{
             check_constraints, computed_sql, constraint_name, fk_constraint_name, reflected_unique,
         },
-        quote_ident, tuple_repr,
+        foreign_key, quote_ident,
     },
 };
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use turso::{Connection, Value as TursoValue, params::Params};
 
@@ -53,7 +51,7 @@ pub(super) async fn discover(
     };
     ns.sort();
     if ns.windows(2).any(|p| p[0] == p[1]) || ns.iter().any(|n| !available.contains(n)) {
-        return Err(bad("Invalid Turso namespaces"));
+        return Err(EngineError::invalid("Invalid Turso namespaces"));
     }
 
     let custom_types = load_custom_types(conn).await;
@@ -169,7 +167,9 @@ pub(super) async fn discover(
                 supported_operations,
                 ..Default::default()
             };
-            resource.infer_identity().map_err(|e| bad(e.to_string()))?;
+            resource
+                .infer_identity()
+                .map_err(|e| EngineError::invalid(e.to_string()))?;
             if !resource.primary_key_columns.is_empty() {
                 resource.constraints.push(Constraint {
                     name: constraint_name(&ddl, "PRIMARY KEY").unwrap_or_default(),
@@ -397,7 +397,7 @@ async fn collect_foreign_keys(
         let targets: Vec<String> = targets
             .into_iter()
             .collect::<Option<_>>()
-            .ok_or_else(|| bad("Unresolved foreign key"))?;
+            .ok_or_else(|| EngineError::invalid("Unresolved foreign key"))?;
 
         let source_id = resource.resource_id(source);
         let target_id = ResourceId {
@@ -405,24 +405,13 @@ async fn collect_foreign_keys(
             kind: "table".into(),
             ..source_id.clone()
         };
-        let relname = if constraint.is_empty() {
-            format!("fk_{}", fields.join("_"))
-        } else {
-            constraint.clone()
-        };
-        let seed = format!(
-            "{}{}{}{}",
-            source_id.key(),
-            relname,
-            tuple_repr(&fields),
-            target_id.key()
+        let relationship = foreign_key(
+            resource,
+            (source_id, target_id),
+            &constraint,
+            fields.clone(),
+            targets.clone(),
         );
-        let digest = format!("{:x}", Sha256::digest(seed));
-        let single = resource.constraints.iter().any(|c| {
-            matches!(c.kind.as_str(), "primary_key" | "unique")
-                && !c.fields.is_empty()
-                && c.fields.iter().all(|n| fields.contains(n))
-        });
 
         for (from, to) in fields.iter().zip(&targets) {
             if let Some(col) = resource.columns.iter_mut().find(|c| c.name == *from) {
@@ -442,19 +431,9 @@ async fn collect_foreign_keys(
         relationships.push((
             constraint,
             Relationship {
-                id: digest[..24].into(),
-                name: relname,
-                source: source_id,
-                target: target_id,
-                source_fields: fields,
-                target_fields: targets,
-                kind: "foreign_key".into(),
-                cardinality: if single { "one_to_one" } else { "many_to_one" }.into(),
-                enforced_by: "database".into(),
-                provenance: "catalog".into(),
                 on_update: group[0].on_update.clone(),
                 on_delete: group[0].on_delete.clone(),
-                ..Default::default()
+                ..relationship
             },
         ));
     }

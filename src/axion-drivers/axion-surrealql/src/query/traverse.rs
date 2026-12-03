@@ -31,12 +31,12 @@ pub(crate) async fn execute_traverse(
             traverse_foreign_key(runner, source, target, relationship, operation).await
         }
         "edge" => {
-            let edge_res = backing
-                .ok_or_else(|| EngineError::Invalid("Relationship has no edge resource".into()))?;
+            let edge_res =
+                backing.ok_or_else(|| EngineError::invalid("Relationship has no edge resource"))?;
             traverse_edge(runner, source, target, edge_res, operation).await
         }
-        _ => Err(EngineError::Unsupported(
-            "Relationship traversal unsupported".into(),
+        _ => Err(EngineError::unsupported(
+            "Relationship traversal unsupported",
         )),
     }
 }
@@ -255,7 +255,7 @@ async fn traverse_foreign_key(
         let fk_field = relationship
             .source_fields
             .first()
-            .ok_or_else(|| EngineError::Invalid("Missing foreign-key source field".into()))?;
+            .ok_or_else(|| EngineError::invalid("Missing foreign-key source field"))?;
         clauses.push(format!(
             "id = (SELECT VALUE {} FROM ONLY $src_id)",
             escape_ident(fk_field)
@@ -265,7 +265,7 @@ async fn traverse_foreign_key(
         let fk_field = relationship
             .source_fields
             .first()
-            .ok_or_else(|| EngineError::Invalid("Missing foreign-key source field".into()))?;
+            .ok_or_else(|| EngineError::invalid("Missing foreign-key source field"))?;
         clauses.push(format!("{} = $src_id", escape_ident(fk_field)));
     }
 
@@ -408,16 +408,14 @@ async fn traverse_edge(
     let mut out = Vec::with_capacity(rows.len());
     for item in rows {
         let SurrealValue::Object(mut pair) = item else {
-            return Err(EngineError::InvalidRecord(
-                "Invalid edge traversal row".into(),
-            ));
+            return Err(EngineError::invalid_record("Invalid edge traversal row"));
         };
         let record_val = pair
             .remove("record")
-            .ok_or_else(|| EngineError::InvalidRecord("Missing traversed record".into()))?;
+            .ok_or_else(|| EngineError::invalid_record("Missing traversed record"))?;
         let edge_val = pair
             .remove("edge")
-            .ok_or_else(|| EngineError::InvalidRecord("Missing traversed edge".into()))?;
+            .ok_or_else(|| EngineError::invalid_record("Missing traversed edge"))?;
         out.push(json!({
             "record": surreal_record_to_json(record_val, Some(target))?,
             "edge": surreal_record_to_json(edge_val, Some(edge))?,

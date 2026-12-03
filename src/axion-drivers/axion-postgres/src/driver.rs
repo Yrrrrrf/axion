@@ -100,7 +100,7 @@ impl PostgresEngineExt for Engine {
     async fn begin_pg_tx(&self) -> Result<Transaction<'_, Postgres>, EngineError> {
         let pool = self
             .pg_pool()
-            .ok_or_else(|| EngineError::Unsupported("Engine is not backed by PostgreSQL".into()))?;
+            .ok_or_else(|| EngineError::unsupported("Engine is not backed by PostgreSQL"))?;
         pool.begin().await.map_err(sqlx_err)
     }
     async fn pg_transaction<T: Send, F>(&self, f: F) -> Result<T, EngineError>

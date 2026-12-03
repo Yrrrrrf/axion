@@ -23,6 +23,24 @@ pub(crate) struct MssqlUnit {
 }
 
 impl MssqlUnit {
+    /// Commit or roll back, then clear the session context; the connection goes back to the
+    /// pool clean only when both succeed.
+    async fn finish(&mut self, sql: &str) -> Result<(), EngineError> {
+        let res = match self.conn.client.simple_query(sql).await {
+            Ok(stream) => stream
+                .into_results()
+                .await
+                .map(|_| ())
+                .map_err(tiberius_err),
+            Err(e) => Err(tiberius_err(e)),
+        };
+        let cleaned = self.clear_session_context().await;
+        if res.is_ok() && cleaned {
+            self.conn.dirty = false;
+        }
+        res
+    }
+
     async fn clear_session_context(&mut self) -> bool {
         let mut all_ok = true;
         for key in self.session_keys.drain(..) {
@@ -94,34 +112,10 @@ impl BackendTransaction for MssqlUnit {
     }
 
     async fn commit(mut self: Box<Self>) -> Result<(), EngineError> {
-        let res = match self.conn.client.simple_query("COMMIT TRANSACTION").await {
-            Ok(stream) => stream
-                .into_results()
-                .await
-                .map(|_| ())
-                .map_err(tiberius_err),
-            Err(e) => Err(tiberius_err(e)),
-        };
-        let cleaned = self.clear_session_context().await;
-        if res.is_ok() && cleaned {
-            self.conn.dirty = false;
-        }
-        res
+        self.finish("COMMIT TRANSACTION").await
     }
 
     async fn rollback(mut self: Box<Self>) -> Result<(), EngineError> {
-        let res = match self.conn.client.simple_query("ROLLBACK TRANSACTION").await {
-            Ok(stream) => stream
-                .into_results()
-                .await
-                .map(|_| ())
-                .map_err(tiberius_err),
-            Err(e) => Err(tiberius_err(e)),
-        };
-        let cleaned = self.clear_session_context().await;
-        if res.is_ok() && cleaned {
-            self.conn.dirty = false;
-        }
-        res
+        self.finish("ROLLBACK TRANSACTION").await
     }
 }

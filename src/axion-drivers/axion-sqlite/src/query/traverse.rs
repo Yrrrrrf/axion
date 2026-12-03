@@ -1,144 +1,13 @@
 //! Relationship traversal, one parent or a batch of them.
 
-use crate::{
-    decode::decode,
-    error::{bad, sqlx_err},
-    query::{
-        builder::bind,
-        filter::{MAX_STATEMENT_PARAMS, check_bind_count, order, page, predicate},
-    },
-};
+use crate::{decode::decode, error::sqlx_err, query::builder::parts};
 use axion_db::{
     contract::{Relationship, Resource, Traverse},
     engine::EngineError,
-    sql::{order_keys, quote_ident, table},
+    sql::lite::{traverse_batch_query, traverse_query},
 };
 use serde_json::{Value, json};
-use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection};
-
-/// Bind budget of one batched traversal; beyond it the engine falls back to per-parent reads.
-const MAX_SQLITE_PARAMS: usize = 900;
-
-/// One statement for the children of every parent: the parent keys become a `VALUES` CTE and
-/// `ROW_NUMBER()` applies the per-parent offset and limit. `None` when this shape is unsupported.
-fn traverse_batch_query(
-    source: &Resource,
-    target: &Resource,
-    backing: Option<&Resource>,
-    rel: &Relationship,
-    parent_keys: &[Vec<(String, Value)>],
-    op: &Traverse,
-) -> Result<Option<QueryBuilder<'static, Sqlite>>, EngineError> {
-    if rel.kind != "foreign_key" || backing.is_some() || op.with_edge || !op.edge_filters.is_empty()
-    {
-        return Ok(None);
-    }
-    let (from, to) = match op.direction.as_str() {
-        "out" => (&rel.source_fields, &rel.target_fields),
-        "in" => (&rel.target_fields, &rel.source_fields),
-        _ => return Err(bad("Invalid traversal direction")),
-    };
-    if from.is_empty()
-        || from.len() != to.len()
-        || from.iter().any(|f| source.column(f).is_none())
-        || to.iter().any(|f| target.column(f).is_none())
-    {
-        return Err(bad("Invalid relationship join fields"));
-    }
-    if source.primary_key_columns.is_empty() {
-        return Ok(None);
-    }
-    // Join keys that are part of the parent identity come straight from VALUES; otherwise
-    // the parent table is joined on its primary key to read them.
-    let direct = from.iter().all(|f| source.primary_key_columns.contains(f));
-    let keys: &[String] = if direct {
-        from
-    } else {
-        &source.primary_key_columns
-    };
-    let binds = parent_keys.len().saturating_mul(keys.len() + 1) + 2;
-    if check_bind_count(binds, &[&op.query.filters], MAX_SQLITE_PARAMS).is_err() {
-        return Ok(None);
-    }
-
-    let key_names = (0..keys.len())
-        .map(|i| format!("__axion_k{i}"))
-        .collect::<Vec<_>>();
-    let mut q = QueryBuilder::<Sqlite>::new("WITH __axion_parents(__axion_parent_idx,");
-    q.push(key_names.join(",")).push(") AS (VALUES ");
-    for (index, identity) in parent_keys.iter().enumerate() {
-        axion_db::driver::complete_identity(source, identity)?;
-        q.push(if index == 0 { "(" } else { ",(" });
-        q.push_bind(i64::try_from(index).map_err(|_| bad("Batch too large"))?);
-        for key in keys {
-            let (_, value) = identity
-                .iter()
-                .find(|(name, _)| name == key)
-                .ok_or_else(|| bad("Complete identity required"))?;
-            q.push(",");
-            bind(&mut q, source, key, value)?;
-        }
-        q.push(")");
-    }
-
-    let columns = target
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| format!("b.{} AS b{i}", quote_ident(&c.name)))
-        .collect::<Vec<_>>()
-        .join(",");
-    let order = order_keys(target, None, &op.query, "b");
-    let order = if order.is_empty() {
-        String::new()
-    } else {
-        format!(" ORDER BY {}", order.join(","))
-    };
-    q.push(") SELECT * FROM (SELECT p.__axion_parent_idx AS __axion_parent_idx,")
-        .push(columns)
-        .push(",ROW_NUMBER() OVER (PARTITION BY p.__axion_parent_idx")
-        .push(order)
-        .push(") AS __axion_rn FROM __axion_parents p");
-    let on = |alias: &str, fields: &[String]| {
-        key_names
-            .iter()
-            .zip(fields)
-            .map(|(key, field)| format!("{alias}.{}=p.{key}", quote_ident(field)))
-            .collect::<Vec<_>>()
-            .join(" AND ")
-    };
-    if direct {
-        q.push(" JOIN ")
-            .push(table(target))
-            .push(" b ON ")
-            .push(on("b", to));
-    } else {
-        let join = from
-            .iter()
-            .zip(to)
-            .map(|(a, b)| format!("a.{}=b.{}", quote_ident(a), quote_ident(b)))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        q.push(" JOIN ")
-            .push(table(source))
-            .push(" a ON ")
-            .push(on("a", keys));
-        q.push(" JOIN ")
-            .push(table(target))
-            .push(" b ON ")
-            .push(join);
-    }
-    predicate(&mut q, target, &[], &op.query.filters, "b", " WHERE ")?;
-
-    let offset = i64::try_from(op.query.offset).map_err(|_| bad("Invalid offset"))?;
-    let limit = i64::try_from(op.query.limit).map_err(|_| bad("Invalid limit"))?;
-    q.push(") WHERE __axion_rn > ");
-    q.push_bind(offset);
-    q.push(" AND __axion_rn <= ");
-    q.push_bind(offset.saturating_add(limit));
-    q.push(" ORDER BY __axion_parent_idx ASC, __axion_rn ASC");
-    Ok(Some(q))
-}
+use sqlx::{Row, SqliteConnection};
 
 /// The related records of one parent.
 pub(crate) async fn traverse(
@@ -149,86 +18,9 @@ pub(crate) async fn traverse(
     rel: &Relationship,
     op: &Traverse,
 ) -> Result<Vec<Value>, EngineError> {
-    check_bind_count(
-        op.identity.len().saturating_add(2),
-        &[&op.query.filters, &op.edge_filters],
-        MAX_STATEMENT_PARAMS,
-    )?;
-    if !matches!(rel.kind.as_str(), "foreign_key" | "edge") {
-        return Err(EngineError::Unsupported(
-            "Relationship traversal unsupported".into(),
-        ));
-    }
-    let (from, to, ef, et) = if op.direction == "out" {
-        (
-            &rel.source_fields,
-            &rel.target_fields,
-            &rel.backing_source_fields,
-            &rel.backing_target_fields,
-        )
-    } else {
-        (
-            &rel.target_fields,
-            &rel.source_fields,
-            &rel.backing_target_fields,
-            &rel.backing_source_fields,
-        )
-    };
-    let pair = |l: &str, r: &str, a: &[String], b: &[String]| {
-        a.iter()
-            .zip(b)
-            .map(|(a, b)| format!("{l}.{}={r}.{}", quote_ident(a), quote_ident(b)))
-            .collect::<Vec<_>>()
-            .join(" AND ")
-    };
-    let select = |r: &Resource, alias: &str| {
-        r.columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| format!("{alias}.{} AS {alias}{i}", quote_ident(&c.name)))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    let mut q = QueryBuilder::new(format!("SELECT {}", select(target, "b")));
-    if op.with_edge {
-        q.push(",").push(select(
-            backing.ok_or_else(|| bad("Missing edge resource"))?,
-            "e",
-        ));
-    }
-    q.push(" FROM ").push(table(source)).push(" a");
-    if let Some(edge) = backing {
-        let f = pair("a", "e", from, ef);
-        let t = pair("b", "e", to, et);
-        q.push(" JOIN ").push(table(edge)).push(" e ON ");
-        if !rel.directed && rel.source == rel.target {
-            let rf = pair("a", "e", to, et);
-            let rt = pair("b", "e", from, ef);
-            q.push(format!(
-                "({f}) OR ({rf}) JOIN {} b ON (({f}) AND ({t})) OR (({rf}) AND ({rt}))",
-                table(target)
-            ));
-        } else {
-            q.push(f)
-                .push(" JOIN ")
-                .push(table(target))
-                .push(" b ON ")
-                .push(t);
-        }
-    } else {
-        q.push(" JOIN ")
-            .push(table(target))
-            .push(" b ON ")
-            .push(pair("a", "b", from, to));
-    }
-    predicate(&mut q, source, &op.identity, &[], "a", " WHERE ")?;
-    predicate(&mut q, target, &[], &op.query.filters, "b", " AND ")?;
-    if let Some(edge) = backing {
-        predicate(&mut q, edge, &[], &op.edge_filters, "e", " AND ")?;
-    }
-    order(&mut q, target, backing, &op.query, "b");
-    page(&mut q, &op.query)?;
-    q.build()
+    let q = traverse_query(source, target, backing, rel, op)?;
+    let (sql, args) = parts(q)?;
+    sqlx::query_with(&sql, args)
         .fetch_all(&mut *conn)
         .await
         .map_err(sqlx_err)?
@@ -262,8 +54,8 @@ pub(crate) async fn traverse_batch(
         return Ok(None);
     };
     let mut buckets: Vec<Vec<Value>> = parent_keys.iter().map(|_| Vec::new()).collect();
-    let rows = { q }
-        .build()
+    let (sql, args) = parts(q)?;
+    let rows = sqlx::query_with(&sql, args)
         .fetch_all(&mut *conn)
         .await
         .map_err(sqlx_err)?;
@@ -272,7 +64,7 @@ pub(crate) async fn traverse_batch(
         usize::try_from(parent)
             .ok()
             .and_then(|i| buckets.get_mut(i))
-            .ok_or_else(|| bad("Batched traversal parent index out of range"))?
+            .ok_or_else(|| EngineError::invalid("Batched traversal parent index out of range"))?
             .push(decode(target, row, Some("b"))?);
     }
     Ok(Some(buckets))
@@ -281,6 +73,7 @@ pub(crate) async fn traverse_batch(
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+    use axion_db::sql::lite::SqlBuilder;
 
     use axion_db::{
         contract::{Filter, QuerySpec, Relationship, Traverse},
@@ -289,7 +82,6 @@ mod batch_tests {
     };
 
     use serde_json::{Value, json};
-    use sqlx::{QueryBuilder, Sqlite};
     use std::sync::Arc;
 
     use crate::driver::SqliteDriver;
@@ -410,7 +202,7 @@ mod batch_tests {
         adapter
     }
 
-    fn sql_text(q: QueryBuilder<'static, Sqlite>) -> String {
-        q.sql().to_owned()
+    fn sql_text(q: SqlBuilder) -> String {
+        q.into_parts().0
     }
 }

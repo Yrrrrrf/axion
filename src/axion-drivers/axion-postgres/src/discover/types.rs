@@ -1,34 +1,21 @@
 //! PostgreSQL types as [`LogicalType`]s, and the driver's capabilities.
 
-use crate::{discover::queries::TypeRow, error::invalid};
+use crate::discover::queries::TypeRow;
 use axion_db::{
     contract::{Capabilities, LogicalType},
     engine::EngineError,
-    sql::{names, qualified},
+    sql::qualified,
 };
 use std::collections::HashMap;
 
 pub(crate) fn relational_capabilities(postgres: bool) -> Capabilities {
-    let mut operations = names(&["read", "create", "update", "delete"]);
+    let mut capabilities = Capabilities::complete(&[
+        "integer", "string", "enum", "uuid", "decimal", "date", "datetime", "time", "boolean",
+    ]);
     if postgres {
-        operations.push("invoke".into());
+        capabilities.operations.push("invoke".into());
     }
-    Capabilities {
-        operations,
-        filter_operators: names(&[
-            "eq", "ne", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in", "notin", "isnull",
-        ]),
-        relationships: names(&["foreign_key", "edge"]),
-        transactions: true,
-        native_queries: true,
-        sorting: true,
-        projection: true,
-        expansion: true,
-        unset_fields: false,
-        keyset_types: names(&[
-            "integer", "string", "enum", "uuid", "decimal", "date", "datetime", "time", "boolean",
-        ]),
-    }
+    capabilities
 }
 
 #[derive(Default)]
@@ -119,7 +106,7 @@ impl Types {
     pub(crate) fn get(&self, oid: i64) -> Result<&TypeRow, EngineError> {
         self.rows
             .get(&oid)
-            .ok_or_else(|| invalid(format!("Unknown PostgreSQL type OID {oid}")))
+            .ok_or_else(|| EngineError::invalid(format!("Unknown PostgreSQL type OID {oid}")))
     }
     pub(crate) fn cast(&self, oid: i64) -> Result<String, EngineError> {
         let t = self.get(oid)?;

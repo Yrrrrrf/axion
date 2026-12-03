@@ -4,7 +4,7 @@ use crate::{
     cache::RoutineCache,
     decode::{decode_column, duration_json},
     discover::routines::routine_arg_casts,
-    error::{Result, bad_row, invalid, sqlx_err, unsupported},
+    error::{Result, sqlx_err},
     query::{
         builder::{bind_typed, sql_value},
         read::{fetch_json, fetch_one},
@@ -12,6 +12,7 @@ use crate::{
 };
 use axion_db::{
     contract::{LogicalType, Routine},
+    engine::EngineError,
     sql::{qualified, quote_ident},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
@@ -27,11 +28,11 @@ pub(crate) async fn invoke_with_cache(
     cache: &RoutineCache,
 ) -> Result<Value> {
     if !routine.supported || routine.object_type == "trigger" {
-        return Err(unsupported("Routine invocation unsupported"));
+        return Err(EngineError::unsupported("Routine invocation unsupported"));
     }
     let id = routine
         .native_id
-        .ok_or_else(|| invalid("Routine has no PostgreSQL identity"))?;
+        .ok_or_else(|| EngineError::invalid("Routine has no PostgreSQL identity"))?;
     let casts = if let Some(cached) = cache
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -48,18 +49,20 @@ pub(crate) async fn invoke_with_cache(
         fresh
     };
     if casts.len() != routine.parameters.len() {
-        return Err(bad_row("PostgreSQL routine signature changed"));
+        return Err(EngineError::invalid_record(
+            "PostgreSQL routine signature changed",
+        ));
     }
     let args = arguments
         .as_object()
-        .ok_or_else(|| invalid("Expected routine arguments object"))?;
+        .ok_or_else(|| EngineError::invalid("Expected routine arguments object"))?;
     if args.keys().any(|arg| {
         !routine
             .parameters
             .iter()
             .any(|p| p.name == *arg && matches!(p.mode.as_str(), "IN" | "INOUT"))
     }) {
-        return Err(invalid("Unknown routine argument"));
+        return Err(EngineError::invalid("Unknown routine argument"));
     }
     let proc = routine.object_type == "procedure";
     let many = routine.returns_set;
@@ -68,7 +71,7 @@ pub(crate) async fn invoke_with_cache(
             .result_type
             .element
             .as_deref()
-            .ok_or_else(|| bad_row("Missing set result type"))?
+            .ok_or_else(|| EngineError::invalid_record("Missing set result type"))?
     } else {
         &routine.result_type
     };
@@ -98,9 +101,13 @@ pub(crate) async fn invoke_with_cache(
                     omitted = true;
                     continue;
                 }
-                None => return Err(invalid(format!("Missing argument {}", p.name))),
+                None => return Err(EngineError::invalid(format!("Missing argument {}", p.name))),
             },
-            _ => return Err(unsupported("Routine parameter mode unsupported")),
+            _ => {
+                return Err(EngineError::unsupported(
+                    "Routine parameter mode unsupported",
+                ));
+            }
         };
         if !first {
             q.push(", ");
@@ -111,7 +118,9 @@ pub(crate) async fn invoke_with_cache(
                 .native_name
                 .as_deref()
                 .filter(|name| !name.is_empty())
-                .ok_or_else(|| invalid("Cannot skip an unnamed positional argument"))?;
+                .ok_or_else(|| {
+                    EngineError::invalid("Cannot skip an unnamed positional argument")
+                })?;
             q.push(quote_ident(name)).push(" => ");
         }
         let mut leaf = &p.logical_type;
@@ -141,7 +150,7 @@ pub(crate) async fn invoke_with_cache(
         if routine.output_fields.is_empty() {
             return Ok(Value::Null);
         }
-        let row = row.ok_or_else(|| bad_row("Missing procedure result"))?;
+        let row = row.ok_or_else(|| EngineError::invalid_record("Missing procedure result"))?;
         return proc_result(&row, result);
     }
     if void {
@@ -190,7 +199,7 @@ fn proc_cell(row: &PgRow, index: usize, tp: &LogicalType) -> Result<Value> {
     }
     let bytes = raw
         .as_bytes()
-        .map_err(|_| bad_row("Invalid procedure result"))?;
+        .map_err(|_| EngineError::invalid_record("Invalid procedure result"))?;
     macro_rules! get {
         ($t:ty) => {
             row.try_get_unchecked::<$t, _>(index).map_err(sqlx_err)?
@@ -202,12 +211,20 @@ fn proc_cell(row: &PgRow, index: usize, tp: &LogicalType) -> Result<Value> {
             2 => Value::from(get!(i16)),
             4 => Value::from(get!(i32)),
             8 => Value::from(get!(i64)),
-            _ => return Err(bad_row("Unexpected PostgreSQL integer width")),
+            _ => {
+                return Err(EngineError::invalid_record(
+                    "Unexpected PostgreSQL integer width",
+                ));
+            }
         },
         "number" => match bytes.len() {
             4 => Value::from(f64::from(get!(f32))),
             8 => Value::from(get!(f64)),
-            _ => return Err(bad_row("Unexpected PostgreSQL float width")),
+            _ => {
+                return Err(EngineError::invalid_record(
+                    "Unexpected PostgreSQL float width",
+                ));
+            }
         },
         "decimal" => Value::String(get!(sqlx::types::BigDecimal).to_string()),
         "uuid" => Value::String(get!(uuid::Uuid).to_string()),
@@ -236,7 +253,7 @@ fn proc_cell(row: &PgRow, index: usize, tp: &LogicalType) -> Result<Value> {
         }
         "array" => Value::Array(proc_array(row, index, tp)?),
         "object" => {
-            return Err(unsupported(
+            return Err(EngineError::unsupported(
                 "Composite procedure output requires a PostgreSQL codec",
             ));
         }
@@ -248,7 +265,7 @@ fn proc_array(row: &PgRow, index: usize, tp: &LogicalType) -> Result<Vec<Value>>
     let element = tp
         .element
         .as_deref()
-        .ok_or_else(|| bad_row("Missing array element type"))?;
+        .ok_or_else(|| EngineError::invalid_record("Missing array element type"))?;
     let native = element.native.as_deref().unwrap_or_default();
     macro_rules! get {
         ($t:ty, $f:expr) => {
@@ -271,6 +288,10 @@ fn proc_array(row: &PgRow, index: usize, tp: &LogicalType) -> Result<Vec<Value>>
         "uuid" => get!(uuid::Uuid, |v| Value::String(v.to_string())),
         "binary" => get!(Vec<u8>, |v| Value::String(URL_SAFE.encode(v))),
         "string" => get!(String, Value::from),
-        _ => return Err(unsupported("Unsupported procedure output array element")),
+        _ => {
+            return Err(EngineError::unsupported(
+                "Unsupported procedure output array element",
+            ));
+        }
     })
 }

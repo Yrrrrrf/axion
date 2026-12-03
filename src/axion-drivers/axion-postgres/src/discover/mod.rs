@@ -14,7 +14,7 @@ use crate::{
         routines::make_routine,
         types::{Types, relational_capabilities},
     },
-    error::{Result, invalid, sqlx_err},
+    error::{Result, sqlx_err},
 };
 use axion_db::{
     contract::{
@@ -22,7 +22,7 @@ use axion_db::{
         Resource, ResourceId, SchemaGraph, Trigger,
     },
     engine::EngineError,
-    sql::{hash_prefix, names, qualified, tuple_repr},
+    sql::{foreign_key, names, qualified},
 };
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap};
@@ -44,7 +44,9 @@ pub(crate) async fn discover_with_casts(
     source: &str,
 ) -> Result<(SchemaGraph, BulkCasts, BulkRoutineCasts), EngineError> {
     if source.is_empty() || namespaces.iter().any(|n| n.is_empty() || n.contains('\0')) {
-        return Err(invalid("Invalid PostgreSQL discovery source or namespace"));
+        return Err(EngineError::invalid(
+            "Invalid PostgreSQL discovery source or namespace",
+        ));
     }
     let mut tx = pool.begin().await.map_err(sqlx_err)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -66,7 +68,7 @@ pub(crate) async fn discover_with_casts(
     };
     selected.sort_unstable();
     if selected.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(invalid("Duplicate namespaces"));
+        return Err(EngineError::invalid("Duplicate namespaces"));
     }
 
     let mut types = Types::default();
@@ -178,7 +180,7 @@ pub(crate) async fn discover_with_casts(
         }
         resource
             .infer_identity()
-            .map_err(|e| invalid(e.to_string()))?;
+            .map_err(|e| EngineError::invalid(e.to_string()))?;
         // The reference infers identities from reflection before fixing column array rank.
         for (column, row) in resource.columns.iter_mut().zip(rows) {
             if column.logical_type.kind == "array" {
@@ -318,7 +320,9 @@ pub(crate) async fn discover_with_casts(
                 .push(qualified(&type_ns, &type_name));
         }
     }
-    graph.validate().map_err(|e| invalid(e.to_string()))?;
+    graph
+        .validate()
+        .map_err(|e| EngineError::invalid(e.to_string()))?;
     tx.commit().await.map_err(sqlx_err)?;
     Ok((graph, casts, routine_casts))
 }
@@ -434,43 +438,23 @@ fn make_relationship(
         namespace: row
             .target_schema
             .clone()
-            .ok_or_else(|| invalid("Foreign key target schema is absent"))?,
+            .ok_or_else(|| EngineError::invalid("Foreign key target schema is absent"))?,
         name: row
             .target_table
             .clone()
-            .ok_or_else(|| invalid("Foreign key target resource is absent"))?,
+            .ok_or_else(|| EngineError::invalid("Foreign key target resource is absent"))?,
         kind: "table".into(),
     };
-    let relname = if row.name.is_empty() {
-        format!("fk_{}", row.fields.join("_"))
-    } else {
-        row.name.clone()
-    };
-    let identifier = format!(
-        "{}{relname}{}{}",
-        source_id.key(),
-        tuple_repr(&row.fields),
-        target_id.key()
-    );
-    let unique = resource.constraints.iter().any(|c| {
-        matches!(c.kind.as_str(), "primary_key" | "unique")
-            && !c.fields.is_empty()
-            && c.fields.iter().all(|f| row.fields.contains(f))
-    });
     Ok(Relationship {
-        id: hash_prefix(&identifier, 24),
-        name: relname,
-        source: source_id,
-        target: target_id,
-        source_fields: row.fields.clone(),
-        target_fields: row.target_fields.clone(),
-        kind: "foreign_key".into(),
-        cardinality: if unique { "one_to_one" } else { "many_to_one" }.into(),
-        enforced_by: "database".into(),
-        provenance: "catalog".into(),
         on_delete: actions(&row.on_delete),
         on_update: actions(&row.on_update),
-        ..Default::default()
+        ..foreign_key(
+            resource,
+            (source_id, target_id),
+            &row.name,
+            row.fields.clone(),
+            row.target_fields.clone(),
+        )
     })
 }
 
@@ -519,7 +503,7 @@ fn strip_outer_parenthesis(mut expr: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axion_db::sql::quote_ident;
+    use axion_db::sql::{hash_prefix, quote_ident, tuple_repr};
     use sqlx::PgPool;
     #[test]
     fn catalog_identifiers_and_relationship_keys_are_unambiguous() {

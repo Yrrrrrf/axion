@@ -27,15 +27,3 @@ pub(crate) fn sqlx_err(error: sqlx::Error) -> EngineError {
 }
 
 pub(crate) type Result<T, E = EngineError> = std::result::Result<T, E>;
-
-pub(crate) fn invalid(message: impl Into<String>) -> EngineError {
-    EngineError::Invalid(message.into())
-}
-
-pub(crate) fn bad_row(message: impl Into<String>) -> EngineError {
-    EngineError::InvalidRecord(message.into())
-}
-
-pub(crate) fn unsupported(message: impl Into<String>) -> EngineError {
-    EngineError::Unsupported(message.into())
-}

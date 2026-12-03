@@ -99,7 +99,7 @@ impl SqliteEngineExt for Engine {
     async fn begin_sqlite_tx(&self) -> Result<Transaction<'_, Sqlite>, EngineError> {
         let pool = self
             .sqlite_pool()
-            .ok_or_else(|| EngineError::Unsupported("Engine is not backed by SQLite".into()))?;
+            .ok_or_else(|| EngineError::unsupported("Engine is not backed by SQLite"))?;
         pool.begin().await.map_err(sqlx_err)
     }
     async fn sqlite_transaction<T: Send, F>(&self, f: F) -> Result<T, EngineError>

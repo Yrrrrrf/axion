@@ -1,8 +1,9 @@
 //! Binding values with their PostgreSQL casts, and record identities.
 
-use crate::error::{Result, invalid};
+use crate::error::Result;
 use axion_db::{
     contract::{LogicalType, Resource},
+    engine::EngineError,
     sql::qualified,
 };
 use base64::{
@@ -36,11 +37,11 @@ pub(crate) fn sql_value(
         "binary" => {
             let encoded = value
                 .as_str()
-                .ok_or_else(|| invalid("Expected base64 bytes"))?;
+                .ok_or_else(|| EngineError::invalid("Expected base64 bytes"))?;
             let data = URL_SAFE
                 .decode(encoded)
                 .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
-                .map_err(|_| invalid("Invalid base64 bytes"))?;
+                .map_err(|_| EngineError::invalid("Invalid base64 bytes"))?;
             let mut hex = String::from("\\x");
             use std::fmt::Write;
             for byte in data {
@@ -51,7 +52,7 @@ pub(crate) fn sql_value(
         "array" => array_literal(value, tp, json_null, delim)?,
         "duration" => {
             let micros = axion_db::validation::duration_to_micros(value)
-                .ok_or_else(|| invalid("Invalid interval value"))?;
+                .ok_or_else(|| EngineError::invalid("Invalid interval value"))?;
             format!(
                 "{} days {} microseconds",
                 micros / 86_400_000_000,
@@ -72,11 +73,13 @@ pub(crate) fn array_literal(
     json_null: bool,
     delim: char,
 ) -> Result<String> {
-    let items = value.as_array().ok_or_else(|| invalid("Expected array"))?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| EngineError::invalid("Expected array"))?;
     let element = tp
         .element
         .as_deref()
-        .ok_or_else(|| invalid("Missing array element type"))?;
+        .ok_or_else(|| EngineError::invalid("Missing array element type"))?;
     let mut out = String::from("{");
     for (i, value) in items.iter().enumerate() {
         if i != 0 {
@@ -119,11 +122,11 @@ pub(crate) fn bind_col(
 ) -> Result<()> {
     let tp = &resource
         .column(field)
-        .ok_or_else(|| invalid("Unknown field"))?
+        .ok_or_else(|| EngineError::invalid("Unknown field"))?
         .logical_type;
     let (cast, delimiter) = casts
         .get(field)
-        .ok_or_else(|| invalid("Unknown PostgreSQL field"))?;
+        .ok_or_else(|| EngineError::invalid("Unknown PostgreSQL field"))?;
     bind_typed(q, cast, sql_value(value, tp, json_null, *delimiter)?);
     Ok(())
 }
@@ -138,19 +141,6 @@ pub(crate) fn identities(
     for (field, value) in identity {
         q.push(" AND ").push(qualified(alias, field)).push(" = ");
         bind_col(q, resource, casts, field, value, false)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn complete_identity(resource: &Resource, identity: Fields<'_>) -> Result<()> {
-    if identity.is_empty()
-        || identity.len() != resource.primary_key_columns.len()
-        || resource
-            .primary_key_columns
-            .iter()
-            .any(|k| !identity.iter().any(|(name, v)| name == k && !v.is_null()))
-    {
-        return Err(invalid("Complete identity required"));
     }
     Ok(())
 }

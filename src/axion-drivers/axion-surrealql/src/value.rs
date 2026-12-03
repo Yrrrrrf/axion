@@ -46,7 +46,7 @@ fn json_to_surreal_for_type(
     if is_record_logical_type(ty) {
         let raw = value
             .as_str()
-            .ok_or_else(|| EngineError::Invalid("Record reference must be a string".into()))?;
+            .ok_or_else(|| EngineError::invalid("Record reference must be a string"))?;
         let target = ty
             .reference
             .as_ref()
@@ -59,19 +59,19 @@ fn json_to_surreal_for_type(
         "string" | "enum" => {
             let s = value
                 .as_str()
-                .ok_or_else(|| EngineError::Invalid("Expected string value".into()))?;
+                .ok_or_else(|| EngineError::invalid("Expected string value"))?;
             Ok(SurrealValue::String(s.to_owned()))
         }
         "integer" => {
             let i = value
                 .as_i64()
-                .ok_or_else(|| EngineError::Invalid("Expected integer value".into()))?;
+                .ok_or_else(|| EngineError::invalid("Expected integer value"))?;
             Ok(SurrealValue::Number(SurrealNumber::Int(i)))
         }
         "number" => {
             let f = value
                 .as_f64()
-                .ok_or_else(|| EngineError::Invalid("Expected numeric value".into()))?;
+                .ok_or_else(|| EngineError::invalid("Expected numeric value"))?;
             Ok(SurrealValue::Number(SurrealNumber::Float(f)))
         }
         "decimal" => {
@@ -80,21 +80,21 @@ fn json_to_surreal_for_type(
                 .map(str::to_owned)
                 .unwrap_or_else(|| value.to_string());
             let dec = SurrealDecimal::from_str(&text)
-                .map_err(|_| EngineError::Invalid("Invalid decimal value".into()))?;
+                .map_err(|_| EngineError::invalid("Invalid decimal value"))?;
             Ok(SurrealValue::Number(SurrealNumber::Decimal(dec)))
         }
         "boolean" => {
             let b = value
                 .as_bool()
-                .ok_or_else(|| EngineError::Invalid("Expected boolean value".into()))?;
+                .ok_or_else(|| EngineError::invalid("Expected boolean value"))?;
             Ok(SurrealValue::Bool(b))
         }
         "datetime" => {
             let s = value
                 .as_str()
-                .ok_or_else(|| EngineError::Invalid("Expected datetime string".into()))?;
+                .ok_or_else(|| EngineError::invalid("Expected datetime string"))?;
             let dt = chrono::DateTime::parse_from_rfc3339(s)
-                .map_err(|_| EngineError::Invalid("Invalid RFC3339 datetime".into()))?;
+                .map_err(|_| EngineError::invalid("Invalid RFC3339 datetime"))?;
             Ok(SurrealValue::Datetime(SurrealDatetime::from(
                 dt.with_timezone(&chrono::Utc),
             )))
@@ -102,22 +102,22 @@ fn json_to_surreal_for_type(
         "uuid" => {
             let s = value
                 .as_str()
-                .ok_or_else(|| EngineError::Invalid("Expected uuid string".into()))?;
-            let u = uuid::Uuid::parse_str(s)
-                .map_err(|_| EngineError::Invalid("Invalid UUID value".into()))?;
+                .ok_or_else(|| EngineError::invalid("Expected uuid string"))?;
+            let u =
+                uuid::Uuid::parse_str(s).map_err(|_| EngineError::invalid("Invalid UUID value"))?;
             Ok(SurrealValue::Uuid(SurrealUuid::from(u)))
         }
         "binary" => {
             let s = value
                 .as_str()
-                .ok_or_else(|| EngineError::Invalid("Expected base64 binary string".into()))?;
+                .ok_or_else(|| EngineError::invalid("Expected base64 binary string"))?;
             let bytes = decode_binary(s)
-                .ok_or_else(|| EngineError::Invalid("Invalid base64 binary value".into()))?;
+                .ok_or_else(|| EngineError::invalid("Invalid base64 binary value"))?;
             Ok(SurrealValue::Bytes(SurrealBytes::from(bytes)))
         }
         "array" => {
             let JsonValue::Array(items) = value else {
-                return Err(EngineError::Invalid("Expected array value".into()));
+                return Err(EngineError::invalid("Expected array value"));
             };
             let converted: Vec<SurrealValue> = match ty.element.as_deref() {
                 Some(elem) => items
@@ -130,7 +130,7 @@ fn json_to_surreal_for_type(
         }
         "set" => {
             let JsonValue::Array(items) = value else {
-                return Err(EngineError::Invalid("Expected set value".into()));
+                return Err(EngineError::invalid("Expected set value"));
             };
             let converted: Vec<SurrealValue> = match ty.element.as_deref() {
                 Some(elem) => items
@@ -143,7 +143,7 @@ fn json_to_surreal_for_type(
         }
         "object" => {
             let JsonValue::Object(map) = value else {
-                return Err(EngineError::Invalid("Expected object value".into()));
+                return Err(EngineError::invalid("Expected object value"));
             };
             let mut obj = SurrealObject::new();
             for (k, v) in map {
@@ -249,10 +249,10 @@ pub(crate) fn extract_identity_record_id(
     let (_, val) = identity
         .iter()
         .find(|(k, _)| k == "id")
-        .ok_or_else(|| EngineError::Invalid("Complete non-null identity required".into()))?;
+        .ok_or_else(|| EngineError::invalid("Complete non-null identity required"))?;
     let raw = val
         .as_str()
-        .ok_or_else(|| EngineError::Invalid("Record identity must be a string".into()))?;
+        .ok_or_else(|| EngineError::invalid("Record identity must be a string"))?;
     parse_record_id(raw, Some(&resource.name))
 }
 
@@ -266,7 +266,7 @@ pub(crate) fn parse_record_id(
 ) -> Result<RecordId, EngineError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(EngineError::Invalid("Empty record identifier".into()));
+        return Err(EngineError::invalid("Empty record identifier"));
     }
     if let Some((table_part, key_part)) = split_table_and_key(trimmed) {
         let key_trimmed = key_part.trim();
@@ -296,12 +296,12 @@ pub(crate) fn parse_record_id(
             RecordId::new(table, RecordIdKey::Number(num))
         } else {
             RecordId::parse_simple(trimmed)
-                .map_err(|e| EngineError::Invalid(format!("Invalid record identifier: {e}")))?
+                .map_err(|e| EngineError::invalid(format!("Invalid record identifier: {e}")))?
         };
         if let Some(expected) = expected_table
             && parsed.table.as_str() != expected
         {
-            return Err(EngineError::Invalid(format!(
+            return Err(EngineError::invalid(format!(
                 "Record identifier table `{}` does not match expected resource `{expected}`",
                 parsed.table
             )));
@@ -309,7 +309,7 @@ pub(crate) fn parse_record_id(
         return Ok(parsed);
     }
     let Some(table) = expected_table else {
-        return Err(EngineError::Invalid(format!(
+        return Err(EngineError::invalid(format!(
             "Record identifier missing table prefix: {trimmed}"
         )));
     };

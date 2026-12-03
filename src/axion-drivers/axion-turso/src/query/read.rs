@@ -2,16 +2,19 @@
 
 use crate::{
     decode::{RowDecoder, decode_value},
-    error::{bad, map_error},
-    query::{
-        builder::SqlBuilder,
-        filter::{MAX_STATEMENT_PARAMS, check_bind_count, order, page, predicate, seek},
-    },
+    error::map_error,
+    query::builder::parts,
 };
 use axion_db::{
     contract::{Operation, Resource},
     engine::{BackendResult, EngineError},
-    sql::{quote_ident, table},
+    sql::{
+        lite::{
+            MAX_STATEMENT_PARAMS, SqlBuilder, check_bind_count, order, page, predicate, read_query,
+            seek,
+        },
+        quote_ident, table,
+    },
 };
 use serde_json::{Map, Value};
 use turso::{Connection, Value as TursoValue, params::Params};
@@ -33,7 +36,7 @@ pub(crate) async fn read_projected_raw(
     for path in &op.query.projection {
         let col = r
             .column(&path[0])
-            .ok_or_else(|| bad("Unknown projection column"))?;
+            .ok_or_else(|| EngineError::invalid("Unknown projection column"))?;
         projected_cols.push(col);
     }
     let select_list = projected_cols
@@ -46,7 +49,7 @@ pub(crate) async fn read_projected_raw(
     seek(&mut q, r, op)?;
     order(&mut q, r, None, &op.query, "");
     page(&mut q, &op.query)?;
-    let (sql, params) = q.into_parts();
+    let (sql, params) = parts(q);
     let (_, rows) = collect_rows(conn, &sql, params).await?;
     let mut decoded = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -62,7 +65,7 @@ pub(crate) async fn read_projected_raw(
         decoded.push(Value::Object(out));
     }
     let json_str = serde_json::to_string(&decoded)
-        .map_err(|_| EngineError::InvalidRecord("Failed to serialize projected rows".into()))?;
+        .map_err(|_| EngineError::invalid_record("Failed to serialize projected rows"))?;
     Ok(BackendResult::RawJson(json_str))
 }
 
@@ -71,20 +74,8 @@ pub(crate) async fn read_rows(
     r: &Resource,
     op: &Operation,
 ) -> Result<BackendResult, EngineError> {
-    check_bind_count(
-        op.identity
-            .len()
-            .saturating_add(op.values.len())
-            .saturating_add(2),
-        &[&op.query.filters],
-        MAX_STATEMENT_PARAMS,
-    )?;
-    let mut q = SqlBuilder::new(format!("SELECT * FROM {}", table(r)));
-    predicate(&mut q, r, &op.identity, &op.query.filters, "", " WHERE ")?;
-    seek(&mut q, r, op)?;
-    order(&mut q, r, None, &op.query, "");
-    page(&mut q, &op.query)?;
-    let (sql, params) = q.into_parts();
+    let q = read_query(r, op)?;
+    let (sql, params) = parts(q);
     let (col_names, rows) = collect_rows(conn, &sql, params).await?;
     let decoder = RowDecoder::new(r, &col_names, None)?;
     let decoded = rows

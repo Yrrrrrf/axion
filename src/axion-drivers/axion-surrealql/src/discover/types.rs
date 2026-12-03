@@ -29,23 +29,9 @@ pub(crate) fn record_logical_type(
 
 pub(crate) fn capabilities() -> Capabilities {
     Capabilities {
-        operations: ["read", "create", "update", "delete"]
-            .map(str::to_owned)
-            .to_vec(),
-        filter_operators: [
-            "eq", "ne", "neq", "gt", "gte", "lt", "lte", "in", "notin", "isnull", "like", "ilike",
-        ]
-        .map(str::to_owned)
-        .to_vec(),
-        relationships: ["foreign_key", "edge"].map(str::to_owned).to_vec(),
-        transactions: true,
-        native_queries: true,
-        sorting: true,
-        projection: true,
-        expansion: true,
         unset_fields: true,
         // Record ids are not comparable through the shared filter path yet.
-        keyset_types: Vec::new(),
+        ..Capabilities::complete(&[])
     }
 }
 

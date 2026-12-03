@@ -26,15 +26,3 @@ pub(crate) fn pool_err(error: bb8::RunError<tiberius::error::Error>) -> EngineEr
 }
 
 pub(crate) type Result<T, E = EngineError> = std::result::Result<T, E>;
-
-pub(crate) fn invalid(message: impl Into<String>) -> EngineError {
-    EngineError::Invalid(message.into())
-}
-
-pub(crate) fn unsupported(message: impl Into<String>) -> EngineError {
-    EngineError::Unsupported(message.into())
-}
-
-pub(crate) fn bad_row(message: impl Into<String>) -> EngineError {
-    EngineError::InvalidRecord(message.into())
-}

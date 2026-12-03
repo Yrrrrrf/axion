@@ -3,9 +3,9 @@
 use crate::{
     cache::ResourceMeta,
     decode::type_needs_value_decode,
-    error::{Result, invalid, sqlx_err},
+    error::{Result, sqlx_err},
 };
-use axion_db::{contract::Resource, sql::quote_ident};
+use axion_db::{contract::Resource, engine::EngineError, sql::quote_ident};
 use serde_json::Value;
 use sqlx::{PgConnection, Postgres, QueryBuilder, types::Json};
 
@@ -35,7 +35,7 @@ pub(crate) fn resolve_projection<'a>(
             .get(name)
             .and_then(|&idx| resource.columns.get(idx))
             .or_else(|| resource.column(name))
-            .ok_or_else(|| invalid("Unknown projection field"))?;
+            .ok_or_else(|| EngineError::invalid("Unknown projection field"))?;
         let col_needs_rust = match col.logical_type.kind.as_str() {
             "binary" => false,
             "decimal" | "duration" => true,

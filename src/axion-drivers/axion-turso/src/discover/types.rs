@@ -120,24 +120,5 @@ pub(crate) fn enrich_vector_type(ddl: &str, col_name: &str, native: &str) -> Str
 
 /// What this driver supports, as published in the schema graph.
 pub(crate) fn capabilities() -> Capabilities {
-    Capabilities {
-        operations: ["read", "create", "update", "delete"]
-            .map(str::to_owned)
-            .into(),
-        filter_operators: [
-            "eq", "ne", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in", "notin", "isnull",
-        ]
-        .map(str::to_owned)
-        .into(),
-        relationships: ["foreign_key", "edge"].map(str::to_owned).into(),
-        transactions: true,
-        native_queries: true,
-        sorting: true,
-        projection: true,
-        expansion: true,
-        unset_fields: false,
-        keyset_types: ["integer", "string", "enum", "uuid"]
-            .map(str::to_owned)
-            .into(),
-    }
+    Capabilities::complete(&["integer", "string", "enum", "uuid"])
 }

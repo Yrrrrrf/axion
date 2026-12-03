@@ -33,13 +33,11 @@ const PING_EVERY: Duration = Duration::from_secs(1);
 pub fn parse_config(connection: &str) -> Result<Config, EngineError> {
     let trimmed = connection.trim();
     if trimmed.is_empty() {
-        return Err(EngineError::Invalid(
-            "Empty SQL Server connection string".into(),
-        ));
+        return Err(EngineError::invalid("Empty SQL Server connection string"));
     }
     if trimmed.starts_with("mssql://") || trimmed.starts_with("sqlserver://") {
         let url = Url::parse(trimmed)
-            .map_err(|e| EngineError::Invalid(format!("Invalid SQL Server URL: {e}")))?;
+            .map_err(|e| EngineError::invalid(format!("Invalid SQL Server URL: {e}")))?;
         let mut config = Config::new();
         if let Some(host) = url.host_str() {
             config.host(host);
@@ -91,7 +89,7 @@ pub fn parse_config(connection: &str) -> Result<Config, EngineError> {
     }
 
     Config::from_ado_string(&ado_keys(trimmed))
-        .map_err(|e| EngineError::Invalid(format!("Invalid SQL Server ADO string: {e}")))
+        .map_err(|e| EngineError::invalid(format!("Invalid SQL Server ADO string: {e}")))
 }
 
 /// Whether a URL or ADO.NET string turns certificate validation off.

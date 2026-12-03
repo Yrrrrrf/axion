@@ -104,7 +104,7 @@ pub(crate) fn col_str(row: &Row, idx: usize) -> Result<String, EngineError> {
     row.try_get::<&str, _>(idx)
         .map_err(tiberius_err)?
         .map(str::to_owned)
-        .ok_or_else(|| EngineError::InvalidRecord(format!("Unexpected NULL at column {idx}")))
+        .ok_or_else(|| EngineError::invalid_record(format!("Unexpected NULL at column {idx}")))
 }
 
 pub(crate) fn col_opt_str(row: &Row, idx: usize) -> Result<Option<String>, EngineError> {
@@ -124,7 +124,7 @@ pub(crate) fn col_bool(row: &Row, idx: usize) -> Result<bool, EngineError> {
 pub(crate) fn col_i32(row: &Row, idx: usize) -> Result<i32, EngineError> {
     row.try_get::<i32, _>(idx)
         .map_err(tiberius_err)?
-        .ok_or_else(|| EngineError::InvalidRecord(format!("Unexpected NULL i32 at column {idx}")))
+        .ok_or_else(|| EngineError::invalid_record(format!("Unexpected NULL i32 at column {idx}")))
 }
 
 pub(crate) fn col_i16(row: &Row, idx: usize) -> Result<i16, EngineError> {

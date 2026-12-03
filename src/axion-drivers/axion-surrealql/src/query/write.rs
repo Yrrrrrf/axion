@@ -34,7 +34,7 @@ pub(crate) async fn execute_create(
         if name == "id" {
             let s = val
                 .as_str()
-                .ok_or_else(|| EngineError::Invalid("Record id must be a string".into()))?;
+                .ok_or_else(|| EngineError::invalid("Record id must be a string"))?;
             explicit_id = Some(parse_record_id(s, Some(&resource.name))?);
             continue;
         }
@@ -42,14 +42,14 @@ pub(crate) async fn execute_create(
         if is_relation && name == "in" {
             let s = val
                 .as_str()
-                .ok_or_else(|| EngineError::Invalid("Edge `in` must be a record id".into()))?;
+                .ok_or_else(|| EngineError::invalid("Edge `in` must be a record id"))?;
             relation_in = Some(parse_record_id(s, col_target_table(col))?);
             continue;
         }
         if is_relation && name == "out" {
             let s = val
                 .as_str()
-                .ok_or_else(|| EngineError::Invalid("Edge `out` must be a record id".into()))?;
+                .ok_or_else(|| EngineError::invalid("Edge `out` must be a record id"))?;
             relation_out = Some(parse_record_id(s, col_target_table(col))?);
             continue;
         }

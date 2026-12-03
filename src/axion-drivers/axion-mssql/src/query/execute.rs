@@ -3,18 +3,19 @@
 use crate::{
     connection::MssqlClient,
     decode::decode_row,
-    error::{Result, invalid, unsupported},
+    error::Result,
     query::{
         builder::{
-            Fields, ROW, TsqlBuilder, bind_value, complete_identity, push_identities, qualified,
-            quote_ident, tsql_pk_column_type,
+            Fields, ROW, TsqlBuilder, bind_value, push_identities, qualified, quote_ident,
+            tsql_pk_column_type,
         },
         filter::{check_bind_count, push_filters, push_seek, push_sort_page},
     },
 };
 use axion_db::{
     contract::{Operation, Resource},
-    engine::BackendResult,
+    driver::complete_identity,
+    engine::{BackendResult, EngineError},
 };
 use serde_json::Value;
 
@@ -33,20 +34,24 @@ pub(crate) async fn execute(
         &[&op.query.filters],
     )?;
     if !op.unset.is_empty() {
-        return Err(unsupported("Field removal is unsupported in SQL Server"));
+        return Err(EngineError::unsupported(
+            "Field removal is unsupported in SQL Server",
+        ));
     }
     if matches!(op.kind.as_str(), "update" | "delete") {
         complete_identity(resource, identity)?;
     }
     if !resource.supported_operations.contains(&op.kind) {
-        return Err(unsupported("Operation unsupported on resource"));
+        return Err(EngineError::unsupported(
+            "Operation unsupported on resource",
+        ));
     }
     for (name, _) in values {
         let field = resource
             .column(name)
-            .ok_or_else(|| invalid("Unknown write field"))?;
+            .ok_or_else(|| EngineError::invalid("Unknown write field"))?;
         if field.read_only || (op.kind == "update" && resource.primary_key_columns.contains(name)) {
-            return Err(invalid("Field cannot be written"));
+            return Err(EngineError::invalid("Field cannot be written"));
         }
     }
 
@@ -142,7 +147,7 @@ pub(crate) async fn execute(
                     }
                     let col = resource
                         .column(name)
-                        .ok_or_else(|| invalid("Unknown write field"))?;
+                        .ok_or_else(|| EngineError::invalid("Unknown write field"))?;
                     q.push_bind(bind_value(value, &col.logical_type)?);
                 }
                 q.push(")");
@@ -185,7 +190,7 @@ pub(crate) async fn execute(
                 }
                 let col = resource
                     .column(name)
-                    .ok_or_else(|| invalid("Unknown write field"))?;
+                    .ok_or_else(|| EngineError::invalid("Unknown write field"))?;
                 q.push(&qualified(ROW, name))
                     .push(" = ")
                     .push_bind(bind_value(value, &col.logical_type)?);
@@ -225,7 +230,7 @@ pub(crate) async fn execute(
             let count = q.execute(client).await?;
             Ok(BackendResult::Count(count))
         }
-        _ => Err(unsupported("Unsupported relational operation")),
+        _ => Err(EngineError::unsupported("Unsupported relational operation")),
     }
 }
 

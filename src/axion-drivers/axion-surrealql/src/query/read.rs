@@ -30,9 +30,9 @@ fn build_read_query(
         for path in &operation.query.projection {
             let name = path
                 .first()
-                .ok_or_else(|| EngineError::Invalid("Empty projection path".into()))?;
+                .ok_or_else(|| EngineError::invalid("Empty projection path"))?;
             if name != "id" && resource.column(name).is_none() {
-                return Err(EngineError::Invalid(format!(
+                return Err(EngineError::invalid(format!(
                     "Unknown projection field '{name}'"
                 )));
             }
@@ -105,13 +105,13 @@ pub(crate) async fn execute_read_raw(
             [] => Ok(BackendResult::Rows(Vec::new())),
             [single] => {
                 let json_str = serde_json::to_string(single)
-                    .map_err(|_| EngineError::InvalidRecord("Failed to serialize row".into()))?;
+                    .map_err(|_| EngineError::invalid_record("Failed to serialize row"))?;
                 Ok(BackendResult::RawJson(json_str))
             }
-            _ => Err(EngineError::Invalid("Expected single record".into())),
+            _ => Err(EngineError::invalid("Expected single record")),
         };
     }
     let json_str = serde_json::to_string(&json_rows)
-        .map_err(|_| EngineError::InvalidRecord("Failed to serialize rows".into()))?;
+        .map_err(|_| EngineError::invalid_record("Failed to serialize rows"))?;
     Ok(BackendResult::RawJson(json_str))
 }

@@ -3,18 +3,20 @@
 use crate::{
     decode::decode,
     error::sqlx_err,
-    query::{
-        builder::sql_str_literal,
-        filter::{MAX_STATEMENT_PARAMS, check_bind_count, order, page, predicate, seek},
-    },
+    query::builder::{parts, sql_str_literal},
 };
 use axion_db::{
     contract::{Column, Operation, Resource},
     driver::FlatReadPlan,
     engine::{BackendResult, EngineError},
-    sql::{quote_ident, table},
+    sql::{
+        lite::{
+            MAX_STATEMENT_PARAMS, SqlBuilder, check_bind_count, order, page, predicate, read_query,
+            seek,
+        },
+        quote_ident, table,
+    },
 };
-use sqlx::QueryBuilder;
 
 fn sqlite_json_safe_kind(kind: &str) -> bool {
     matches!(
@@ -84,7 +86,7 @@ pub(crate) async fn try_read_raw_json(
         .join(", ");
 
     if is_one {
-        let mut q = QueryBuilder::new(format!(
+        let mut q = SqlBuilder::new(format!(
             "SELECT json_object({json_obj_args}) FROM {}",
             table(r)
         ));
@@ -92,17 +94,22 @@ pub(crate) async fn try_read_raw_json(
             return Some(Err(err));
         }
         q.push(" LIMIT 1");
-        let row: Option<(String,)> = match q.build_query_as().fetch_optional(conn).await {
-            Ok(row) => row,
-            Err(err) => return Some(Err(sqlx_err(err))),
+        let (sql, args) = match parts(q) {
+            Ok(parts) => parts,
+            Err(err) => return Some(Err(err)),
         };
+        let row: Option<(String,)> =
+            match sqlx::query_as_with(&sql, args).fetch_optional(conn).await {
+                Ok(row) => row,
+                Err(err) => return Some(Err(sqlx_err(err))),
+            };
         return match row {
             Some((json_str,)) => Some(Ok(BackendResult::RawJson(json_str))),
             None => Some(Ok(BackendResult::Record(None))),
         };
     }
 
-    let mut q = QueryBuilder::new(format!(
+    let mut q = SqlBuilder::new(format!(
         "SELECT COALESCE(json_group_array(json_object({json_obj_args})), '[]') FROM (SELECT {select_cols} FROM {}",
         table(r)
     ));
@@ -118,7 +125,11 @@ pub(crate) async fn try_read_raw_json(
     }
     q.push(")");
 
-    let (json_str,): (String,) = match q.build_query_as().fetch_one(conn).await {
+    let (sql, args) = match parts(q) {
+        Ok(parts) => parts,
+        Err(err) => return Some(Err(err)),
+    };
+    let (json_str,): (String,) = match sqlx::query_as_with(&sql, args).fetch_one(conn).await {
         Ok(row) => row,
         Err(err) => return Some(Err(sqlx_err(err))),
     };
@@ -130,21 +141,10 @@ pub(crate) async fn read_rows(
     r: &Resource,
     op: &Operation,
 ) -> Result<BackendResult, EngineError> {
-    check_bind_count(
-        op.identity
-            .len()
-            .saturating_add(op.values.len())
-            .saturating_add(2),
-        &[&op.query.filters],
-        MAX_STATEMENT_PARAMS,
-    )?;
-    let mut q = QueryBuilder::new(format!("SELECT * FROM {}", table(r)));
-    predicate(&mut q, r, &op.identity, &op.query.filters, "", " WHERE ")?;
-    seek(&mut q, r, op)?;
-    order(&mut q, r, None, &op.query, "");
-    page(&mut q, &op.query)?;
+    let q = read_query(r, op)?;
+    let (sql, args) = parts(q)?;
     Ok(BackendResult::Rows(
-        q.build()
+        sqlx::query_with(&sql, args)
             .fetch_all(conn)
             .await
             .map_err(sqlx_err)?

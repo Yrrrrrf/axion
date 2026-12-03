@@ -31,7 +31,3 @@ pub(crate) fn map_error(err: turso::Error) -> EngineError {
         _ => EngineError::backend(err),
     }
 }
-
-pub(crate) fn bad(s: impl Into<String>) -> EngineError {
-    EngineError::Invalid(s.into())
-}

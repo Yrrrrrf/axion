@@ -4,7 +4,7 @@ pub(crate) mod types;
 
 use crate::{
     discover::types::{capabilities, declared},
-    error::{bad, sqlx_err},
+    error::sqlx_err,
 };
 use axion_db::{
     contract::{
@@ -15,10 +15,9 @@ use axion_db::{
         ddl::{
             check_constraints, computed_sql, constraint_name, fk_constraint_name, reflected_unique,
         },
-        quote_ident, tuple_repr,
+        foreign_key, quote_ident,
     },
 };
-use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 use std::collections::BTreeMap;
 
@@ -47,7 +46,7 @@ pub(crate) async fn discover(
     };
     ns.sort();
     if ns.windows(2).any(|p| p[0] == p[1]) || ns.iter().any(|n| !available.contains(n)) {
-        return Err(bad("Invalid SQLite namespaces"));
+        return Err(EngineError::invalid("Invalid SQLite namespaces"));
     }
     let mut graph = SchemaGraph {
         source: source.into(),
@@ -128,7 +127,8 @@ pub(crate) async fn discover(
                 supported_operations,
                 ..Default::default()
             };
-            r.infer_identity().map_err(|e| bad(e.to_string()))?;
+            r.infer_identity()
+                .map_err(|e| EngineError::invalid(e.to_string()))?;
             r.constraints.push(Constraint {
                 name: constraint_name(&ddl, "PRIMARY KEY").unwrap_or_default(),
                 kind: "primary_key".into(),
@@ -233,31 +233,20 @@ pub(crate) async fn discover(
                 let targets: Vec<String> = targets
                     .into_iter()
                     .collect::<Option<_>>()
-                    .ok_or_else(|| bad("Unresolved foreign key"))?;
+                    .ok_or_else(|| EngineError::invalid("Unresolved foreign key"))?;
                 let source = r.resource_id(source);
                 let target = axion_db::contract::ResourceId {
                     name: name.clone(),
                     kind: "table".into(),
                     ..source.clone()
                 };
-                let relname = if constraint.is_empty() {
-                    format!("fk_{}", fields.join("_"))
-                } else {
-                    constraint.clone()
-                };
-                let seed = format!(
-                    "{}{}{}{}",
-                    source.key(),
-                    relname,
-                    tuple_repr(&fields),
-                    target.key()
+                let relationship = foreign_key(
+                    &r,
+                    (source, target),
+                    &constraint,
+                    fields.clone(),
+                    targets.clone(),
                 );
-                let digest = format!("{:x}", Sha256::digest(seed));
-                let single = r.constraints.iter().any(|c| {
-                    matches!(c.kind.as_str(), "primary_key" | "unique")
-                        && !c.fields.is_empty()
-                        && c.fields.iter().all(|n| fields.contains(n))
-                });
                 let action = |n| {
                     group[0]
                         .try_get::<String, _>(n)
@@ -282,19 +271,9 @@ pub(crate) async fn discover(
                 relationships.push((
                     constraint,
                     Relationship {
-                        id: digest[..24].into(),
-                        name: relname,
-                        source,
-                        target,
-                        source_fields: fields,
-                        target_fields: targets,
-                        kind: "foreign_key".into(),
-                        cardinality: if single { "one_to_one" } else { "many_to_one" }.into(),
-                        enforced_by: "database".into(),
-                        provenance: "catalog".into(),
                         on_update: action("on_update"),
                         on_delete: action("on_delete"),
-                        ..Default::default()
+                        ..relationship
                     },
                 ));
             }

@@ -2,9 +2,12 @@
 
 use crate::{
     connection::MssqlClient,
-    error::{Result, invalid, tiberius_err},
+    error::{Result, tiberius_err},
 };
-use axion_db::contract::{LogicalType, Resource};
+use axion_db::{
+    contract::{LogicalType, Resource},
+    engine::EngineError,
+};
 use base64::{
     Engine as _,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
@@ -116,48 +119,49 @@ pub(crate) fn bind_value(value: &Value, tp: &LogicalType) -> Result<BoundParam> 
         return Ok(BoundParam::Null);
     }
     match tp.kind.as_str() {
-        "boolean" => Ok(BoundParam::Bool(
-            value
-                .as_bool()
-                .ok_or_else(|| invalid("Expected boolean value"))?,
-        )),
+        "boolean" => {
+            Ok(BoundParam::Bool(value.as_bool().ok_or_else(|| {
+                EngineError::invalid("Expected boolean value")
+            })?))
+        }
         "integer" => {
             if let Some(n) = value.as_i64() {
                 Ok(BoundParam::I64(n))
             } else if let Some(s) = value.as_str() {
-                Ok(BoundParam::I64(
-                    s.parse().map_err(|_| invalid("Invalid integer value"))?,
-                ))
+                Ok(BoundParam::I64(s.parse().map_err(|_| {
+                    EngineError::invalid("Invalid integer value")
+                })?))
             } else {
-                Err(invalid("Expected integer value"))
+                Err(EngineError::invalid("Expected integer value"))
             }
         }
         "number" => {
             if let Some(f) = value.as_f64() {
                 Ok(BoundParam::F64(f))
             } else if let Some(s) = value.as_str() {
-                Ok(BoundParam::F64(
-                    s.parse().map_err(|_| invalid("Invalid number value"))?,
-                ))
+                Ok(BoundParam::F64(s.parse().map_err(|_| {
+                    EngineError::invalid("Invalid number value")
+                })?))
             } else {
-                Err(invalid("Expected numeric value"))
+                Err(EngineError::invalid("Expected numeric value"))
             }
         }
         "uuid" => {
             let s = value
                 .as_str()
-                .ok_or_else(|| invalid("Expected UUID string"))?;
-            let parsed = Uuid::parse_str(s).map_err(|_| invalid("Invalid UUID value"))?;
+                .ok_or_else(|| EngineError::invalid("Expected UUID string"))?;
+            let parsed =
+                Uuid::parse_str(s).map_err(|_| EngineError::invalid("Invalid UUID value"))?;
             Ok(BoundParam::Uuid(parsed))
         }
         "binary" => {
             let encoded = value
                 .as_str()
-                .ok_or_else(|| invalid("Expected base64 bytes"))?;
+                .ok_or_else(|| EngineError::invalid("Expected base64 bytes"))?;
             let decoded = URL_SAFE
                 .decode(encoded)
                 .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
-                .map_err(|_| invalid("Invalid base64 bytes"))?;
+                .map_err(|_| EngineError::invalid("Invalid base64 bytes"))?;
             Ok(BoundParam::Bytes(decoded))
         }
         "decimal" => Ok(BoundParam::Str(
@@ -175,19 +179,6 @@ pub(crate) fn bind_value(value: &Value, tp: &LogicalType) -> Result<BoundParam> 
     }
 }
 
-pub(crate) fn complete_identity(resource: &Resource, identity: Fields<'_>) -> Result<()> {
-    if resource.primary_key_columns.is_empty()
-        || identity.len() != resource.primary_key_columns.len()
-        || !resource
-            .primary_key_columns
-            .iter()
-            .all(|pk| identity.iter().any(|(k, v)| k == pk && !v.is_null()))
-    {
-        return Err(invalid("Complete primary key identity required"));
-    }
-    Ok(())
-}
-
 pub(crate) fn push_identities(
     q: &mut TsqlBuilder,
     resource: &Resource,
@@ -197,7 +188,7 @@ pub(crate) fn push_identities(
     for (name, value) in identity {
         let col = resource
             .column(name)
-            .ok_or_else(|| invalid("Unknown identity field"))?;
+            .ok_or_else(|| EngineError::invalid("Unknown identity field"))?;
         q.push(" AND ")
             .push(&qualified(alias, name))
             .push(" = ")
