@@ -16,7 +16,7 @@ axion/
     ├── axion/                            # Thin public facade (re-exports, prelude, __private, macro_rules! GeneratedApiConnectExt, examples/, tests/)
     ├── axion-macros/                     # Proc-macro crate (#[axion_authorizer], #[axion_context], #[derive(AxionResource)] — ZERO runtime deps)
     ├── axion-core/
-    │   ├── axion-db/                     # Pure core: schema contract 1.1, validation, AxionResource, Engine, Driver/BackendAdapter traits (ZERO sqlx/tokio/axum/proc-macros)
+    │   ├── axion-db/                     # Pure core: schema contract 1.1, validation, AxionResource, Engine, Driver/BackendAdapter traits, `sql` helpers for the SQL drivers (ZERO sqlx/tokio/axum/proc-macros)
     │   └── axion-server/                 # Driver-agnostic HTTP runtime: Axum, matchit radix router, Bytes cache, ContextExtractor, modular docs/*
     └── axion-drivers/
         ├── axion-postgres/               # PostgreSQL driver (sqlx/postgres, catalog introspection, pool builder, RLS set_config, array/interval/routine codecs)
@@ -98,6 +98,36 @@ flowchart TD
 | `axion-turso` | `turso` `0.7.2` | `PRAGMA` + `list_types` + DDL vector enrichment | `STRICT` tables, `F32_BLOB(N)` / `F64_BLOB(N)` vector columns, `RETURNING *`, guaranteed `Rows` drain/drop before commit, `turso_db()` | `Busy` / `BusySnapshot` / MVCC write-write → `Transient`; constraints → `Conflict` |
 | `axion-surrealql` | `surrealdb` `=4.0.1` | `INFO FOR DB` + `INFO FOR TABLE` DDL parser | `SCHEMAFULL`/`SCHEMALESS`, `record<T>` native IDs, `TYPE RELATION` graph edges (`->rel->` / `<-rel<-` + `with_edge`), `UNSET` (`unset_fields: true`), `ExecutionContext` (`namespace`/`database`/`token`/`session`), `.check()?` on every query, `surreal_client()` | `AlreadyExists` / unique → `Conflict`; `TransactionConflict` → `Transient` |
 | `axion-mssql` | `tiberius` `0.13` (`rustls`) + `bb8` | `sys.schemas`, `sys.objects`, `sys.columns`, `sys.types`, `sys.indexes`, `sys.foreign_keys`, `sys.check_constraints`, `sys.triggers` | Configurable `bb8` pool builder (`MssqlDriver`), `mssql://` / `sqlserver://` & ADO.NET parser, `OUTPUT INSERTED.*` mutations, `OFFSET ... FETCH NEXT`, `sp_set_session_context` RLS (auto-cleared on commit/rollback), `mssql_pool()` | Error `2601`/`2627`/`547` → `Conflict`; `1205`/`1222`/`4060`/`40197`/`40501`/`40613`/`49918`/pool timeout → `Transient` |
+
+### Driver layout
+
+Every driver crate has the same files, so one name means one job in each of them; a driver leaves out what it does not need.
+
+```text
+src/
+├── lib.rs            # module list and public re-exports only
+├── driver.rs         # XDriver: connection URL, pool, `Driver` impl, `XEngineExt`
+├── adapter.rs        # XAdapter: `BackendAdapter` (discover, begin, ping, fork, direct reads)
+├── transaction.rs    # `BackendTransaction`: dispatches to query/ and routine.rs; commit, rollback, session values
+├── error.rs          # native errors → `EngineError`, and the `invalid` / `unsupported` shorthands
+├── discover/
+│   ├── mod.rs        # discover(): reads the catalog and builds the `SchemaGraph`
+│   ├── queries.rs    # catalog SQL and the rows it returns (SurrealDB: ddl.rs, its DEFINE parser)
+│   └── types.rs      # native type → `LogicalType`, and the driver's `Capabilities`
+├── query/
+│   ├── builder.rs    # statement builder, quoting, binding values
+│   ├── filter.rs     # WHERE, keyset seek, ORDER BY, paging, the bind budget
+│   ├── read.rs       # reads, including the raw-JSON fast paths
+│   ├── write.rs      # create, update, delete
+│   └── traverse.rs   # relationship traversal, one parent or a batch
+├── decode.rs         # rows → JSON (SurrealDB: value.rs, both directions and record ids)
+├── routine.rs        # functions and procedures (PostgreSQL)
+└── tests.rs          # whole-driver tests; unit tests sit next to their code
+```
+
+Driver-specific files keep to the same idea: PostgreSQL's `cache.rs` (per-resource statement metadata) and `discover/routines.rs`, SQL Server's `connection.rs` (URL and ADO.NET connection strings, the bb8 manager). PostgreSQL and SQL Server still run every operation through one function, `query/execute.rs`, instead of `read.rs` + `write.rs`.
+
+Code the SQL drivers share lives in `axion_db::sql`: ANSI quoting (`quote_ident`, `qualified`, `table`, `field`), `order_keys`, `bind_count`, catalog ids (`hash_prefix`, `tuple_repr`), `session_value`, and `sql::ddl`, which reads constraint names and expressions back out of `CREATE TABLE` text for SQLite and Turso. SQL Server quotes with brackets, so it keeps its own quoting.
 
 ---
 
