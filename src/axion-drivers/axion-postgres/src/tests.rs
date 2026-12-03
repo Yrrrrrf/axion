@@ -1,6 +1,56 @@
-use super::*;
-use serde_json::json;
-use sqlx::postgres::PgPoolOptions;
+//! Whole-driver tests against a live PostgreSQL (`AXION_TEST_DATABASE_URL`).
+
+use crate::{
+    cache::{MetaCache, RoutineCache},
+    decode::decode_interval,
+    discover::discover,
+    error::Result,
+    query::{
+        builder::{array_literal, sql_value},
+        execute::execute_with_cache,
+        traverse::traverse_with_cache,
+    },
+    routine::invoke_with_cache,
+};
+use axion_db::{
+    contract::{
+        Filter, LogicalType, Operation, QuerySpec, Relationship, Resource, Routine, Traverse,
+    },
+    engine::BackendResult,
+    sql::quote_ident,
+};
+use serde_json::{Value, json};
+use sqlx::{PgConnection, postgres::PgPoolOptions};
+
+pub(crate) async fn execute(
+    conn: &mut PgConnection,
+    resource: &Resource,
+    op: &Operation,
+) -> Result<BackendResult> {
+    let cache = MetaCache::default();
+    execute_with_cache(conn, resource, op, &cache, false).await
+}
+
+pub(crate) async fn traverse(
+    conn: &mut PgConnection,
+    source: &Resource,
+    target: &Resource,
+    backing: Option<&Resource>,
+    relation: &Relationship,
+    request: &Traverse,
+) -> Result<Vec<Value>> {
+    let cache = MetaCache::default();
+    traverse_with_cache(conn, source, target, backing, relation, request, &cache).await
+}
+
+pub(crate) async fn invoke(
+    conn: &mut PgConnection,
+    routine: &Routine,
+    arguments: Value,
+) -> Result<Value> {
+    let cache = RoutineCache::default();
+    invoke_with_cache(conn, routine, arguments, &cache).await
+}
 
 #[test]
 fn array_codec_distinguishes_nulls_text_and_json_arrays() {
@@ -73,7 +123,7 @@ async fn postgres_native_values_routines_and_edges() {
         CREATE PROCEDURE {s}.bump(INOUT n integer) LANGUAGE plpgsql AS $$ BEGIN n := n+1; END $$;
         CREATE PROCEDURE {s}.outputs(IN n integer, OUT doubled integer) LANGUAGE plpgsql AS $$ BEGIN doubled:=n*2; END $$;
     "#)).execute(&pool).await.unwrap();
-    let graph = crate::catalog::discover(&pool, std::slice::from_ref(&schema), "default")
+    let graph = discover(&pool, std::slice::from_ref(&schema), "default")
         .await
         .unwrap();
     let get = |name: &str| graph.resources.iter().find(|r| r.name == name).unwrap();
