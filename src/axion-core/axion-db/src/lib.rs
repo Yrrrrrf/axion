@@ -8,6 +8,7 @@ pub mod engine;
 mod language;
 pub mod naming;
 pub mod resource;
+pub mod sql;
 #[doc(hidden)]
 pub mod validation;
 
