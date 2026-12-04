@@ -99,6 +99,10 @@ thiserror = "2.0.12"
 # Date/time utilities
 chrono = { version = "0.4.41", features = ["serde"] }
 
+# Terminal output (startup report)
+owo-colors = "4.2.1"
+comfy-table = "7.1.4"
+
 # Logging and tracing
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }

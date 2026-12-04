@@ -17,7 +17,6 @@ bb8 = "0.9"
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["compat"] }
 async-trait = { workspace = true }
-futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
@@ -26,6 +25,3 @@ base64 = { workspace = true }
 url = { workspace = true }
 percent-encoding = "2"
 tracing = { workspace = true }
-
-[dev-dependencies]
-pretty_assertions = { workspace = true }

@@ -13,11 +13,8 @@ axion-db = { workspace = true }
 sqlx = { workspace = true, features = ["sqlite"] }
 async-trait = { workspace = true }
 futures = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
-base64 = { workspace = true }
 regex = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
-pretty_assertions = { workspace = true }

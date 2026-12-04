@@ -19,7 +19,7 @@ sqlite = ["dep:axion-sqlite", "dep:sqlx", "sqlx/sqlite"]
 turso = ["dep:axion-turso", "dep:turso"]
 surrealql = ["dep:axion-surrealql", "dep:surrealdb"]
 surrealql-mem = ["surrealql", "axion-surrealql/mem", "surrealdb/kv-mem"]
-mssql = ["dep:axion-mssql", "dep:tiberius"]
+mssql = ["dep:axion-mssql"]
 compression = ["axion-server/compression"]
 metrics = ["axion-server/metrics"]
 settings = ["axion-server/settings"]
@@ -60,20 +60,17 @@ axion-mssql = { workspace = true, optional = true }
 
 async-trait = { workspace = true }
 axum = { workspace = true }
-tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tracing = { workspace = true }
 sqlx = { workspace = true, optional = true }
 turso = { workspace = true, optional = true }
 surrealdb = { workspace = true, optional = true }
-tiberius = { workspace = true, optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true }
+tracing = { workspace = true }
 anyhow = { workspace = true }
 dotenvy = { workspace = true }
 tower = { workspace = true }
 tracing-subscriber = { workspace = true }
-pretty_assertions = { workspace = true }
-tokio-test = { workspace = true }
 trybuild = { workspace = true }

@@ -13,7 +13,6 @@ axion-db = { workspace = true }
 sqlx = { workspace = true, features = ["postgres"] }
 async-trait = { workspace = true }
 futures = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
@@ -23,4 +22,3 @@ uuid = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 tokio = { workspace = true }
-pretty_assertions = { workspace = true }

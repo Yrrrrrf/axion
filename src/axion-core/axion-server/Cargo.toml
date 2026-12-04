@@ -24,7 +24,7 @@ settings = ["dep:serde", "dep:schemars"]
 
 [dependencies]
 arc-swap = "1"
-owo-colors = { version = "4.2.1", optional = true }
+owo-colors = { workspace = true, optional = true }
 schemars = { version = "1", optional = true }
 serde = { workspace = true, optional = true }
 axion-db = { workspace = true }

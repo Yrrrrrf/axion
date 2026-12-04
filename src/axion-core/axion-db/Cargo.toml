@@ -18,8 +18,8 @@ display = ["dep:owo-colors", "dep:comfy-table"]
 
 [dependencies]
 # Terminal display (optional, enabled by default)
-owo-colors = { version = "4.2.1", optional = true }
-comfy-table = { version = "7.1.4", optional = true }
+owo-colors = { workspace = true, optional = true }
+comfy-table = { workspace = true, optional = true }
 
 # Async utilities
 async-trait = { workspace = true }
@@ -44,4 +44,3 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tokio-test = { workspace = true }
-pretty_assertions = { workspace = true }
