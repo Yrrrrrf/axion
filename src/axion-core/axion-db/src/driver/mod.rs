@@ -142,6 +142,34 @@ pub fn complete_identity(
     Ok(())
 }
 
+/// The checks the SQL drivers make before running `op`: no field removal (named after
+/// `dialect`), a complete identity for updates and deletes, an operation the resource supports,
+/// and only known, writable fields (a primary key is not writable on update).
+pub fn check_write(resource: &Resource, op: &Operation, dialect: &str) -> Result<(), EngineError> {
+    if !op.unset.is_empty() {
+        return Err(EngineError::unsupported(format!(
+            "Field removal is unsupported in {dialect}"
+        )));
+    }
+    if matches!(op.kind.as_str(), "update" | "delete") {
+        complete_identity(resource, &op.identity)?;
+    }
+    if !resource.supported_operations.contains(&op.kind) {
+        return Err(EngineError::unsupported(
+            "Operation unsupported on resource",
+        ));
+    }
+    for (name, _) in &op.values {
+        let field = resource
+            .column(name)
+            .ok_or_else(|| EngineError::invalid("Unknown write field"))?;
+        if field.read_only || (op.kind == "update" && resource.primary_key_columns.contains(name)) {
+            return Err(EngineError::invalid("Field cannot be written"));
+        }
+    }
+    Ok(())
+}
+
 /// Pre-validated flat read plan for driver `execute_direct_raw` fast paths.
 ///
 /// Covers `kind == "read"`, no expansions, empty session/context overrides, single-segment

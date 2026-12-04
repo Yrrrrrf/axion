@@ -12,7 +12,7 @@ use crate::{
 };
 use axion_db::{
     contract::{Operation, Resource},
-    driver::complete_identity,
+    driver::{check_write, complete_identity},
     engine::{BackendResult, EngineError},
     sql::quote_ident,
 };
@@ -34,31 +34,8 @@ pub(crate) async fn execute_with_cache(
             .saturating_add(2),
         &[&op.query.filters],
     )?;
-    if !op.unset.is_empty() {
-        return Err(EngineError::unsupported(
-            "Field removal is unsupported in PostgreSQL",
-        ));
-    }
-    if matches!(op.kind.as_str(), "update" | "delete") {
-        complete_identity(resource, identity)?;
-    }
-    if !resource.supported_operations.contains(&op.kind) {
-        return Err(EngineError::unsupported(
-            "Operation unsupported on resource",
-        ));
-    }
+    check_write(resource, op, "PostgreSQL")?;
     let meta = resolve_meta(conn, resource, cache).await?;
-    for (name, _) in values {
-        let field = meta
-            .column_index
-            .get(name)
-            .and_then(|&idx| resource.columns.get(idx))
-            .or_else(|| resource.column(name))
-            .ok_or_else(|| EngineError::invalid("Unknown write field"))?;
-        if field.read_only || (op.kind == "update" && resource.primary_key_columns.contains(name)) {
-            return Err(EngineError::invalid("Field cannot be written"));
-        }
-    }
     let casts = &meta.casts;
     let quoted_table: &str = &meta.quoted_table;
     let (select_list, selected_needs_rust) =

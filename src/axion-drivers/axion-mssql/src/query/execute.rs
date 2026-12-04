@@ -14,7 +14,7 @@ use crate::{
 };
 use axion_db::{
     contract::{Operation, Resource},
-    driver::complete_identity,
+    driver::{check_write, complete_identity},
     engine::{BackendResult, EngineError},
 };
 use serde_json::Value;
@@ -33,27 +33,7 @@ pub(crate) async fn execute(
             .saturating_add(2),
         &[&op.query.filters],
     )?;
-    if !op.unset.is_empty() {
-        return Err(EngineError::unsupported(
-            "Field removal is unsupported in SQL Server",
-        ));
-    }
-    if matches!(op.kind.as_str(), "update" | "delete") {
-        complete_identity(resource, identity)?;
-    }
-    if !resource.supported_operations.contains(&op.kind) {
-        return Err(EngineError::unsupported(
-            "Operation unsupported on resource",
-        ));
-    }
-    for (name, _) in values {
-        let field = resource
-            .column(name)
-            .ok_or_else(|| EngineError::invalid("Unknown write field"))?;
-        if field.read_only || (op.kind == "update" && resource.primary_key_columns.contains(name)) {
-            return Err(EngineError::invalid("Field cannot be written"));
-        }
-    }
+    check_write(resource, op, "SQL Server")?;
 
     let tbl = qualified(&resource.schema, &resource.name);
     let alias = quote_ident(ROW);

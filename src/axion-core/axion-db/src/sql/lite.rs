@@ -116,10 +116,7 @@ pub fn check_bind_count(
     filters: &[&[Filter]],
     max: usize,
 ) -> Result<(), EngineError> {
-    if super::bind_count(initial, filters) > max {
-        return Err(EngineError::invalid("Too many query arguments"));
-    }
-    Ok(())
+    super::check_bind_count(initial, filters, max, "Too many query arguments")
 }
 
 /// Identity equalities, then filters, joined by AND after `prefix` (`" WHERE "`, `" AND "`).

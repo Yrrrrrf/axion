@@ -79,6 +79,20 @@ pub fn bind_count(base: usize, filter_sets: &[&[Filter]]) -> usize {
         .fold(base, usize::saturating_add)
 }
 
+/// Fail with `message` when a statement would bind more than `max` parameters
+/// (see [`bind_count`]).
+pub fn check_bind_count(
+    base: usize,
+    filter_sets: &[&[Filter]],
+    max: usize,
+    message: &str,
+) -> Result<(), EngineError> {
+    if bind_count(base, filter_sets) > max {
+        return Err(EngineError::invalid(message));
+    }
+    Ok(())
+}
+
 /// `left.a = right.b AND …` joining two resources on paired fields, each side qualified by
 /// `qualify(alias, column)` (ANSI [`qualified`], or a driver's own quoting).
 pub fn join_predicate(

@@ -13,13 +13,12 @@ use axion_db::{
 const MAX_MSSQL_PARAMS: usize = 2_099;
 
 pub(crate) fn check_bind_count(base: usize, filter_sets: &[&[Filter]]) -> Result<()> {
-    let count = axion_db::sql::bind_count(base, filter_sets);
-    if count > MAX_MSSQL_PARAMS {
-        return Err(EngineError::invalid(
-            "SQL Server parameter limit (2100) exceeded",
-        ));
-    }
-    Ok(())
+    axion_db::sql::check_bind_count(
+        base,
+        filter_sets,
+        MAX_MSSQL_PARAMS,
+        "SQL Server parameter limit (2100) exceeded",
+    )
 }
 
 /// Restrict a collection read to the rows after its keyset cursor.

@@ -147,9 +147,10 @@ pub(crate) fn seek(
 }
 
 pub(crate) fn check_bind_count(base: usize, filter_sets: &[&[Filter]]) -> Result<()> {
-    let count = axion_db::sql::bind_count(base, filter_sets);
-    if count > usize::from(u16::MAX) {
-        return Err(EngineError::invalid("PostgreSQL parameter limit exceeded"));
-    }
-    Ok(())
+    axion_db::sql::check_bind_count(
+        base,
+        filter_sets,
+        usize::from(u16::MAX),
+        "PostgreSQL parameter limit exceeded",
+    )
 }
