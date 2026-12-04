@@ -1,11 +1,13 @@
 //! Schema discovery from `INFO FOR DB` and `INFO FOR TABLE`.
 
 pub(crate) mod ddl;
+pub(crate) mod routines;
 pub(crate) mod types;
 
 use crate::{
     discover::{
         ddl::{parse_field_ddl, parse_index_ddl, parse_table_ddl},
+        routines::parse_function,
         types::{capabilities, format_record_native, id_logical_type, record_logical_type},
     },
     error::map_surreal_error,
@@ -256,16 +258,39 @@ pub(crate) async fn discover(
         }
     }
 
+    // Functions (`DEFINE FUNCTION fn::…`) become routines served under `/{db}/fn/{name}`.
+    let mut routines = Vec::new();
+    let mut diagnostics = Vec::new();
+    for (name, ddl) in extract_string_map(&db_info, "functions") {
+        match parse_function(&name, &ddl, source, &active_ns, &known_tables) {
+            Some(routine) => {
+                if !routine.supported {
+                    diagnostics.push(format!(
+                        "Function fn::{name} retained as metadata; invocation unsupported"
+                    ));
+                }
+                routines.push(routine);
+            }
+            None => diagnostics.push(format!(
+                "Function fn::{name} skipped: definition not understood"
+            )),
+        }
+    }
+    let mut capabilities = capabilities();
+    if !routines.is_empty() {
+        capabilities.operations.push("invoke".into());
+    }
+
     Ok(SchemaGraph {
         source: source.to_owned(),
         namespaces: graph_namespaces,
         resources,
         relationships,
-        routines: vec![],
+        routines,
         enums: vec![],
         triggers: vec![],
-        capabilities: capabilities(),
-        diagnostics: vec![],
+        capabilities,
+        diagnostics,
         contract_version: CONTRACT_VERSION.into(),
     })
 }

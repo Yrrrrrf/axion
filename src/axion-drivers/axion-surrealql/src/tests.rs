@@ -2,7 +2,7 @@
 
 use crate::adapter::SurrealAdapter;
 use axion_db::{
-    contract::{Filter, Operation, QuerySpec, ResourceId, Sort, Traverse},
+    contract::{Filter, Operation, QuerySpec, ResourceId, Routine, Sort, Traverse},
     engine::{BackendAdapter, Engine, EngineError},
 };
 use serde_json::{Value, json};
@@ -413,5 +413,91 @@ fn exec_raw_and_ping_work() {
             .await
             .expect("exec_raw with params");
         assert_eq!(greeting, json!("hello surreal 4"));
+    });
+}
+
+#[test]
+fn discovers_and_invokes_functions() {
+    run_surreal_test(async {
+        let adapter = SurrealAdapter::connect_mem("test_ns", "test_db")
+            .await
+            .expect("connect_mem");
+        adapter
+            .exec_raw(
+                r#"
+                DEFINE TABLE author SCHEMAFULL;
+                DEFINE FIELD name ON author TYPE string;
+                CREATE author:ana SET name = 'Ana';
+                DEFINE FUNCTION fn::greet($name: string, $times: option<int>, $suffix: option<string>) -> string {
+                    RETURN string::repeat('hi ' + $name, $times ?? 1) + ($suffix ?? '');
+                } COMMENT 'Say hi';
+                DEFINE FUNCTION fn::stats::authors() -> int { RETURN count(SELECT * FROM author) };
+                DEFINE FUNCTION fn::name_of($who: record<author>) -> string { RETURN $who.name };
+                DEFINE FUNCTION fn::touch() { RETURN NONE };
+                "#,
+                Value::Null,
+            )
+            .await
+            .expect("apply schema");
+        let engine = Engine::discover(Arc::new(adapter), vec![], "surreal")
+            .await
+            .expect("discover");
+        let graph = engine.graph();
+        assert!(graph.capabilities.operations.iter().any(|o| o == "invoke"));
+        let routine = |name: &str| {
+            graph
+                .routines
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("routine {name}"))
+                .clone()
+        };
+        let greet = routine("greet");
+        assert_eq!(greet.schema, "test_db");
+        assert_eq!(greet.description.as_deref(), Some("Say hi"));
+
+        let call = |r: Routine, args: Value| {
+            let engine = engine.clone();
+            async move { engine.invoke(&r, args).await }
+        };
+        assert_eq!(
+            call(greet.clone(), json!({"name": "bo"})).await.unwrap(),
+            json!("hi bo")
+        );
+        assert_eq!(
+            call(greet.clone(), json!({"name": "bo", "times": 2}))
+                .await
+                .unwrap(),
+            json!("hi bohi bo")
+        );
+        // A gap in the optional arguments is passed as NONE.
+        assert_eq!(
+            call(greet.clone(), json!({"name": "bo", "suffix": "!"}))
+                .await
+                .unwrap(),
+            json!("hi bo!")
+        );
+        assert!(matches!(
+            call(greet.clone(), json!({})).await,
+            Err(EngineError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(greet, json!({"name": "bo", "nope": 1})).await,
+            Err(EngineError::Invalid(_))
+        ));
+        assert_eq!(
+            call(routine("stats::authors"), json!({})).await.unwrap(),
+            json!(1)
+        );
+        assert_eq!(
+            call(routine("name_of"), json!({"who": "author:ana"}))
+                .await
+                .unwrap(),
+            json!("Ana")
+        );
+        assert_eq!(
+            call(routine("touch"), json!({})).await.unwrap(),
+            Value::Null
+        );
     });
 }

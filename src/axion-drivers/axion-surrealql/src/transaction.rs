@@ -7,14 +7,16 @@ use crate::{
         execute_operation,
         traverse::{execute_traverse, execute_traverse_batch},
     },
+    value::{json_to_surreal_for_type, surreal_value_to_json},
 };
 use async_trait::async_trait;
 use axion_db::{
-    contract::{Operation, Relationship, Resource, Traverse},
+    contract::{Operation, Relationship, Resource, Routine, Traverse},
     engine::{BackendResult, BackendTransaction, EngineError},
 };
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
+use surrealdb::types::{Object as SurrealObject, Value as SurrealValue};
 use surrealdb::{Surreal, engine::any::Any as SurrealAny, method::Transaction as SurrealTx};
 
 enum TxClient {
@@ -128,6 +130,24 @@ impl BackendTransaction for SurrealTransaction {
         .await
     }
 
+    async fn invoke(
+        &mut self,
+        routine: &Routine,
+        arguments: JsonValue,
+    ) -> Result<JsonValue, EngineError> {
+        if !routine.supported || routine.object_type != "function" {
+            return Err(EngineError::unsupported("Routine invocation unsupported"));
+        }
+        let (sql, bindings) = function_call(routine, &arguments)?;
+        let runner = match &self.tx {
+            Some(tx) => QueryRunner::Tx(tx),
+            None => QueryRunner::Client(self.client.as_client()),
+        };
+        let mut response = runner.query_checked(&sql, bindings).await?;
+        let value: SurrealValue = response.take(0).map_err(map_surreal_error)?;
+        Ok(surreal_value_to_json(value, Some(&routine.result_type)))
+    }
+
     async fn commit(self: Box<Self>) -> Result<(), EngineError> {
         if let Some(tx) = self.tx {
             tx.commit().await.map_err(map_surreal_error)?;
@@ -141,4 +161,48 @@ impl BackendTransaction for SurrealTransaction {
         }
         Ok(())
     }
+}
+
+/// `RETURN fn::name($a0, …);` with the arguments bound in parameter order. An omitted optional
+/// argument is passed as `NONE`, or left off when nothing after it is given.
+fn function_call(
+    routine: &Routine,
+    arguments: &JsonValue,
+) -> Result<(String, SurrealObject), EngineError> {
+    let args = arguments
+        .as_object()
+        .ok_or_else(|| EngineError::invalid("Routine arguments must be an object"))?;
+    let given = routine
+        .parameters
+        .iter()
+        .rposition(|p| args.get(&p.name).is_some_and(|v| !v.is_null()))
+        .map_or(0, |last| last + 1);
+    let mut bindings = SurrealObject::new();
+    let mut call = Vec::with_capacity(given);
+    for (i, parameter) in routine.parameters[..given].iter().enumerate() {
+        match args.get(&parameter.name).filter(|v| !v.is_null()) {
+            Some(value) => {
+                let name = format!("axion_arg_{i}");
+                bindings.insert(
+                    name.clone(),
+                    json_to_surreal_for_type(value, &parameter.logical_type, None)?,
+                );
+                call.push(format!("${name}"));
+            }
+            // Null and absent both mean NONE: an optional SurrealDB parameter rejects NULL.
+            None if parameter.has_default || parameter.logical_type.nullable => {
+                call.push("NONE".into());
+            }
+            None => {
+                return Err(EngineError::invalid(format!(
+                    "Missing argument: {}",
+                    parameter.name
+                )));
+            }
+        }
+    }
+    Ok((
+        format!("RETURN fn::{}({});", routine.name, call.join(", ")),
+        bindings,
+    ))
 }

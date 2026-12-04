@@ -35,7 +35,7 @@ fn is_record_logical_type(ty: &LogicalType) -> bool {
         .is_some_and(|n| n.to_ascii_lowercase().starts_with("record"))
 }
 
-fn json_to_surreal_for_type(
+pub(crate) fn json_to_surreal_for_type(
     value: &JsonValue,
     ty: &LogicalType,
     default_table: Option<&str>,
