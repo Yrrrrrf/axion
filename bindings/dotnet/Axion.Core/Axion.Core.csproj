@@ -6,4 +6,8 @@
     <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks" Version="10.0.0" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.0" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Flows to every app that installs a driver package. -->
+    <None Include="buildTransitive/Axion.Core.targets" Pack="true" PackagePath="buildTransitive/" />
+  </ItemGroup>
 </Project>

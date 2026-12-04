@@ -1,0 +1,25 @@
+<Project>
+  <!--
+    NuGet extracts the driver servers (axion-*) without execute permission for group and
+    others. An app image that copies the publish folder as root and runs as a non-root user
+    (USER app) then cannot start them, and the helper cannot fix the mode of a file it does not
+    own. Mark them executable for everyone in the build and publish output.
+  -->
+  <Target Name="AxionMakeServersExecutable" AfterTargets="CopyFilesToOutputDirectory"
+          Condition="'$(OS)' != 'Windows_NT'">
+    <ItemGroup>
+      <_AxionServer Include="$(OutDir)axion-*;$(OutDir)runtimes/*/native/axion-*" />
+    </ItemGroup>
+    <Exec Command="chmod a+rx @(_AxionServer->'&quot;%(FullPath)&quot;', ' ')"
+          Condition="'@(_AxionServer)' != ''" />
+  </Target>
+
+  <Target Name="AxionMakePublishedServersExecutable" AfterTargets="Publish"
+          Condition="'$(OS)' != 'Windows_NT'">
+    <ItemGroup>
+      <_AxionPublishedServer Include="$(PublishDir)axion-*;$(PublishDir)runtimes/*/native/axion-*" />
+    </ItemGroup>
+    <Exec Command="chmod a+rx @(_AxionPublishedServer->'&quot;%(FullPath)&quot;', ' ')"
+          Condition="'@(_AxionPublishedServer)' != ''" />
+  </Target>
+</Project>

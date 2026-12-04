@@ -5,7 +5,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
+use tempfile::Builder;
 
 /// Outcome of a `--check` comparison against an existing file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,10 +80,18 @@ pub fn write_artifact(out: Option<&Path>, bytes: &[u8]) -> Result<(), OutputErro
         source,
     })?;
 
-    let mut temp = NamedTempFile::new_in(parent).map_err(|source| OutputError::TempFile {
-        dir: parent.to_path_buf(),
-        source,
-    })?;
+    // A temporary file is private (0o600) and `persist` keeps its mode, so give it the mode the
+    // destination should have: the existing file's, or a new file's default (0o666 less umask).
+    let mut builder = Builder::new();
+    if let Some(permissions) = destination_permissions(path) {
+        builder.permissions(permissions);
+    }
+    let mut temp = builder
+        .tempfile_in(parent)
+        .map_err(|source| OutputError::TempFile {
+            dir: parent.to_path_buf(),
+            source,
+        })?;
     temp.write_all(bytes)
         .map_err(|source| OutputError::TempFile {
             dir: parent.to_path_buf(),
@@ -102,6 +110,21 @@ pub fn write_artifact(out: Option<&Path>, bytes: &[u8]) -> Result<(), OutputErro
     })?;
 
     Ok(())
+}
+
+fn destination_permissions(path: &Path) -> Option<fs::Permissions> {
+    if let Ok(metadata) = fs::metadata(path) {
+        return Some(metadata.permissions());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::Permissions::from_mode(0o666))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// Compare `expected` bytes against an existing destination path without modifying anything.
@@ -125,5 +148,26 @@ pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn written_files_get_the_mode_of_any_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.txt");
+        fs::write(&plain, b"x").unwrap();
+        let written = dir.path().join("generated.cs");
+        write_artifact(Some(&written), b"x").unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&written), mode(&plain));
+
+        fs::set_permissions(&written, fs::Permissions::from_mode(0o644)).unwrap();
+        write_artifact(Some(&written), b"changed").unwrap();
+        assert_eq!(mode(&written) & 0o644, 0o644 & mode(&plain));
     }
 }
