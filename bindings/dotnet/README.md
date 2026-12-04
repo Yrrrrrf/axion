@@ -37,8 +37,24 @@ builder.Services.AddAxion(cancellationToken =>
         cancellationToken: cancellationToken));
 ```
 
-The server starts with the host and stops with it. `AxionHost` is registered for injection
+The server runs with the host and stops with it. `AxionHost` is registered for injection
 (`axion.HttpClient` is already pointed at the server), and an `axion` health check is added.
+
+It starts in the background, so the app listens (and answers its liveness probe) while the
+database is still unreachable:
+
+- the `axion` check is Unhealthy, with the reason, until the server runs;
+- `axion.HttpClient` answers `503 Service Unavailable` meanwhile, so generated clients throw
+  `AxionException` with `Status == 503` (map it to 503 in your error handling);
+- a failed start is retried, waiting 1s, 2s, 4s... up to 30s, and a server that exits is restarted;
+- `await axion.WaitUntilReadyAsync()` waits for the first start, and `axion.Status` says what
+  the host is doing.
+
+To make host startup wait for the server and fail when it cannot start, as before 0.0.6:
+
+```csharp
+builder.Services.AddAxion(connect, options => options.StartInBackground = false);
+```
 
 ## Typed client
 
