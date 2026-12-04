@@ -583,11 +583,16 @@ pub(super) async fn read_body(
 }
 
 fn explicit_null(name: &str, body: Value) -> ApiError {
+    body_value_error(&format!("{name} cannot be null"), body)
+}
+
+/// A `value_error` about the whole request body: "Value error, {message}".
+fn body_value_error(message: &str, input: Value) -> ApiError {
     ApiError::validation(vec![issue(
         "value_error",
         vec![json!("body")],
-        &format!("Value error, {name} cannot be null"),
-        body,
+        &format!("Value error, {message}"),
+        input,
         Some(json!({"error":{}})),
     )])
 }
@@ -614,24 +619,15 @@ pub(super) fn record_fields(
     // Built only if a field is missing, so valid requests never pay for it.
     let echoed = OnceCell::new();
     for column in &resource.columns {
-        let identity = resource
-            .identity_spec
-            .components
-            .iter()
-            .any(|k| k.name == column.name);
-        let rule = column.field_behavior();
         if !(if purpose == "create" {
-            rule.create_allowed
+            column.create_allowed()
         } else {
-            rule.update_allowed && !identity
+            column.update_allowed() && !resource.is_identity(&column.name)
         }) {
             continue;
         }
         allowed.insert(&column.name);
-        let required = purpose == "create"
-            && rule.required_on_create.unwrap_or(
-                !column.generated && column.default_value.is_none() && !column.is_nullable,
-            );
+        let required = purpose == "create" && column.required_on_create();
         let path = vec![json!("body"), json!(column.name)];
         match values.get(&column.name) {
             None if required => {
@@ -645,7 +641,8 @@ pub(super) fn record_fields(
                 if normalize_value(
                     &ty,
                     value.clone(),
-                    identity && resource.identity_spec.strategy == "native",
+                    resource.identity_spec.strategy == "native"
+                        && resource.is_identity(&column.name),
                 )
                 .is_err()
                 {
@@ -805,13 +802,7 @@ pub(super) fn structured_query(mut value: Value, max_limit: u64) -> Result<Query
         || value["limit"].as_u64().is_some_and(|n| n > max_limit)
         || value["offset"].as_i64().is_some_and(|n| n < 0)
     {
-        return Err(ApiError::validation(vec![issue(
-            "value_error",
-            vec![json!("body")],
-            "Value error, Invalid pagination",
-            original,
-            Some(json!({"error":{}})),
-        )]));
+        return Err(body_value_error("Invalid pagination", original));
     }
     let mut errors = Vec::new();
     for (name, fields) in [
@@ -838,15 +829,7 @@ pub(super) fn structured_query(mut value: Value, max_limit: u64) -> Result<Query
     if !errors.is_empty() {
         return Err(ApiError::validation(errors));
     }
-    serde_json::from_value(value).map_err(|_| {
-        ApiError::validation(vec![issue(
-            "value_error",
-            vec![json!("body")],
-            "Value error, Invalid query",
-            original,
-            Some(json!({"error":{}})),
-        )])
-    })
+    serde_json::from_value(value).map_err(|_| body_value_error("Invalid query", original))
 }
 
 #[cfg(test)]

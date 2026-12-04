@@ -79,6 +79,26 @@ pub fn generate_from_json(graph_json: &str, target: Target) -> Result<String, Co
     generate(&graph, target)
 }
 
+fn invalid(message: impl Into<String>) -> CodegenError {
+    CodegenError::InvalidSnapshot {
+        message: message.into(),
+    }
+}
+
+/// The snapshot field `name`, which must be present and of the kind `is_kind` checks.
+fn require<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    name: &str,
+    kind: &str,
+    is_kind: fn(&Value) -> bool,
+) -> Result<&'a Value, CodegenError> {
+    match obj.get(name) {
+        Some(value) if is_kind(value) => Ok(value),
+        Some(_) => Err(invalid(format!("field `{name}` must be {kind}"))),
+        None => Err(invalid(format!("missing required field `{name}`"))),
+    }
+}
+
 /// Parse, preflight, and validate a serialized Axion schema snapshot without running an emitter.
 pub fn parse_snapshot_json(graph_json: &str) -> Result<SchemaGraph, CodegenError> {
     let root: Value =
@@ -94,76 +114,25 @@ pub fn parse_snapshot_json(graph_json: &str) -> Result<SchemaGraph, CodegenError
             message: "top-level snapshot value must be a JSON object".into(),
         })?;
 
-    // Explicit `contract_version` string is mandatory; do not let Serde default it.
-    let version = match obj.get("contract_version") {
-        Some(Value::String(s)) => s.as_str(),
-        Some(_) => {
-            return Err(CodegenError::InvalidSnapshot {
-                message: "field `contract_version` must be a string".into(),
-            });
-        }
-        None => {
-            return Err(CodegenError::InvalidSnapshot {
-                message: "missing required field `contract_version`".into(),
-            });
-        }
-    };
+    // Required envelope fields are checked here so Serde defaults cannot mask omissions; an
+    // explicit `contract_version` string is mandatory.
+    let version = require(obj, "contract_version", "a string", Value::is_string)?
+        .as_str()
+        .unwrap_or_default();
     if version != CONTRACT_VERSION {
         return Err(CodegenError::UnsupportedContractVersion {
             found: version.to_owned(),
             expected: CONTRACT_VERSION,
         });
     }
-
-    // Preflight required top-level envelope fields so Serde defaults cannot mask omissions.
-    match obj.get("source") {
-        Some(Value::String(s)) if !s.is_empty() => {}
-        Some(Value::String(_)) => {
-            return Err(CodegenError::InvalidSnapshot {
-                message: "field `source` must be a non-empty string".into(),
-            });
-        }
-        Some(_) => {
-            return Err(CodegenError::InvalidSnapshot {
-                message: "field `source` must be a string".into(),
-            });
-        }
-        None => {
-            return Err(CodegenError::InvalidSnapshot {
-                message: "missing required field `source`".into(),
-            });
-        }
+    let source = require(obj, "source", "a string", Value::is_string)?;
+    if source.as_str().is_some_and(str::is_empty) {
+        return Err(invalid("field `source` must be a non-empty string"));
     }
-
     for array_field in ["namespaces", "resources", "relationships", "routines"] {
-        match obj.get(array_field) {
-            Some(Value::Array(_)) => {}
-            Some(_) => {
-                return Err(CodegenError::InvalidSnapshot {
-                    message: format!("field `{array_field}` must be an array"),
-                });
-            }
-            None => {
-                return Err(CodegenError::InvalidSnapshot {
-                    message: format!("missing required field `{array_field}`"),
-                });
-            }
-        }
+        require(obj, array_field, "an array", Value::is_array)?;
     }
-
-    match obj.get("capabilities") {
-        Some(Value::Object(_)) => {}
-        Some(_) => {
-            return Err(CodegenError::InvalidSnapshot {
-                message: "field `capabilities` must be an object".into(),
-            });
-        }
-        None => {
-            return Err(CodegenError::InvalidSnapshot {
-                message: "missing required field `capabilities`".into(),
-            });
-        }
-    }
+    require(obj, "capabilities", "an object", Value::is_object)?;
 
     let supplied_revision = match obj.get("revision") {
         None => None,

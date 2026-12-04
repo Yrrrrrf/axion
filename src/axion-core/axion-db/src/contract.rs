@@ -292,7 +292,38 @@ impl Column {
         behavior.update_allowed &= !behavior.immutable;
         behavior
     }
+    // The rules below read `behavior` by reference: they agree with `field_behavior()` without
+    // building a copy, so per-row validation can use them.
+    /// Whether a create may set this column.
+    pub fn create_allowed(&self) -> bool {
+        self.behavior
+            .as_ref()
+            .map_or(!self.read_only, |b| b.create_allowed)
+    }
+    /// Whether an update may set this column (identity aside: see [`Resource::is_identity`]).
+    pub fn update_allowed(&self) -> bool {
+        self.behavior
+            .as_ref()
+            .map_or(!self.read_only && !self.is_pk, |b| {
+                b.update_allowed && !b.immutable
+            })
+    }
+    /// Whether a create must give this column: as declared, else when the database can fill
+    /// nothing in (not generated, no default, not nullable).
+    pub fn required_on_create(&self) -> bool {
+        self.behavior
+            .as_ref()
+            .and_then(|b| b.required_on_create)
+            .unwrap_or(!self.generated && self.default_value.is_none() && !self.is_nullable)
+    }
 }
+
+/// Identity types that can be written into a URL path. The server mounts `/{id}` routes only
+/// for these, and the generated clients must agree; the rest go through `$lookup` and `$record`.
+pub const URL_KEY_KINDS: &[&str] = &[
+    "string", "integer", "number", "decimal", "boolean", "uuid", "date", "datetime", "time",
+    "duration", "enum",
+];
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IdentityComponent {
@@ -318,6 +349,15 @@ impl Default for IdentitySpec {
     }
 }
 impl IdentitySpec {
+    /// Whether every component can be written into a URL ([`URL_KEY_KINDS`]); false when
+    /// there is no identity.
+    pub fn url_addressable(&self) -> bool {
+        !self.components.is_empty()
+            && self
+                .components
+                .iter()
+                .all(|c| URL_KEY_KINDS.contains(&c.r#type.kind.as_str()))
+    }
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.components.iter().map(|c| c.name.as_str())
     }
@@ -392,6 +432,13 @@ impl Resource {
                 self.kind.clone()
             },
         }
+    }
+    /// Whether `column` is one of the identity components.
+    pub fn is_identity(&self, column: &str) -> bool {
+        self.identity_spec
+            .components
+            .iter()
+            .any(|c| c.name == column)
     }
     pub fn column(&self, field: &str) -> Option<&Column> {
         self.columns.iter().find(|column| column.name == field)
@@ -747,6 +794,18 @@ impl SchemaGraph {
                     &r.kind
                 }) == id.kind
         })
+    }
+    /// Whether both the resource and the backend allow `operation`.
+    pub fn supports(&self, resource: &Resource, operation: &str) -> bool {
+        resource.supported_operations.iter().any(|o| o == operation)
+            && self.capabilities.operations.iter().any(|o| o == operation)
+    }
+    /// Whether listing `resource` offers keyset pagination (`cursor`): the backend can page by
+    /// key, the resource has an identity, and no column is itself called `cursor`.
+    pub fn keyset_pageable(&self, resource: &Resource) -> bool {
+        !self.capabilities.keyset_types.is_empty()
+            && !resource.identity_spec.components.is_empty()
+            && resource.column("cursor").is_none()
     }
     pub fn relationship(&self, id: &str) -> Option<&Relationship> {
         self.relationships.iter().find(|r| r.id == id)

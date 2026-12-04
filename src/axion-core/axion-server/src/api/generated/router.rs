@@ -214,28 +214,8 @@ fn path_shape(path: &str) -> String {
     out
 }
 
-fn has(resource: &Resource, op: &str) -> bool {
-    resource.supported_operations.iter().any(|item| item == op)
-}
-
 pub(crate) fn scalar_key(resource: &Resource) -> bool {
-    !resource.identity_spec.components.is_empty()
-        && resource.identity_spec.components.iter().all(|c| {
-            matches!(
-                c.r#type.kind.as_str(),
-                "string"
-                    | "integer"
-                    | "number"
-                    | "decimal"
-                    | "boolean"
-                    | "uuid"
-                    | "date"
-                    | "datetime"
-                    | "time"
-                    | "duration"
-                    | "enum"
-            )
-        })
+    resource.identity_spec.url_addressable()
 }
 
 pub(crate) fn key_path_name(resource: &Resource) -> &str {
@@ -313,7 +293,7 @@ pub(super) fn compile_routes(
         for r in graph
             .resources
             .iter()
-            .filter(|r| r.is_view == views && has(r, "read"))
+            .filter(|r| r.is_view == views && graph.supports(r, "read"))
         {
             if !safe_name(&r.name) {
                 return Err(EngineError::Invalid(
@@ -329,14 +309,14 @@ pub(super) fn compile_routes(
                 }
                 if !r.identity_spec.components.is_empty() {
                     add(Method::POST, format!("{base}/$lookup"), Lookup(id.clone()));
-                    if has(r, "update") {
+                    if graph.supports(r, "update") {
                         add(
                             Method::PATCH,
                             format!("{base}/$record"),
                             MutateRef(id.clone()),
                         );
                     }
-                    if has(r, "delete") {
+                    if graph.supports(r, "delete") {
                         add(
                             Method::DELETE,
                             format!("{base}/$record"),
@@ -345,7 +325,7 @@ pub(super) fn compile_routes(
                     }
                 }
             }
-            if has(r, "create") {
+            if graph.supports(r, "create") {
                 add(Method::POST, base.clone(), Create(id.clone()));
             }
             if scalar_key(r) {
@@ -356,11 +336,11 @@ pub(super) fn compile_routes(
                 } else {
                     base
                 };
-                if has(r, "update") {
+                if graph.supports(r, "update") {
                     add(Method::PUT, path.clone(), Update(id.clone()));
                     add(Method::PATCH, path.clone(), Update(id.clone()));
                 }
-                if has(r, "delete") {
+                if graph.supports(r, "delete") {
                     add(Method::DELETE, path, Delete(id));
                 }
             }

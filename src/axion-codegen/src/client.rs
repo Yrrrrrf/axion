@@ -1,16 +1,10 @@
 //! `createAxionClient` emitter: binds the generated types to the routes `axion-server` mounts.
 
-use crate::typescript::{EmittedResource, EmittedRoutine, supports_op, ts_string_literal as quote};
+use crate::typescript::{EmittedResource, EmittedRoutine, ts_string_literal as quote};
 use axion_db::contract::{ResourceId, SchemaGraph};
 use std::{collections::BTreeMap, fmt::Write};
 
 const RUNTIME: &str = include_str!("client_runtime.ts");
-
-/// Identity types the server accepts in a URL; others are only reachable through `$lookup` and `$record`.
-const URL_KEY_KINDS: &[&str] = &[
-    "string", "integer", "number", "decimal", "boolean", "uuid", "date", "datetime", "time",
-    "duration", "enum",
-];
 
 /// Percent-encode one path segment the way `encodeURIComponent` does.
 pub(crate) fn segment(raw: &str) -> String {
@@ -39,10 +33,7 @@ fn resource_members(graph: &SchemaGraph, entry: &EmittedResource) -> Vec<String>
     let path = quote(&format!("/{}/{}", segment(namespace), segment(name)));
     let row = &entry.row;
     let mut members = vec![format!("...axionList<{row}>(http, {path})")];
-    if !graph.capabilities.keyset_types.is_empty()
-        && !resource.identity_spec.components.is_empty()
-        && resource.column("cursor").is_none()
-    {
+    if graph.keyset_pageable(resource) {
         members.push(format!("...axionPaged<{row}>(http, {path})"));
     }
     if graph.capabilities.projection || graph.capabilities.expansion {
@@ -52,10 +43,7 @@ fn resource_members(graph: &SchemaGraph, entry: &EmittedResource) -> Vec<String>
         members.push(format!("...axionCreate<{create}, {row}>(http, {path})"));
     }
     let keys = &resource.identity_spec.components;
-    let url_keys = !keys.is_empty()
-        && keys
-            .iter()
-            .all(|k| URL_KEY_KINDS.contains(&k.r#type.kind.as_str()));
+    let url_keys = resource.identity_spec.url_addressable();
     let Some(identity) = entry.identity.as_ref().filter(|_| url_keys) else {
         return members;
     };
@@ -72,7 +60,7 @@ fn resource_members(graph: &SchemaGraph, entry: &EmittedResource) -> Vec<String>
             "...axionUpdate<{identity}, {update}, {row}>(http, {locate})"
         ));
     }
-    if supports_op(graph, resource, "delete") {
+    if graph.supports(resource, "delete") {
         members.push(format!("...axionDelete<{identity}>(http, {locate})"));
     }
     members

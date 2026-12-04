@@ -1,6 +1,7 @@
 //! C# option types generated from the JSON Schema of the server settings.
 
-use crate::CodegenError;
+use crate::{CodegenError, csharp};
+use axion_db::naming::pascal_segment as pascal;
 use serde_json::Value;
 use std::fmt::Write;
 
@@ -10,30 +11,12 @@ fn invalid(message: impl Into<String>) -> CodegenError {
     }
 }
 
-/// `max_body_bytes` -> `MaxBodyBytes`.
-fn pascal(raw: &str) -> String {
-    raw.split('_')
-        .map(|word| {
-            let mut chars = word.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first.to_ascii_uppercase().to_string() + chars.as_str()
-            })
-        })
-        .collect()
-}
-
 fn summary(out: &mut String, property: &Value, indent: &str) {
-    if let Some(text) = property.get("description").and_then(Value::as_str) {
-        let text = text
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        let _ = writeln!(out, "{indent}/// <summary>");
-        for line in text.lines() {
-            let _ = writeln!(out, "{indent}/// {line}");
-        }
-        let _ = writeln!(out, "{indent}/// </summary>");
-    }
+    csharp::summary(
+        out,
+        property.get("description").and_then(Value::as_str),
+        indent,
+    );
 }
 
 /// The single non-null JSON type of a property, following one `$ref`.

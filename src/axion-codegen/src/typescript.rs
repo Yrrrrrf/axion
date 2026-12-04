@@ -65,7 +65,7 @@ pub(crate) fn emit(graph: &SchemaGraph, client: bool) -> Result<String, CodegenE
     let mut resources: Vec<(ResourceId, &Resource)> = graph
         .resources
         .iter()
-        .filter(|r| supports_op(graph, r, "read"))
+        .filter(|r| graph.supports(r, "read"))
         .map(|r| (r.resource_id(&graph.source), r))
         .collect();
     resources.sort_by(|(a, _), (b, _)| {
@@ -79,9 +79,9 @@ pub(crate) fn emit(graph: &SchemaGraph, client: bool) -> Result<String, CodegenE
 
     let mut emitted_resources = Vec::with_capacity(resources.len());
     for (id, resource) in resources {
-        let has_create = supports_op(graph, resource, "create");
+        let has_create = graph.supports(resource, "create");
         let has_identity = !resource.identity_spec.components.is_empty();
-        let has_update = supports_op(graph, resource, "update") && has_identity;
+        let has_update = graph.supports(resource, "update") && has_identity;
 
         let Some(declared) = names.resource(&id) else {
             continue;
@@ -220,24 +220,11 @@ pub(crate) fn emit(graph: &SchemaGraph, client: bool) -> Result<String, CodegenE
     Ok(out)
 }
 
-pub(crate) fn supports_op(graph: &SchemaGraph, resource: &Resource, op: &str) -> bool {
-    graph.capabilities.operations.iter().any(|o| o == op)
-        && resource.supported_operations.iter().any(|o| o == op)
-}
-
-pub(crate) fn is_identity_column(resource: &Resource, col: &Column) -> bool {
-    resource
-        .identity_spec
-        .components
-        .iter()
-        .any(|part| part.name == col.name)
-}
-
 pub(crate) fn effective_column_type<'a>(
     resource: &Resource,
     col: &'a Column,
 ) -> Cow<'a, LogicalType> {
-    let strict = is_identity_column(resource, col) && resource.identity_spec.strategy == "native";
+    let strict = resource.is_identity(&col.name) && resource.identity_spec.strategy == "native";
     if strict {
         Cow::Borrowed(&col.logical_type)
     } else {
@@ -288,12 +275,8 @@ fn write_resource_create(
     let _ = writeln!(out, "export interface {name} {{");
     for col in writable {
         write_doc_comment(out, col.comment.as_deref(), "  ");
-        let behavior = col.field_behavior();
-        let required = behavior
-            .required_on_create
-            .unwrap_or(!col.generated && col.default_value.is_none() && !col.is_nullable);
-        let strict =
-            is_identity_column(resource, col) && resource.identity_spec.strategy == "native";
+        let required = col.required_on_create();
+        let strict = resource.is_identity(&col.name) && resource.identity_spec.strategy == "native";
         let ty = effective_column_type(resource, col);
         let rendered = render_type(&ty, RenderMode::Input { strict }, col.is_nullable, helpers);
         let opt = if required { "" } else { "?" };
@@ -312,7 +295,7 @@ fn write_resource_update(
     let writable: Vec<&Column> = resource
         .columns
         .iter()
-        .filter(|col| col.field_behavior().update_allowed && !is_identity_column(resource, col))
+        .filter(|col| col.update_allowed() && !resource.is_identity(&col.name))
         .collect();
     if writable.is_empty() {
         let _ = writeln!(out, "export type {name} = Record<string, never>;");

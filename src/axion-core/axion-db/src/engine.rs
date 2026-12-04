@@ -778,13 +778,7 @@ impl Engine {
         finish(tx, result).await
     }
     fn supports(&self, resource: &Resource, operation: &str) -> bool {
-        resource.supported_operations.iter().any(|v| v == operation)
-            && self
-                .graph
-                .capabilities
-                .operations
-                .iter()
-                .any(|v| v == operation)
+        self.graph.supports(resource, operation)
     }
     fn resource(&self, id: &ResourceId) -> Result<&Resource, EngineError> {
         self.resource_index

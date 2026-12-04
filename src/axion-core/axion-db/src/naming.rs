@@ -80,7 +80,7 @@ impl TypeNames {
         let mut resources: Vec<(ResourceId, &Resource)> = graph
             .resources
             .iter()
-            .filter(|r| supports(graph, r, "read"))
+            .filter(|r| graph.supports(r, "read"))
             .map(|r| (r.resource_id(&graph.source), r))
             .collect();
         resources.sort_by_key(|(id, _)| id.key());
@@ -189,11 +189,6 @@ impl TypeNames {
     pub fn routines(&self) -> &[RoutineNames] {
         &self.routines
     }
-}
-
-fn supports(graph: &SchemaGraph, resource: &Resource, op: &str) -> bool {
-    graph.capabilities.operations.iter().any(|o| o == op)
-        && resource.supported_operations.iter().any(|o| o == op)
 }
 
 #[derive(Default)]

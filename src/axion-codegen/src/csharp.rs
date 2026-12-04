@@ -9,9 +9,7 @@
 use crate::{
     CodegenError,
     client::segment,
-    typescript::{
-        effective_column_type, is_identity_column, supports_op, ts_string_literal as quote,
-    },
+    typescript::{effective_column_type, ts_string_literal as quote},
 };
 use axion_db::{
     contract::{Column, LogicalType, Resource, ResourceId, SchemaGraph},
@@ -117,12 +115,6 @@ const KEYWORDS: &[&str] = &[
     "while",
 ];
 
-/// Identity types that can be written into a URL.
-const URL_KEY_KINDS: &[&str] = &[
-    "string", "integer", "number", "boolean", "uuid", "date", "datetime", "time", "duration",
-    "decimal", "enum",
-];
-
 /// C# type of a value, and whether it is a reference type.
 fn type_name(ty: &LogicalType, sql: Option<&str>, write: bool) -> (&'static str, bool) {
     match csharp_type_of(ty, sql) {
@@ -173,7 +165,8 @@ fn parameter(name: &str, used: &mut HashSet<String>) -> String {
     }
 }
 
-fn summary(out: &mut String, comment: Option<&str>, indent: &str) {
+/// An XML `<summary>` doc comment, escaped; nothing for a missing or blank comment.
+pub(crate) fn summary(out: &mut String, comment: Option<&str>, indent: &str) {
     let Some(text) = comment.map(str::trim).filter(|t| !t.is_empty()) else {
         return;
     };
@@ -227,11 +220,7 @@ fn write_input(
     for column in columns {
         let ty = effective_column_type(resource, column);
         let (name, _) = type_name(&ty, Some(&column.sql_type), true);
-        let behavior = column.field_behavior();
-        let needed = create
-            && behavior.required_on_create.unwrap_or(
-                !column.generated && column.default_value.is_none() && !column.is_nullable,
-            );
+        let needed = create && column.required_on_create();
         let required = if needed { "required " } else { "" };
         let mark = if column.is_nullable { "?" } else { "" };
         summary(out, column.comment.as_deref(), "    ");
@@ -265,7 +254,7 @@ pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
     let mut resources: Vec<(ResourceId, &Resource)> = graph
         .resources
         .iter()
-        .filter(|r| supports_op(graph, r, "read"))
+        .filter(|r| graph.supports(r, "read"))
         .map(|r| (r.resource_id(&graph.source), r))
         .collect();
     resources.sort_by_key(|(a, _)| a.key());
@@ -279,8 +268,10 @@ pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
         let row = declared.row.clone();
         let class = declared.client.clone();
         let keys = &resource.identity_spec.components;
-        let create = supports_op(graph, resource, "create").then(|| declared.create.clone());
-        let update = (supports_op(graph, resource, "update") && !keys.is_empty())
+        let create = graph
+            .supports(resource, "create")
+            .then(|| declared.create.clone());
+        let update = (graph.supports(resource, "update") && !keys.is_empty())
             .then(|| declared.update.clone());
 
         write_row(&mut body, &row, resource);
@@ -296,7 +287,7 @@ pub(crate) fn emit(graph: &SchemaGraph) -> Result<String, CodegenError> {
             let columns: Vec<&Column> = resource
                 .columns
                 .iter()
-                .filter(|c| c.field_behavior().update_allowed && !is_identity_column(resource, c))
+                .filter(|c| c.update_allowed() && !resource.is_identity(&c.name))
                 .collect();
             write_input(&mut body, name, resource, &columns, false);
         }
@@ -387,10 +378,7 @@ fn write_resource(
         out,
         "    public Task<List<{row}>> ListAsync(AxionList? options = null, CancellationToken cancellationToken = default) =>\n        AxionHttp.GetAsync(http, AxionHttp.ListPath(Path, options), {many}, cancellationToken);\n"
     );
-    if !graph.capabilities.keyset_types.is_empty()
-        && !resource.identity_spec.components.is_empty()
-        && resource.column("cursor").is_none()
-    {
+    if graph.keyset_pageable(resource) {
         let _ = writeln!(
             out,
             "    /// <summary>Keyset pagination: pass the previous page's NextCursor.</summary>\n    public Task<AxionPage<{row}>> PageAsync(string? cursor = null, AxionList? options = null, CancellationToken cancellationToken = default) =>\n        AxionHttp.PageAsync(http, AxionHttp.ListPath(Path, options, cursor ?? \"\"), {many}, cancellationToken);\n"
@@ -409,11 +397,7 @@ fn write_resource(
         );
     }
     let keys = &resource.identity_spec.components;
-    let addressable = !keys.is_empty()
-        && keys
-            .iter()
-            .all(|k| URL_KEY_KINDS.contains(&k.r#type.kind.as_str()));
-    if addressable {
+    if resource.identity_spec.url_addressable() {
         let mut used = HashSet::new();
         let named: Vec<(String, &str, &'static str)> = keys
             .iter()
@@ -449,7 +433,7 @@ fn write_resource(
                 "    public Task<{row}> UpdateAsync({signature}, {update} values, CancellationToken cancellationToken = default) =>\n        AxionHttp.WriteAsync(http, HttpMethod.Patch, {locate}, values, {one}, cancellationToken);\n"
             );
         }
-        if supports_op(graph, resource, "delete") {
+        if graph.supports(resource, "delete") {
             let _ = writeln!(
                 out,
                 "    public Task DeleteAsync({signature}, CancellationToken cancellationToken = default) =>\n        AxionHttp.DeleteAsync(http, {locate}, cancellationToken);\n"

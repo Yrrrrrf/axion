@@ -76,21 +76,13 @@ fn record(resource: &Resource, purpose: &str) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::new();
     for c in &resource.columns {
-        let b = c.field_behavior();
-        let identity = resource
-            .identity_spec
-            .components
-            .iter()
-            .any(|k| k.name == c.name);
-        if purpose == "create" && !b.create_allowed
-            || purpose == "update" && (!b.update_allowed || identity)
+        if purpose == "create" && !c.create_allowed()
+            || purpose == "update" && (!c.update_allowed() || resource.is_identity(&c.name))
         {
             continue;
         }
-        if purpose == "read" && b.required_on_read
-            || purpose == "create"
-                && b.required_on_create
-                    .unwrap_or(!c.generated && c.default_value.is_none() && !c.is_nullable)
+        if purpose == "read" && c.behavior.as_ref().is_none_or(|b| b.required_on_read)
+            || purpose == "create" && c.required_on_create()
         {
             required.push(&c.name);
         }
@@ -148,10 +140,7 @@ fn list_params(resource: &Resource, graph: &SchemaGraph, options: &GeneratedOpti
     params.push(
         json!({"name":"offset","in":"query","schema":{"type":"integer","default":0,"minimum":0}}),
     );
-    if !graph.capabilities.keyset_types.is_empty()
-        && !resource.identity_spec.components.is_empty()
-        && resource.column("cursor").is_none()
-    {
+    if graph.keyset_pageable(resource) {
         params.push(
             json!({"name":"cursor","in":"query","schema":{"type":"string"},"description":"Keyset pagination: empty for the first page, then the previous x-next-cursor header. Excludes offset."}),
         );

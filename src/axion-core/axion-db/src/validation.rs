@@ -66,20 +66,10 @@ fn normalize_record_inner(
     for column in &resource.columns {
         let declared = column.behavior.as_ref();
         // Identity membership only matters for updates and native identities.
-        let identity = (native || purpose == Purpose::Update)
-            && resource
-                .identity_spec
-                .components
-                .iter()
-                .any(|part| part.name == column.name);
+        let identity = (native || purpose == Purpose::Update) && resource.is_identity(&column.name);
         let allowed = match purpose {
-            Purpose::Create => declared.map_or(!column.read_only, |b| b.create_allowed),
-            Purpose::Update => {
-                !identity
-                    && declared.map_or(!column.read_only && !column.is_pk, |b| {
-                        b.update_allowed && !b.immutable
-                    })
-            }
+            Purpose::Create => column.create_allowed(),
+            Purpose::Update => !identity && column.update_allowed(),
             Purpose::Read => true,
         };
         if !allowed {
@@ -93,9 +83,7 @@ fn normalize_record_inner(
         }
         let Some(slot) = values.get_mut(&column.name) else {
             let required = match purpose {
-                Purpose::Create => declared.and_then(|b| b.required_on_create).unwrap_or(
-                    !column.generated && column.default_value.is_none() && !column.is_nullable,
-                ),
+                Purpose::Create => column.required_on_create(),
                 Purpose::Update => false,
                 Purpose::Read => declared.is_none_or(|b| b.required_on_read),
             };
