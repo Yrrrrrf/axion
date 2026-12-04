@@ -33,7 +33,7 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::{
-    cors::CorsLayer,
+    cors::{AllowOrigin, CorsLayer},
     trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
 };
 use tracing::Level;
@@ -46,6 +46,8 @@ pub struct GeneratedApi {
 struct Published {
     current: ArcSwap<Generation>,
     refresh: Mutex<()>,
+    /// The last readiness check and when it ran; the lock also lets one probe check at a time.
+    readiness: Mutex<Option<(Instant, bool)>>,
     started: Instant,
     #[cfg(feature = "metrics")]
     metrics: metrics::Registry,
@@ -67,6 +69,22 @@ struct Generation {
     revision: String,
 }
 
+/// `origin` as an `Origin` header value, if it is one: `http` or `https`, a host, maybe a
+/// port, and nothing after. Browsers compare origins as exact strings, so a trailing slash or a
+/// path would never match.
+fn cors_origin(origin: &str) -> Option<axum::http::HeaderValue> {
+    let host = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
+    let valid = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+    valid
+        .then(|| axum::http::HeaderValue::from_str(origin).ok())
+        .flatten()
+}
+
 impl GeneratedApi {
     pub fn new(engine: Engine) -> Result<Self, EngineError> {
         Self::with_options(engine, GeneratedOptions::default())
@@ -80,6 +98,15 @@ impl GeneratedApi {
             return Err(EngineError::Invalid(
                 "Invalid pagination or request body limits".into(),
             ));
+        }
+        if let Some(origin) = options
+            .cors_origins
+            .iter()
+            .find(|origin| cors_origin(origin).is_none())
+        {
+            return Err(EngineError::Invalid(format!(
+                "Invalid CORS origin `{origin}`: write scheme, host and port, like https://app.example.com"
+            )));
         }
         if cfg!(not(feature = "compression")) && options.enable_compression
             || cfg!(not(feature = "metrics")) && options.enable_metrics
@@ -100,6 +127,7 @@ impl GeneratedApi {
             state: Arc::new(Published {
                 current: ArcSwap::from_pointee(generation),
                 refresh: Mutex::new(()),
+                readiness: Mutex::new(None),
                 started: Instant::now(),
                 #[cfg(feature = "metrics")]
                 metrics: registry,
@@ -136,10 +164,15 @@ impl GeneratedApi {
         } else {
             router
         };
-        if self.state.options.enable_cors {
+        let options = &self.state.options;
+        if !options.enable_cors {
+            router
+        } else if options.cors_origins.is_empty() {
             router.layer(CorsLayer::permissive())
         } else {
-            router
+            // As permissive, but only for the listed origins (checked in `with_options`).
+            let origins = options.cors_origins.iter().filter_map(|o| cors_origin(o));
+            router.layer(CorsLayer::permissive().allow_origin(AllowOrigin::list(origins)))
         }
     }
 

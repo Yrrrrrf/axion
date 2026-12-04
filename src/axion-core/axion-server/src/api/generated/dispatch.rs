@@ -31,6 +31,21 @@ async fn database_answers(engine: &Engine) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the database answers, reusing a check younger than `ready_cache_ms`. Probes that
+/// arrive while a check runs wait for it rather than starting their own.
+async fn ready(state: &Published, engine: &Engine) -> bool {
+    let fresh_for = Duration::from_millis(state.options.ready_cache_ms);
+    let mut last = state.readiness.lock().await;
+    if let Some((at, ready)) = *last
+        && at.elapsed() < fresh_for
+    {
+        return ready;
+    }
+    let ready = database_answers(engine).await;
+    *last = Some((std::time::Instant::now(), ready));
+    ready
+}
+
 fn json_bytes(body: Bytes) -> Response {
     (
         StatusCode::OK,
@@ -168,7 +183,7 @@ async fn handle(
         Action::Ping => Json(json!({"result": "pong"})).into_response(),
         Action::Live => Json(json!({"status": "ok"})).into_response(),
         Action::Ready => {
-            let ready = database_answers(&snapshot.engine).await;
+            let ready = ready(state, &snapshot.engine).await;
             let status = if ready { "ok" } else { "error" };
             let code = if ready {
                 StatusCode::OK
@@ -186,7 +201,7 @@ async fn handle(
                 .into_response()
         }
         Action::Health => {
-            let ready = database_answers(&snapshot.engine).await;
+            let ready = ready(state, &snapshot.engine).await;
             let status = if ready { "ok" } else { "error" };
             let code = if ready {
                 StatusCode::OK

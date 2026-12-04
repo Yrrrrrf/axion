@@ -73,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
     let options = GeneratedOptions::new()
         .title("My API")
         .scalar_only()
-        .with_cors(true);
+        .cors_origins(["https://app.example.com"]);
 
     GeneratedApi::connect_postgres_with_options("postgresql://localhost/app", vec![], options)
         .await?

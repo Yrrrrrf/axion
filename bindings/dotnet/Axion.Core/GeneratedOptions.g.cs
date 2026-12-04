@@ -56,9 +56,15 @@ public sealed partial class GeneratedOptions
     public GeneratedOptions WithCompression(bool enabled = true) => Set("compression", JsonValue.Create(enabled));
 
     /// <summary>
-    /// Send permissive CORS headers.
+    /// Send CORS headers: for any origin, or only for `cors_origins` when set.
     /// </summary>
     public GeneratedOptions WithCors(bool enabled = true) => Set("cors", JsonValue.Create(enabled));
+
+    /// <summary>
+    /// Origins CORS allows, such as `https://app.example.com` (scheme, host and port; no path
+    /// or trailing slash). Listing any turns CORS on; empty or absent allows any origin.
+    /// </summary>
+    public GeneratedOptions CorsOrigins(params string[] values) => Set("cors_origins", Strings(values));
 
     /// <summary>
     /// Page size when a request does not ask for one.
@@ -134,6 +140,12 @@ public sealed partial class GeneratedOptions
     /// Disable every write, including routines.
     /// </summary>
     public GeneratedOptions ReadOnly(bool enabled = true) => Set("read_only", JsonValue.Create(enabled));
+
+    /// <summary>
+    /// How long readiness reuses its last database check, in milliseconds; 0 checks on
+    /// every request.
+    /// </summary>
+    public GeneratedOptions ReadyCacheMs(long value) => Set("ready_cache_ms", JsonValue.Create(value));
 
     /// <summary>
     /// Title shown in the OpenAPI document and the docs pages.

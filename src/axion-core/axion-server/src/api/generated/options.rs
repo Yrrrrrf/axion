@@ -142,8 +142,12 @@ pub struct GeneratedOptions {
     /// Mount `/$query`, `/$lookup` and `/$record` under every resource. The `/$prism/…`
     /// paths of earlier versions still answer, marked `Deprecation: true`.
     pub enable_query_routes: bool,
-    /// Attach permissive CORS headers to `GeneratedApi::router()`.
+    /// Attach CORS headers to `GeneratedApi::router()`: for any origin, or only for
+    /// [`cors_origins`](Self::cors_origins) when that is set.
     pub enable_cors: bool,
+    /// Origins allowed by CORS, such as `https://app.example.com`: scheme, host and port, no
+    /// path or trailing slash. Empty allows any origin.
+    pub cors_origins: Vec<String>,
     /// Compress responses (br, zstd or gzip). Needs the `compression` feature.
     pub enable_compression: bool,
     /// Tag single records with `ETag` and honor `If-None-Match` and `If-Match`.
@@ -152,6 +156,10 @@ pub struct GeneratedOptions {
     pub enable_metrics: bool,
     /// List every column and route in the startup report, however many resources there are.
     pub full_report: bool,
+    /// How long `/health/ready` and `/health/` reuse their last database check, in
+    /// milliseconds. Frequent probes then answer at once and the database sees one check per
+    /// interval; `0` checks on every request.
+    pub ready_cache_ms: u64,
     /// Publish the routines a database extension owns (PostgreSQL's pgcrypto, pg_trgm, ...).
     pub include_extension_routines: bool,
     /// OpenAPI 3.1 `components.securitySchemes` entries (enables the Authorize UI in Scalar/Swagger).
@@ -181,10 +189,12 @@ impl Default for GeneratedOptions {
             enable_health: true,
             enable_query_routes: true,
             enable_cors: false,
+            cors_origins: Vec::new(),
             enable_compression: false,
             enable_etag: false,
             enable_metrics: false,
             full_report: false,
+            ready_cache_ms: 1000,
             include_extension_routines: false,
             security_schemes: Vec::new(),
         }
@@ -259,6 +269,12 @@ impl GeneratedOptions {
     }
     pub fn with_cors(mut self, enabled: bool) -> Self {
         self.enable_cors = enabled;
+        self
+    }
+    /// Turn CORS on for these origins only (see [`cors_origins`](Self::cors_origins)).
+    pub fn cors_origins(mut self, origins: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.cors_origins = origins.into_iter().map(Into::into).collect();
+        self.enable_cors = true;
         self
     }
     pub fn exposure(mut self, exposure: ExposurePolicy) -> Self {

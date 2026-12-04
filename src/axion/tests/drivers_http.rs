@@ -358,6 +358,11 @@ fn surreal_generated_api_end_to_end() {
 
                     DEFINE TABLE likes SCHEMAFULL TYPE RELATION IN author OUT post ENFORCED;
                     DEFINE FIELD weight ON likes TYPE int DEFAULT 1;
+
+                    DEFINE FUNCTION fn::greet($name: string, $times: option<int>) -> string {
+                        RETURN string::repeat('hi ' + $name, $times ?? 1);
+                    };
+                    DEFINE FUNCTION fn::stats::authors() -> int { RETURN count(SELECT * FROM author) };
                     "#,
                 )
                 .await
@@ -371,6 +376,33 @@ fn surreal_generated_api_end_to_end() {
                 assert!(engine.surreal_client().is_some());
                 let api = GeneratedApi::new(engine.clone()).expect("build api");
                 let app = api.router();
+
+                // Functions are served under /{db}/fn/{name}, nested names included.
+                let (status, out) = send(
+                    &app,
+                    Method::POST,
+                    "/app_db/fn/greet",
+                    Some(json!({"name": "bo", "times": 2})),
+                )
+                .await;
+                assert_eq!((status, out), (StatusCode::OK, json!("hi bohi bo")));
+                let (status, out) =
+                    send(&app, Method::POST, "/app_db/fn/stats::authors", Some(json!({}))).await;
+                assert_eq!((status, out), (StatusCode::OK, json!(0)));
+                // The generated client percent-encodes the name.
+                let (status, _) = send(
+                    &app,
+                    Method::POST,
+                    "/app_db/fn/stats%3A%3Aauthors",
+                    Some(json!({})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                let (status, _) =
+                    send(&app, Method::POST, "/app_db/fn/greet", Some(json!({}))).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                let (_, openapi) = send(&app, Method::GET, "/openapi.json", None).await;
+                assert!(openapi["paths"].get("/app_db/fn/greet").is_some());
 
                 // Metadata & OpenAPI
                 let (status, graph) = send(&app, Method::GET, "/dt/graph", None).await;
@@ -630,4 +662,98 @@ async fn route_report_follows_the_mounted_routes() {
     assert!(read_only.contains("/main/t00/{id}"), "{read_only}");
     assert!(!read_only.contains("201 row"), "{read_only}");
     assert!(!read_only.contains("204"), "{read_only}");
+}
+
+/// CORS answers listed origins only, and an origin that could never match is refused up front.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn cors_origins_allow_only_the_listed_origins() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let engine = Engine::sqlite(pool, vec![]).await.unwrap();
+    let allow_origin = |app: Router, origin: &'static str| async move {
+        let request = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/main/items/")
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+
+    let listed = GeneratedOptions::new().cors_origins(["https://app.example.com"]);
+    let app = GeneratedApi::with_options(engine.clone(), listed)
+        .unwrap()
+        .router();
+    assert_eq!(
+        allow_origin(app.clone(), "https://app.example.com")
+            .await
+            .as_deref(),
+        Some("https://app.example.com")
+    );
+    assert_eq!(allow_origin(app, "https://evil.example.com").await, None);
+
+    let any = GeneratedOptions::new().with_cors(true);
+    let app = GeneratedApi::with_options(engine.clone(), any)
+        .unwrap()
+        .router();
+    assert_eq!(
+        allow_origin(app, "https://evil.example.com")
+            .await
+            .as_deref(),
+        Some("*")
+    );
+
+    for bad in ["https://app.example.com/", "app.example.com", "https://"] {
+        let options = GeneratedOptions::new().cors_origins([bad]);
+        assert!(
+            GeneratedApi::with_options(engine.clone(), options).is_err(),
+            "{bad} should be refused"
+        );
+    }
+
+    // The config file form turns CORS on by listing origins.
+    let settings: axion::api::ServerSettings =
+        serde_json::from_value(serde_json::json!({"cors_origins": ["http://localhost:5173"]}))
+            .unwrap();
+    let options = settings.apply(GeneratedOptions::new());
+    assert!(options.enable_cors);
+    assert_eq!(options.cors_origins, ["http://localhost:5173"]);
+}
+
+/// Readiness reuses its last check for `ready_cache_ms`; `0` checks the database every time.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn readiness_reuses_a_recent_database_check() {
+    let ready_status = |cache_ms: u64| async move {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let engine = Engine::sqlite(pool.clone(), vec![]).await.unwrap();
+        let mut options = GeneratedOptions::new();
+        options.ready_cache_ms = cache_ms;
+        let app = GeneratedApi::with_options(engine, options)
+            .unwrap()
+            .router();
+        let first = send(&app, Method::GET, "/health/ready", None).await.0;
+        pool.close().await;
+        let after_close = send(&app, Method::GET, "/health/ready", None).await.0;
+        (first, after_close)
+    };
+    assert_eq!(
+        ready_status(60_000).await,
+        (StatusCode::OK, StatusCode::OK),
+        "a fresh check is reused"
+    );
+    assert_eq!(
+        ready_status(0).await,
+        (StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE),
+        "without a cache every probe asks the database"
+    );
 }

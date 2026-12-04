@@ -83,7 +83,7 @@ settings! {
         health: bool => enable_health,
         /// Serve the `$query`, `$lookup` and `$record` routes.
         query_routes: bool => enable_query_routes,
-        /// Send permissive CORS headers.
+        /// Send CORS headers: for any origin, or only for `cors_origins` when set.
         cors: bool => enable_cors,
         /// Compress responses.
         compression: bool => enable_compression,
@@ -93,10 +93,16 @@ settings! {
         metrics: bool => enable_metrics,
         /// List every column and route in the startup report, however many resources there are.
         full_report: bool => full_report,
+        /// How long readiness reuses its last database check, in milliseconds; 0 checks on
+        /// every request.
+        ready_cache_ms: u64 => ready_cache_ms,
         /// Publish the routines a database extension owns (PostgreSQL's pgcrypto, pg_trgm, ...).
         extension_routines: bool => include_extension_routines,
     }
     custom {
+        /// Origins CORS allows, such as `https://app.example.com` (scheme, host and port; no path
+        /// or trailing slash). Listing any turns CORS on; empty or absent allows any origin.
+        cors_origins: Vec<String> => apply_cors_origins,
         /// Disable every write, including routines.
         read_only: bool => apply_read_only,
         /// Schemas to leave unpublished.
@@ -105,6 +111,7 @@ settings! {
         exclude_resources: Vec<String> => apply_exclude_resources,
     }
     rust_only {
+        cors_origins,
         exposure,
         authorize,
         authorize_admin,
@@ -122,6 +129,14 @@ fn apply_read_only(options: GeneratedOptions, read_only: &bool) -> GeneratedOpti
         options.read_only()
     } else {
         options
+    }
+}
+
+fn apply_cors_origins(options: GeneratedOptions, origins: &[String]) -> GeneratedOptions {
+    if origins.is_empty() {
+        options
+    } else {
+        options.cors_origins(origins.iter().cloned())
     }
 }
 
@@ -199,7 +214,7 @@ mod tests {
     fn schema_describes_every_setting() {
         let schema = ServerSettings::json_schema();
         let properties = schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 19);
+        assert_eq!(properties.len(), 21);
         assert!(properties.values().all(|p| p["description"].is_string()));
     }
 }

@@ -45,9 +45,19 @@
       ]
     },
     "cors": {
-      "description": "Send permissive CORS headers.",
+      "description": "Send CORS headers: for any origin, or only for `cors_origins` when set.",
       "type": [
         "boolean",
+        "null"
+      ]
+    },
+    "cors_origins": {
+      "description": "Origins CORS allows, such as `https://app.example.com` (scheme, host and port; no path\nor trailing slash). Listing any turns CORS on; empty or absent allows any origin.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
         "null"
       ]
     },
@@ -169,6 +179,15 @@
       "description": "Disable every write, including routines.",
       "type": [
         "boolean",
+        "null"
+      ]
+    },
+    "ready_cache_ms": {
+      "description": "How long readiness reuses its last database check, in milliseconds; 0 checks on\nevery request.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
         "null"
       ]
     },
