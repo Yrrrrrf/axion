@@ -199,7 +199,10 @@ pub(crate) fn document(routes: &[Route], graph: &SchemaGraph, options: &Generate
         "QuerySpec":{"type":"object","properties":{"filters":{"type":"array","items":component("Filter")},"sort":{"type":"array","items":component("Sort")},
             "limit":{"type":"integer","default":100,"minimum":1},"offset":{"type":"integer","default":0,"minimum":0},
             "projection":{"type":"array","items":component("FieldPath")},"expand":{"type":"array","items":component("Expand")},"result":component("ResultSpec")}},
-        "HTTPError":{"type":"object","required":["detail"],"properties":{"detail":{}}}
+        "HTTPError":{"type":"object","required":["code","detail"],"properties":{
+            "code":{"type":"string","enum":axion_db::contract::ErrorCode::ALL.iter().map(|c| c.as_str()).collect::<Vec<_>>()},
+            "detail":{}
+        }}
     });
     for (index, r) in graph.resources.iter().enumerate() {
         for purpose in ["read", "create", "update"] {

@@ -370,6 +370,7 @@ impl Generation {
         }
         graph.routines.retain(|r| {
             (options.include_extension_routines || r.extension.is_none())
+                && (options.include_restricted_routines || !r.is_restricted())
                 && (options.exposure.routine)(r)
         });
         let exposed: BTreeSet<_> = graph

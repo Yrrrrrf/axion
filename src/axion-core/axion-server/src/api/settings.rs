@@ -98,6 +98,8 @@ settings! {
         ready_cache_ms: u64 => ready_cache_ms,
         /// Publish the routines a database extension owns (PostgreSQL's pgcrypto, pg_trgm, ...).
         extension_routines: bool => include_extension_routines,
+        /// Publish routines marked restricted by the database (e.g. SurrealDB `PERMISSIONS NONE`).
+        restricted_routines: bool => include_restricted_routines,
     }
     custom {
         /// Origins CORS allows, such as `https://app.example.com` (scheme, host and port; no path

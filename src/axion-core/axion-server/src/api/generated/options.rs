@@ -162,6 +162,8 @@ pub struct GeneratedOptions {
     pub ready_cache_ms: u64,
     /// Publish the routines a database extension owns (PostgreSQL's pgcrypto, pg_trgm, ...).
     pub include_extension_routines: bool,
+    /// Publish routines marked restricted by the database (e.g. SurrealDB `PERMISSIONS NONE`).
+    pub include_restricted_routines: bool,
     /// OpenAPI 3.1 `components.securitySchemes` entries (enables the Authorize UI in Scalar/Swagger).
     pub security_schemes: Vec<OpenApiSecurityScheme>,
 }
@@ -196,6 +198,7 @@ impl Default for GeneratedOptions {
             full_report: false,
             ready_cache_ms: 1000,
             include_extension_routines: false,
+            include_restricted_routines: false,
             security_schemes: Vec::new(),
         }
     }
@@ -269,6 +272,11 @@ impl GeneratedOptions {
     }
     pub fn with_cors(mut self, enabled: bool) -> Self {
         self.enable_cors = enabled;
+        self
+    }
+    /// Publish routines marked restricted by the database (e.g. SurrealDB `PERMISSIONS NONE`).
+    pub fn with_restricted_routines(mut self, enabled: bool) -> Self {
+        self.include_restricted_routines = enabled;
         self
     }
     /// Turn CORS on for these origins only (see [`cors_origins`](Self::cors_origins)).

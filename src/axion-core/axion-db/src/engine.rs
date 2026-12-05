@@ -13,8 +13,8 @@ use thiserror::Error;
 pub use crate::contract::ReadLimits;
 use crate::{
     contract::{
-        Filter, Operation, QuerySpec, RecordRef, Relationship, Resource, ResourceId, Routine,
-        SchemaGraph, Sort, Traverse,
+        ErrorCode, Filter, Operation, QuerySpec, RecordRef, Relationship, Resource, ResourceId,
+        Routine, SchemaGraph, Sort, Traverse,
     },
     validation::{self, Purpose},
 };
@@ -108,6 +108,17 @@ impl EngineError {
     /// The backend cannot do this: [`EngineError::Unsupported`].
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::Unsupported(message.into())
+    }
+    /// Canonical transport-independent error code for HTTP, client SDKs, and gRPC.
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::Invalid(_) => ErrorCode::InvalidArgument,
+            Self::Missing => ErrorCode::NotFound,
+            Self::Conflict => ErrorCode::Conflict,
+            Self::Transient(_) => ErrorCode::Unavailable,
+            Self::Unsupported(_) => ErrorCode::Unsupported,
+            Self::InvalidRecord(_) | Self::Backend(_) => ErrorCode::Internal,
+        }
     }
 }
 

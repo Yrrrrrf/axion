@@ -19,9 +19,9 @@ pub use language::{Language, csharp_type, csharp_type_of, rust_type_name, typesc
 /// Common database types and traits for Axion consumers and driver authors.
 pub mod prelude {
     pub use crate::contract::{
-        Capabilities, Column, EnumInfo, Filter, LogicalType, Operation, QuerySpec, ReadLimits,
-        RecordRef, Relationship, Resource, ResourceId, ResultSpec, Routine, SchemaGraph, Sort,
-        Traverse, Trigger,
+        Capabilities, Column, EnumInfo, ErrorCode, ErrorEnvelope, Filter, LogicalType, Operation,
+        QuerySpec, ReadLimits, RecordRef, Relationship, Resource, ResourceId, ResultSpec, Routine,
+        SchemaGraph, Sort, Traverse, Trigger,
     };
     pub use crate::driver::Driver;
     pub use crate::engine::{

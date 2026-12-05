@@ -757,3 +757,86 @@ async fn readiness_reuses_a_recent_database_check() {
         "without a cache every probe asks the database"
     );
 }
+
+#[tokio::test]
+async fn error_envelope_carries_canonical_code_and_detail() {
+    use serde_json::json;
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let engine = Engine::sqlite(pool, vec![]).await.unwrap();
+    let app = GeneratedApi::new(engine).unwrap().router();
+
+    let (status, body) = send(&app, Method::GET, "/main/items/999", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["detail"], "Record not found");
+
+    let (status, body) = send(&app, Method::POST, "/main/items", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["code"], "invalid_argument");
+    assert!(body["detail"].is_array() || body["detail"].is_string());
+
+    let (status, body) = send(&app, Method::DELETE, "/main/items", None).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(body["code"], "method_not_allowed");
+    assert_eq!(body["detail"], "Method Not Allowed");
+
+    let (status, spec) = send(&app, Method::GET, "/openapi.json", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let http_err = &spec["components"]["schemas"]["HTTPError"];
+    assert_eq!(http_err["required"], json!(["code", "detail"]));
+    assert!(
+        http_err["properties"]["code"]["enum"]
+            .as_array()
+            .is_some_and(|codes| codes.contains(&json!("not_found"))
+                && codes.contains(&json!("invalid_argument")))
+    );
+}
+
+#[cfg(feature = "surrealql-mem")]
+#[tokio::test]
+async fn surrealql_restricted_routines_are_excluded_by_default() {
+    use serde_json::json;
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("test").use_db("app").await.unwrap();
+    db.query(
+        "DEFINE FUNCTION fn::public_ping() -> string { RETURN 'pong' } PERMISSIONS FULL;
+         DEFINE FUNCTION fn::internal_only() -> string { RETURN 'secret' } PERMISSIONS NONE;",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+
+    let engine = Engine::surreal(db, "test", "app", vec![]).await.unwrap();
+    let restricted = engine
+        .graph()
+        .routines
+        .iter()
+        .find(|r| r.name == "internal_only")
+        .expect("discovered in graph");
+    assert_eq!(restricted.permissions.as_deref(), Some("none"));
+    assert!(restricted.is_restricted());
+
+    let default_app = GeneratedApi::new(engine.clone()).unwrap().router();
+    let (status, body) = send(&default_app, Method::POST, "/app/fn/public_ping", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!("pong"));
+
+    let (status, body) = send(&default_app, Method::POST, "/app/fn/internal_only", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "not_found");
+
+    let opted_in = GeneratedApi::with_options(
+        engine,
+        GeneratedOptions::new().with_restricted_routines(true),
+    )
+    .unwrap()
+    .router();
+    let (status, body) = send(&opted_in, Method::POST, "/app/fn/internal_only", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!("secret"));
+}

@@ -65,10 +65,8 @@ pub(crate) fn parse_function(
         None => (None, rest),
     };
     let body = rest.strip_prefix('{')?;
-    let tail = body[closing(body, '{', '}')? + 1..].trim_start();
-    let description = tail
-        .strip_prefix("COMMENT")
-        .and_then(|c| quoted(c.trim_start()));
+    let tail = body[closing(body, '{', '}')? + 1..].trim();
+    let (description, permissions) = parse_tail(tail);
 
     let result_type = match return_type.as_deref() {
         None => LogicalType {
@@ -99,7 +97,89 @@ pub(crate) fn parse_function(
         parameters,
         result_type,
         supported: callable,
+        permissions,
         ..Routine::default()
+    })
+}
+
+/// Extract optional `COMMENT '...'` and `PERMISSIONS NONE | FULL | WHERE ...` clauses in any order.
+fn parse_tail(mut tail: &str) -> (Option<String>, Option<String>) {
+    let mut description = None;
+    let mut permissions = None;
+    loop {
+        tail = tail.trim_start().trim_end_matches(';').trim_start();
+        if tail.is_empty() {
+            break;
+        }
+        if let Some(after) = strip_keyword(tail, "COMMENT") {
+            let after = after.trim_start();
+            if let Some((text, rest)) = quoted_with_rest(after) {
+                description = Some(text);
+                tail = rest;
+                continue;
+            }
+            break;
+        }
+        if let Some(after) = strip_keyword(tail, "PERMISSIONS") {
+            let after = after.trim_start();
+            if let Some(rest) = strip_keyword(after, "NONE") {
+                permissions = Some("none".into());
+                tail = rest;
+                continue;
+            }
+            if let Some(rest) = strip_keyword(after, "FULL") {
+                permissions = None;
+                tail = rest;
+                continue;
+            }
+            if let Some(rest) = strip_keyword(after, "WHERE") {
+                permissions = Some("where".into());
+                // `WHERE` expression runs until a trailing `COMMENT` keyword (if any) or end.
+                if let Some(idx) = find_top_level_keyword(rest, "COMMENT") {
+                    tail = &rest[idx..];
+                    continue;
+                }
+                break;
+            }
+            break;
+        }
+        break;
+    }
+    (description, permissions)
+}
+
+fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+    if text.len() < keyword.len() {
+        return None;
+    }
+    let (head, rest) = text.split_at(keyword.len());
+    if !head.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+fn find_top_level_keyword(text: &str, keyword: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut prev_ident = false;
+    scan(text, |i, c| {
+        if depth == 0 && !prev_ident && strip_keyword(&text[i..], keyword).is_some() {
+            return Some(i);
+        }
+        match c {
+            '(' | '<' | '[' | '{' => depth += 1,
+            ')' | '>' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        prev_ident = c.is_alphanumeric() || c == '_';
+        None
     })
 }
 
@@ -166,19 +246,19 @@ fn scan(text: &str, mut visit: impl FnMut(usize, char) -> Option<usize>) -> Opti
     None
 }
 
-/// The text of a leading `'…'` or `"…"` literal, unescaped.
-fn quoted(text: &str) -> Option<String> {
+/// The text of a leading `'…'` or `"…"` literal, unescaped, plus the remaining slice.
+fn quoted_with_rest(text: &str) -> Option<(String, &str)> {
     let quote = text.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
     let mut out = String::new();
-    let mut chars = text[1..].chars();
-    while let Some(c) = chars.next() {
+    let mut chars = text[1..].char_indices();
+    while let Some((i, c)) = chars.next() {
         match c {
-            '\\' => match chars.next()? {
+            '\\' => match chars.next()?.1 {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
                 other => out.push(other),
             },
-            c if c == quote => return Some(out),
+            c if c == quote => return Some((out, &text[1 + i + c.len_utf8()..])),
             c => out.push(c),
         }
     }
@@ -245,12 +325,34 @@ mod tests {
         assert!(r.parameters[1].has_default);
         assert_eq!(r.return_type.as_deref(), Some("{ total: int }"));
         assert_eq!(r.description, None);
+        assert_eq!(r.permissions.as_deref(), Some("none"));
+        assert!(r.is_restricted());
 
         let void = parse(
             "log",
             "DEFINE FUNCTION fn::log($m: string) -> none { RETURN NONE }",
         );
         assert_eq!(void.return_type.as_deref(), Some("void"));
+        assert!(!void.is_restricted());
+    }
+
+    #[test]
+    fn permissions_and_comment_in_either_order_and_overwrite() {
+        let restricted = parse(
+            "account::update_profile",
+            "DEFINE FUNCTION OVERWRITE fn::account::update_profile($actor: record<user>, $d: object) { RETURN $d } PERMISSIONS NONE COMMENT 'Internal helper';",
+        );
+        assert_eq!(restricted.permissions.as_deref(), Some("none"));
+        assert!(restricted.is_restricted());
+        assert_eq!(restricted.description.as_deref(), Some("Internal helper"));
+
+        let scoped = parse(
+            "orders::mine",
+            "DEFINE FUNCTION fn::orders::mine() -> array<object> { RETURN [] } PERMISSIONS WHERE $auth != NONE COMMENT 'Authenticated only'",
+        );
+        assert_eq!(scoped.permissions.as_deref(), Some("where"));
+        assert!(!scoped.is_restricted());
+        assert_eq!(scoped.description.as_deref(), Some("Authenticated only"));
     }
 
     #[test]

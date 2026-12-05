@@ -148,6 +148,11 @@ public sealed partial class GeneratedOptions
     public GeneratedOptions ReadyCacheMs(long value) => Set("ready_cache_ms", JsonValue.Create(value));
 
     /// <summary>
+    /// Publish routines marked restricted by the database (e.g. SurrealDB `PERMISSIONS NONE`).
+    /// </summary>
+    public GeneratedOptions WithRestrictedRoutines(bool enabled = true) => Set("restricted_routines", JsonValue.Create(enabled));
+
+    /// <summary>
     /// Title shown in the OpenAPI document and the docs pages.
     /// </summary>
     public GeneratedOptions Title(string value) => Set("title", JsonValue.Create(value));

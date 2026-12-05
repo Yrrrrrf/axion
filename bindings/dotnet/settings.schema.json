@@ -191,6 +191,13 @@
         "null"
       ]
     },
+    "restricted_routines": {
+      "description": "Publish routines marked restricted by the database (e.g. SurrealDB `PERMISSIONS NONE`).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "title": {
       "description": "Title shown in the OpenAPI document and the docs pages.",
       "type": [

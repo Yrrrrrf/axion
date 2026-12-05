@@ -11,11 +11,13 @@ export interface AxionClientOptions {
 
 export class AxionError extends Error {
   readonly status: number;
+  readonly code: string | null;
   readonly detail: unknown;
-  constructor(status: number, detail: unknown) {
+  constructor(status: number, detail: unknown, code: string | null = null) {
     super(`Axion request failed with status ${status}`);
     this.name = "AxionError";
     this.status = status;
+    this.code = code;
     this.detail = detail;
   }
 }
@@ -91,8 +93,10 @@ export function axionTransport(options: AxionClientOptions) {
       }
     }
     if (!response.ok) {
-      const detail = typeof data === "object" && data !== null && "detail" in data ? data.detail : data;
-      throw new AxionError(response.status, detail);
+      const obj = typeof data === "object" && data !== null ? (data as Record<string, unknown>) : null;
+      const detail = obj && "detail" in obj ? obj.detail : data;
+      const code = obj && typeof obj.code === "string" ? obj.code : null;
+      throw new AxionError(response.status, detail, code);
     }
     return { data, headers: response.headers };
   };

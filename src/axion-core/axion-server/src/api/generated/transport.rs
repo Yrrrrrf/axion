@@ -1,6 +1,9 @@
 use super::{GeneratedOptions, Route, cursor};
 use axion_db::{
-    contract::{Capabilities, Filter, LogicalType, QuerySpec, Resource, Routine, Sort},
+    contract::{
+        Capabilities, ErrorCode, ErrorEnvelope, Filter, LogicalType, QuerySpec, Resource, Routine,
+        Sort,
+    },
     engine::{Engine, EngineError},
     validation::{column_type, normalize_value},
 };
@@ -14,63 +17,84 @@ use axum::{
 use serde_json::{Map, Value, json};
 use std::{cell::OnceCell, collections::BTreeSet, time::Duration};
 
-pub(super) struct ApiError(StatusCode, Value);
+pub(super) struct ApiError(StatusCode, ErrorCode, Value);
 impl ApiError {
+    pub fn with_code(status: StatusCode, code: ErrorCode, detail: Value) -> Self {
+        Self(status, code, detail)
+    }
     pub fn value(status: StatusCode, detail: Value) -> Self {
-        Self(status, detail)
+        Self(status, ErrorCode::from_http_status(status.as_u16()), detail)
     }
     pub fn detail(status: StatusCode, detail: &str) -> Self {
-        Self(status, json!(detail))
+        Self::value(status, json!(detail))
     }
     pub fn invalid() -> Self {
-        Self::detail(
+        Self::with_code(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Invalid fields, identity, or query parameters",
+            ErrorCode::InvalidArgument,
+            json!("Invalid fields, identity, or query parameters"),
         )
     }
     pub fn missing() -> Self {
-        Self::detail(StatusCode::NOT_FOUND, "Record not found")
+        Self::with_code(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            json!("Record not found"),
+        )
     }
     pub fn not_found() -> Self {
-        Self::detail(StatusCode::NOT_FOUND, "Not Found")
+        Self::with_code(StatusCode::NOT_FOUND, ErrorCode::NotFound, json!("Not Found"))
     }
     pub fn method() -> Self {
-        Self::detail(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
+        Self::with_code(
+            StatusCode::METHOD_NOT_ALLOWED,
+            ErrorCode::MethodNotAllowed,
+            json!("Method Not Allowed"),
+        )
     }
     fn validation(errors: Vec<Value>) -> Self {
-        Self::value(StatusCode::UNPROCESSABLE_ENTITY, Value::Array(errors))
+        Self::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::InvalidArgument,
+            Value::Array(errors),
+        )
     }
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"detail":self.1}))).into_response()
+        (self.0, Json(ErrorEnvelope::new(self.1, self.2))).into_response()
     }
 }
 impl From<EngineError> for ApiError {
     fn from(error: EngineError) -> Self {
+        let code = error.code();
         match error {
             EngineError::Invalid(_) => Self::invalid(),
             EngineError::Missing => Self::missing(),
             EngineError::Conflict => {
-                Self::detail(StatusCode::CONFLICT, "Database constraint conflict")
+                Self::with_code(StatusCode::CONFLICT, code, json!("Database constraint conflict"))
             }
-            EngineError::Transient(_) => Self::detail(
+            EngineError::Transient(_) => Self::with_code(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Transient database conflict; please retry",
+                code,
+                json!("Transient database conflict; please retry"),
             ),
-            EngineError::Unsupported(_) => Self::detail(
+            EngineError::Unsupported(_) => Self::with_code(
                 StatusCode::NOT_IMPLEMENTED,
-                "Operation unsupported by adapter",
+                code,
+                json!("Operation unsupported by adapter"),
             ),
-            EngineError::InvalidRecord(_) => Self::detail(
+            EngineError::InvalidRecord(_) => Self::with_code(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Adapter returned an invalid record",
+                code,
+                json!("Adapter returned an invalid record"),
             ),
             _ => {
                 tracing::warn!("Database operation failed");
-                Self::detail(
+                Self::with_code(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "Database operation failed",
+                    code,
+                    json!("Database operation failed"),
                 )
             }
         }
@@ -851,6 +875,7 @@ mod tests {
         let filters = vec![json!({}); 10 * MAX_ERRORS];
         let error = structured_query(json!({ "filters": filters }), 1000).unwrap_err();
         // One item can add one error per required field after the cap is checked.
-        assert!(error.1.as_array().unwrap().len() < MAX_ERRORS + 3);
+        assert_eq!(error.1, ErrorCode::InvalidArgument);
+        assert!(error.2.as_array().unwrap().len() < MAX_ERRORS + 3);
     }
 }

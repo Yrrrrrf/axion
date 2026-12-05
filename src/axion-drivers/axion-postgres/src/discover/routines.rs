@@ -157,6 +157,7 @@ pub(crate) fn make_routine(
         returns_set: row.returns_set,
         native_defaults: row.native_defaults,
         extension: row.extension,
+        permissions: None,
     })
 }
 

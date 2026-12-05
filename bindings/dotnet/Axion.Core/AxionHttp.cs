@@ -8,10 +8,11 @@ using System.Text.Json.Serialization.Metadata;
 namespace Axion;
 
 /// <summary>A request the server answered with an error.</summary>
-public sealed class AxionException(HttpStatusCode status, string detail)
+public sealed class AxionException(HttpStatusCode status, string detail, string? code = null)
     : Exception($"Axion request failed with status {(int)status}: {detail}")
 {
     public HttpStatusCode Status { get; } = status;
+    public string? Code { get; } = code;
     public string Detail { get; } = detail;
 }
 
@@ -144,8 +145,20 @@ public static class AxionHttp
     {
         if (response.IsSuccessStatusCode)
             return;
-        var detail = await response.Content.ReadAsStringAsync(cancellationToken);
-        throw new AxionException(response.StatusCode, detail);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        string? code = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("code", out var codeEl)
+                && codeEl.ValueKind == JsonValueKind.String)
+            {
+                code = codeEl.GetString();
+            }
+        }
+        catch (JsonException) { }
+        throw new AxionException(response.StatusCode, body, code);
     }
 
     private static async Task<T> ReadAsync<T>(

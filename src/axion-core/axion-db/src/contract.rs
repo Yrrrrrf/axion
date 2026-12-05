@@ -12,6 +12,114 @@ use std::{
 };
 
 pub const CONTRACT_VERSION: &str = "1.1";
+
+/// Transport-independent machine-readable error code shared across HTTP, client SDKs, and gRPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidArgument,
+    Unauthenticated,
+    PermissionDenied,
+    NotFound,
+    MethodNotAllowed,
+    Conflict,
+    PreconditionFailed,
+    PayloadTooLarge,
+    Unsupported,
+    Unavailable,
+    Internal,
+}
+
+impl ErrorCode {
+    pub const ALL: &'static [Self] = &[
+        Self::InvalidArgument,
+        Self::Unauthenticated,
+        Self::PermissionDenied,
+        Self::NotFound,
+        Self::MethodNotAllowed,
+        Self::Conflict,
+        Self::PreconditionFailed,
+        Self::PayloadTooLarge,
+        Self::Unsupported,
+        Self::Unavailable,
+        Self::Internal,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "invalid_argument",
+            Self::Unauthenticated => "unauthenticated",
+            Self::PermissionDenied => "permission_denied",
+            Self::NotFound => "not_found",
+            Self::MethodNotAllowed => "method_not_allowed",
+            Self::Conflict => "conflict",
+            Self::PreconditionFailed => "precondition_failed",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::Unsupported => "unsupported",
+            Self::Unavailable => "unavailable",
+            Self::Internal => "internal",
+        }
+    }
+
+    pub const fn http_status(self) -> u16 {
+        match self {
+            Self::InvalidArgument => 422,
+            Self::Unauthenticated => 401,
+            Self::PermissionDenied => 403,
+            Self::NotFound => 404,
+            Self::MethodNotAllowed => 405,
+            Self::Conflict => 409,
+            Self::PreconditionFailed => 412,
+            Self::PayloadTooLarge => 413,
+            Self::Unsupported => 501,
+            Self::Unavailable => 503,
+            Self::Internal => 500,
+        }
+    }
+
+    pub const fn from_http_status(status: u16) -> Self {
+        match status {
+            400 | 422 => Self::InvalidArgument,
+            401 => Self::Unauthenticated,
+            403 => Self::PermissionDenied,
+            404 => Self::NotFound,
+            405 => Self::MethodNotAllowed,
+            409 => Self::Conflict,
+            412 => Self::PreconditionFailed,
+            413 => Self::PayloadTooLarge,
+            501 => Self::Unsupported,
+            503 => Self::Unavailable,
+            _ => Self::Internal,
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Canonical wire error envelope: machine-readable `code` plus human/structured `detail`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErrorEnvelope {
+    pub code: ErrorCode,
+    pub detail: Value,
+}
+
+impl ErrorEnvelope {
+    pub fn new(code: ErrorCode, detail: Value) -> Self {
+        Self { code, detail }
+    }
+
+    pub fn message(code: ErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: Value::String(detail.into()),
+        }
+    }
+}
+
 pub type Fields = Vec<(String, Value)>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -654,6 +762,15 @@ pub struct Routine {
     /// The database extension that owns the routine (PostgreSQL's pgcrypto, ...), if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extension: Option<String>,
+    /// Database-level routine permission marker (e.g. SurrealDB `"none"` or `"where"`), if restricted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<String>,
+}
+impl Routine {
+    /// Whether the database restricts direct calls to this routine (e.g. SurrealDB `PERMISSIONS NONE`).
+    pub fn is_restricted(&self) -> bool {
+        self.permissions.as_deref() == Some("none")
+    }
 }
 impl Default for Routine {
     fn default() -> Self {
@@ -676,6 +793,7 @@ impl Default for Routine {
             returns_set: false,
             native_defaults: None,
             extension: None,
+            permissions: None,
         }
     }
 }
