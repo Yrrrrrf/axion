@@ -1,7 +1,6 @@
 //! How column types are written in each language Axion serves.
 //!
-//! The terminal report and the code generators both ask here, so what the log shows is what
-//! the generated types declare.
+//! The terminal report uses these names, and code generators reuse the mappings for their targets.
 
 use crate::{
     contract::{Column, LogicalType},
@@ -16,6 +15,8 @@ pub enum Language {
     Rust,
     CSharp,
     TypeScript,
+    Python,
+    Go,
 }
 
 impl FromStr for Language {
@@ -26,8 +27,10 @@ impl FromStr for Language {
             "rust" | "rs" => Ok(Self::Rust),
             "csharp" | "cs" => Ok(Self::CSharp),
             "typescript" | "ts" => Ok(Self::TypeScript),
+            "python" | "py" => Ok(Self::Python),
+            "go" | "golang" => Ok(Self::Go),
             other => Err(format!(
-                "unknown language `{other}` (expected rust, csharp or typescript)"
+                "unknown language `{other}` (expected rust, csharp, typescript, python or go)"
             )),
         }
     }
@@ -39,6 +42,8 @@ impl Language {
             Self::Rust => "Rust",
             Self::CSharp => "C#",
             Self::TypeScript => "TypeScript",
+            Self::Python => "Python",
+            Self::Go => "Go",
         }
     }
 
@@ -49,16 +54,18 @@ impl Language {
         sql_hint: Option<&str>,
         enum_name: Option<&str>,
     ) -> String {
-        if self == Self::Rust {
-            return rust_type_name(ty, sql_hint, enum_name);
-        }
         let base = match self {
             Self::CSharp => csharp_type_of(ty, sql_hint).0.to_owned(),
-            _ => typescript_type(ty),
+            Self::TypeScript => typescript_type(ty),
+            Self::Python => python_type(ty),
+            Self::Go => return go_type(ty),
+            Self::Rust => return rust_type_name(ty, sql_hint, enum_name),
         };
         match self {
             _ if !ty.nullable => base,
             Self::CSharp => format!("{base}?"),
+            Self::Python if base == "Any" => base,
+            Self::Python => format!("{base} | None"),
             _ if base == "unknown" => base,
             _ => format!("{base} | null"),
         }
@@ -154,6 +161,52 @@ fn typescript_type(ty: &LogicalType) -> String {
         ),
         "json" => "AxionJson".to_owned(),
         _ => "unknown".to_owned(),
+    }
+}
+
+/// Python uses the decoded JSON types. Values encoded as strings retain that type.
+fn python_type(ty: &LogicalType) -> String {
+    match ty.kind.as_str() {
+        "integer" => "int".into(),
+        "number" => "float".into(),
+        "boolean" => "bool".into(),
+        "string" | "enum" | "decimal" | "uuid" | "date" | "time" | "datetime" | "duration"
+        | "binary" => "str".into(),
+        "array" | "set" => {
+            let element = ty.element.as_deref().map_or_else(
+                || "Any".into(),
+                |el| Language::Python.type_name(el, None, None),
+            );
+            format!("list[{element}]")
+        }
+        "object" => "dict[str, Any]".into(),
+        _ => "Any".into(),
+    }
+}
+
+/// Go types of the decoded JSON values.
+fn go_type(ty: &LogicalType) -> String {
+    let scalar = match ty.kind.as_str() {
+        "integer" => match ty.bits {
+            Some(bits) if bits <= 16 => "int16",
+            Some(32) => "int32",
+            _ => "int64",
+        },
+        "number" => "float64",
+        "boolean" => "bool",
+        "string" | "enum" | "decimal" | "uuid" | "date" | "time" | "datetime" | "duration"
+        | "binary" => "string",
+        "array" | "set" => {
+            let element = ty.element.as_deref().map_or_else(|| "any".into(), go_type);
+            return format!("[]{element}");
+        }
+        "object" => return "map[string]any".into(),
+        _ => return "any".into(),
+    };
+    if ty.nullable {
+        format!("*{scalar}")
+    } else {
+        scalar.into()
     }
 }
 

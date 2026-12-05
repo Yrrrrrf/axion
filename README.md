@@ -143,6 +143,15 @@ is `DboItems`, with `DboItemsCreate`, `DboItemsUpdate` and `DboItemsResource`.
 hosting. See [bindings/dotnet/README.md](bindings/dotnet/README.md), and
 [PACKAGING.md](PACKAGING.md) for how the packages are built.
 
+### From Node.js, Python, and Go
+
+Build the local npm package, Python wheel, and Go module archive with `just pkg-bindings`.
+Each includes Axion for Linux x64 with PostgreSQL and SQL Server. The [TypeScript binding](bindings/typescript/README.md)
+works with the generated client. The [Python binding](bindings/python/README.md) runs with `uv`
+and provides a JSON HTTP client. The [Go binding](bindings/go/README.md) uses the Go standard
+library. The [cross-language example checks](tests/bindings/README.md) compare all three
+examples with the Rust and C# examples.
+
 Run the test suite with:
 
 ```sh

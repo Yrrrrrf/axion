@@ -1,0 +1,14 @@
+[project]
+name = "axion-db"
+version = "0.0.6"
+description = "Run the Axion database API from Python"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-data]
+axion = ["bin/axion", "py.typed"]

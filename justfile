@@ -7,3 +7,9 @@ import 'scripts/test.just'
 import 'scripts/check.just'
 import 'scripts/deploy.just'
 import 'scripts/dotnet.just'
+
+# Build the local npm, Python, and Go packages. Pass "go" for Go only.
+[group('bindings')]
+[script('bash')]
+pkg-bindings target="all":
+    bash bindings/pack.sh {{quote(target)}}

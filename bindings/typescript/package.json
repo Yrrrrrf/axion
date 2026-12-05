@@ -1,0 +1,21 @@
+{
+  "name": "@yrrrrrf/axion",
+  "version": "0.0.6",
+  "description": "Run the Axion database API from Node.js",
+  "license": "MIT",
+  "type": "module",
+  "exports": "./dist/index.js",
+  "files": ["dist", "bin/axion"],
+  "engines": { "node": ">=22.18.0" },
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "libc": ["glibc"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "npm run build && tsc --noEmit --strict --module nodenext examples/full.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "~5.9.3"
+  }
+}
