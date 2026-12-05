@@ -66,6 +66,7 @@ Examples:
   axion generate --graph - --target typescript < axion.schema.json
   axion generate --graph axion.schema.json --target client --out src/lib/axion-client.ts
   axion generate --graph axion.schema.json --target csharp --out Data/Axion.g.cs
+  axion generate --graph axion.schema.json --target proto --out proto/schema.proto --proto-lock proto/axion-proto.lock.json
 
 The settings-schema and csharp-options targets describe the server itself and take no --graph.")]
 pub struct GenerateArgs {
@@ -73,13 +74,17 @@ pub struct GenerateArgs {
     #[arg(long, value_name = "PATH|-")]
     pub graph: Option<PathBuf>,
 
-    /// Output target: `typescript`, `client`, `csharp`, `settings-schema` or `csharp-options`
+    /// Output target: `typescript`, `client`, `csharp`, `proto`, `settings-schema` or `csharp-options`
     #[arg(long, default_value = "typescript", value_name = "TARGET")]
     pub target: String,
 
     /// Destination file path, or `-` for stdout (default: stdout)
     #[arg(long, value_name = "PATH|-")]
     pub out: Option<PathBuf>,
+
+    /// Optional Protobuf field-number lockfile path (only valid with `--target proto`)
+    #[arg(long, value_name = "PATH")]
+    pub proto_lock: Option<PathBuf>,
 
     /// Verify that `--out` already matches the generated output (exits 3 if missing or stale)
     #[arg(long)]
@@ -157,7 +162,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub summary: bool,
 
-    /// Language whose type names --details shows: rust, csharp or typescript
+    /// Language whose type names --details shows: rust, csharp, typescript, python or go
     #[arg(long, default_value = "rust")]
     pub types: String,
 }

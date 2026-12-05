@@ -1,0 +1,105 @@
+syntax = "proto3";
+
+package axion.v1;
+
+// Layer 1 dynamic gRPC contract for any Axion database Engine.
+service EngineService {
+  rpc GetGraph(GetGraphRequest) returns (GetGraphResponse);
+  rpc ReloadCache(ReloadCacheRequest) returns (ReloadCacheResponse);
+  rpc List(ListRequest) returns (ListResponse);
+  rpc StreamList(ListRequest) returns (stream RecordChunk);
+  rpc Get(GetRequest) returns (RecordResponse);
+  rpc Create(CreateRequest) returns (RecordResponse);
+  rpc Update(UpdateRequest) returns (RecordResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  rpc Query(QueryRequest) returns (QueryResponse);
+  rpc Invoke(InvokeRequest) returns (InvokeResponse);
+}
+
+message GetGraphRequest {}
+
+message GetGraphResponse {
+  string revision = 1;
+  bytes graph_json = 2;
+}
+
+message ReloadCacheRequest {}
+
+message ReloadCacheResponse {
+  string revision = 1;
+}
+
+message ListRequest {
+  string namespace = 1;
+  string resource = 2;
+  optional uint64 limit = 3;
+  optional uint64 offset = 4;
+  optional string sort = 5;
+  map<string, string> filters = 6;
+  optional string cursor = 7;
+}
+
+message ListResponse {
+  bytes rows_json = 1;
+  optional string next_cursor = 2;
+}
+
+message RecordChunk {
+  bytes record_json = 1;
+}
+
+message GetRequest {
+  string namespace = 1;
+  string resource = 2;
+  bytes identity_json = 3;
+}
+
+message CreateRequest {
+  string namespace = 1;
+  string resource = 2;
+  bytes values_json = 3;
+}
+
+message UpdateRequest {
+  string namespace = 1;
+  string resource = 2;
+  bytes identity_json = 3;
+  bytes values_json = 4;
+  repeated string unset = 5;
+}
+
+message DeleteRequest {
+  string namespace = 1;
+  string resource = 2;
+  bytes identity_json = 3;
+}
+
+message RecordResponse {
+  bytes record_json = 1;
+}
+
+message DeleteResponse {
+  uint64 deleted = 1;
+}
+
+message QueryRequest {
+  string namespace = 1;
+  string resource = 2;
+  bytes query_spec_json = 3;
+}
+
+message QueryResponse {
+  bytes result_json = 1;
+}
+
+message InvokeRequest {
+  string namespace = 1;
+  string routine = 2;
+  optional string object_type = 3;
+  optional string signature_id = 4;
+  bytes arguments_json = 5;
+}
+
+message InvokeResponse {
+  bytes result_json = 1;
+}

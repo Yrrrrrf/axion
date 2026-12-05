@@ -5,7 +5,9 @@
 //! features (`postgres`, `sqlite`, `turso`, `surrealql`).
 
 pub use axion_db::{Language, rust_type_name};
-pub use axion_db::{contract, driver, engine, naming, resource};
+pub use axion_db::{contract, driver, engine, naming, proto, resource};
+#[cfg(feature = "grpc")]
+pub use axion_grpc as grpc;
 #[cfg(feature = "macros")]
 pub use axion_macros::{AxionResource, axion_authorizer, axion_context, axion_routine};
 pub use axion_server::api;
@@ -139,6 +141,11 @@ define_connect_ext! {
 /// Everything needed to build and serve an Axion API in one import.
 pub mod prelude {
     pub use axion_db::prelude::*;
+    #[cfg(feature = "grpc")]
+    pub use axion_grpc::{
+        EngineServiceClient, GrpcAuthorizer, GrpcContextExtractor, GrpcExposurePolicy, GrpcOptions,
+        GrpcServer, HealthClient, ProtoLock,
+    };
     #[cfg(feature = "macros")]
     pub use axion_macros::{AxionResource, axion_authorizer, axion_context, axion_routine};
     pub use axion_server::{

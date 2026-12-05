@@ -185,7 +185,7 @@ mod tests {
             "docs": {"openapi": true, "swagger": false},
             "metadata": false, "health": false, "query_routes": false,
             "cors": true, "compression": true, "etag": true, "metrics": true, "full_report": true,
-            "extension_routines": true
+            "extension_routines": true, "restricted_routines": true
         }))
         .apply(GeneratedOptions::default());
         assert_eq!(options.title, "T");
@@ -204,7 +204,7 @@ mod tests {
         assert!(!options.enable_query_routes);
         assert!(options.enable_cors && options.enable_compression);
         assert!(options.enable_etag && options.enable_metrics && options.full_report);
-        assert!(options.include_extension_routines);
+        assert!(options.include_extension_routines && options.include_restricted_routines);
     }
 
     #[test]
@@ -216,7 +216,7 @@ mod tests {
     fn schema_describes_every_setting() {
         let schema = ServerSettings::json_schema();
         let properties = schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 21);
+        assert_eq!(properties.len(), 22);
         assert!(properties.values().all(|p| p["description"].is_string()));
     }
 }

@@ -7,6 +7,7 @@ pub mod driver;
 pub mod engine;
 mod language;
 pub mod naming;
+pub mod proto;
 pub mod resource;
 pub mod sql;
 #[doc(hidden)]

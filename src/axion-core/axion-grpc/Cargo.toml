@@ -1,0 +1,33 @@
+# axion-core/axion-grpc/Cargo.toml (Driver-agnostic gRPC transport for Axion)
+
+[package]
+name = "axion-grpc"
+version.workspace = true
+edition.workspace = true
+description = "Driver-agnostic gRPC runtime for Axion: dynamic EngineService, schema-compiled typed Protobuf RPCs, streaming, health, and server reflection"
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+arc-swap = "1"
+axion-db = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }

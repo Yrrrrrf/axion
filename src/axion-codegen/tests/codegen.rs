@@ -686,3 +686,107 @@ fn logged_types_match_the_generated_csharp() {
         );
     }
 }
+
+#[test]
+fn generated_proto_compiles_with_protoc_and_preserves_lockfile() {
+    use std::fs;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let graph = serde_json::json!({
+        "contract_version": axion_db::contract::CONTRACT_VERSION,
+        "source": "default",
+        "namespaces": ["dbo"],
+        "enums": [{
+            "schema": "dbo",
+            "name": "order_status",
+            "values": ["pending", "paid", "shipped"]
+        }],
+        "resources": [{
+            "schema": "dbo",
+            "name": "orders",
+            "columns": [
+                {"name": "id", "sql_type": "int", "is_pk": true, "generated": true, "read_only": true},
+                {"name": "status", "sql_type": "order_status", "logical_type": {"kind": "enum", "nullable": false, "values": ["pending", "paid", "shipped"], "native": "order_status", "native_namespace": "dbo"}},
+                {"name": "total", "sql_type": "decimal"},
+                {"name": "meta", "sql_type": "jsonb", "is_nullable": true, "logical_type": {"kind": "object", "nullable": true}},
+                {"name": "legacy_note", "sql_type": "text", "is_nullable": true}
+            ],
+            "primary_key_columns": ["id"],
+            "identity_spec": {
+                "strategy": "columns",
+                "equality": "backend",
+                "components": [{"name": "id", "type": {"kind": "integer", "bits": 32, "nullable": false}, "generated": true}]
+            },
+            "supported_operations": ["read", "create", "update", "delete"]
+        }],
+        "relationships": [],
+        "routines": [{
+            "schema": "dbo",
+            "name": "calc_tax",
+            "type": "scalar",
+            "object_type": "function",
+            "signature_id": "abc123",
+            "identity_arguments": "decimal",
+            "parameters": [{
+                "name": "amount",
+                "type": "decimal",
+                "mode": "IN",
+                "has_default": false,
+                "logical_type": {"kind": "decimal", "nullable": false}
+            }],
+            "return_type": "decimal",
+            "result_type": {"kind": "decimal", "nullable": false},
+            "supported": true
+        }],
+        "capabilities": {"operations": ["read", "create", "update", "delete", "invoke"], "unset_fields": true}
+    });
+
+    let (proto1, lock1) =
+        axion_codegen::generate_proto_from_json_with_lock(&graph.to_string(), None).unwrap();
+    assert!(proto1.contains("enum DboOrderStatusEnum"));
+    assert!(proto1.contains("service DboService"));
+    assert!(proto1.contains("rpc CallFnCalcTax"));
+
+    // Evolve schema: remove `legacy_note` and add `coupon_code` — lockfile must reserve tag 5!
+    let mut graph2 = graph.clone();
+    let cols = graph2["resources"][0]["columns"].as_array_mut().unwrap();
+    cols.pop();
+    cols.push(serde_json::json!({"name": "coupon_code", "sql_type": "text", "is_nullable": true}));
+    let (proto2, _lock2) =
+        axion_codegen::generate_proto_from_json_with_lock(&graph2.to_string(), Some(&lock1))
+            .unwrap();
+    assert!(proto2.contains("reserved 5;"));
+    assert!(proto2.contains("reserved \"legacy_note\";"));
+    assert!(proto2.contains("optional string coupon_code = 6;"));
+
+    // Compile both generated `.proto` files + `axion/v1/engine.proto` with real `protoc`!
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("axion_protoc_{nonce}"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("v1.proto"), &proto1).unwrap();
+    fs::write(dir.join("v2.proto"), &proto2).unwrap();
+
+    let protoc = protoc_bin_vendored::protoc_bin_path().unwrap();
+    let include = protoc_bin_vendored::include_path().unwrap();
+    for file in ["v1.proto", "v2.proto"] {
+        let output = Command::new(&protoc)
+            .arg("-I")
+            .arg(&dir)
+            .arg("-I")
+            .arg(&include)
+            .arg(format!("--descriptor_set_out={}", dir.join("out.pb").display()))
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "protoc failed on {file}:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

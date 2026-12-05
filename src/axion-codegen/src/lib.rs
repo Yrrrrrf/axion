@@ -9,7 +9,11 @@ mod csharp;
 mod csharp_options;
 mod typescript;
 
-use axion_db::contract::{CONTRACT_VERSION, ResourceId, SchemaGraph};
+use axion_db::{
+    contract::{CONTRACT_VERSION, ResourceId, SchemaGraph},
+    proto::ProtoPlan,
+};
+pub use axion_db::proto::ProtoLock;
 pub use csharp_options::csharp_options;
 use serde_json::Value;
 
@@ -23,6 +27,8 @@ pub enum Target {
     TypeScriptClient,
     /// C# rows, write models and client over the `Axion.Core` runtime.
     CSharp,
+    /// Protobuf3 schema (`.proto`) with typed CRUD, streaming list, and routine RPCs.
+    Proto,
 }
 
 /// Structured errors returned by [`generate`] and [`generate_from_json`].
@@ -69,7 +75,32 @@ pub fn generate(graph: &SchemaGraph, target: Target) -> Result<String, CodegenEr
         Target::TypeScript => typescript::emit(graph, false),
         Target::TypeScriptClient => typescript::emit(graph, true),
         Target::CSharp => csharp::emit(graph),
+        Target::Proto => {
+            let (plan, _) = ProtoPlan::build(graph, None);
+            Ok(plan.render_proto(&graph.revision()))
+        }
     }
+}
+
+/// Generate a Protobuf3 `.proto` file and updated [`ProtoLock`] keeping field numbers stable.
+pub fn generate_proto_with_lock(
+    graph: &SchemaGraph,
+    existing_lock: Option<&ProtoLock>,
+) -> Result<(String, ProtoLock), CodegenError> {
+    graph.validate().map_err(|err| CodegenError::InvalidGraph {
+        message: err.to_string(),
+    })?;
+    let (plan, lock) = ProtoPlan::build(graph, existing_lock);
+    Ok((plan.render_proto(&graph.revision()), lock))
+}
+
+/// Parse a serialized schema snapshot and generate a `.proto` file + updated [`ProtoLock`].
+pub fn generate_proto_from_json_with_lock(
+    graph_json: &str,
+    existing_lock: Option<&ProtoLock>,
+) -> Result<(String, ProtoLock), CodegenError> {
+    let graph = parse_snapshot_json(graph_json)?;
+    generate_proto_with_lock(&graph, existing_lock)
 }
 
 /// Parse, preflight, validate, and generate declarations from a serialized

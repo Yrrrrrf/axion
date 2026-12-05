@@ -9,6 +9,7 @@ members = [
   "src/axion-macros",
   "src/axion-core/axion-db",
   "src/axion-core/axion-server",
+  "src/axion-core/axion-grpc",
   "src/axion-drivers/axion-postgres",
   "src/axion-drivers/axion-sqlite",
   "src/axion-drivers/axion-turso",
@@ -33,6 +34,7 @@ axion = { path = "src/axion", version = "0.0.6", default-features = false }
 axion-codegen = { path = "src/axion-codegen", version = "0.0.6" }
 axion-db = { path = "src/axion-core/axion-db", version = "0.0.6", default-features = false }
 axion-server = { path = "src/axion-core/axion-server", version = "0.0.6", default-features = false }
+axion-grpc = { path = "src/axion-core/axion-grpc", version = "0.0.6", default-features = false }
 axion-macros = { path = "src/axion-macros", version = "0.0.6" }
 axion-postgres = { path = "src/axion-drivers/axion-postgres", version = "0.0.6" }
 axion-sqlite = { path = "src/axion-drivers/axion-sqlite", version = "0.0.6" }
@@ -40,10 +42,16 @@ axion-turso = { path = "src/axion-drivers/axion-turso", version = "0.0.6" }
 axion-surrealql = { path = "src/axion-drivers/axion-surrealql", version = "0.0.6" }
 axion-mssql = { path = "src/axion-drivers/axion-mssql", version = "0.0.6" }
 
-# Web framework and HTTP utilities
+# Web framework, gRPC and HTTP utilities
 axum = "0.8.4"
 bytes = "1"
+http = "1"
 matchit = "0.8"
+prost = "0.14"
+prost-types = "0.14"
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+tonic-prost = "0.14"
 tower = "0.5.2"
 tower-http = { version = "0.6.6", features = ["cors", "trace"] }
 

@@ -23,6 +23,7 @@ mssql = ["dep:axion-mssql"]
 compression = ["axion-server/compression"]
 metrics = ["axion-server/metrics"]
 settings = ["axion-server/settings"]
+grpc = ["dep:axion-grpc"]
 
 [[example]]
 name = "full"
@@ -51,6 +52,7 @@ required-features = ["mssql"]
 [dependencies]
 axion-db = { workspace = true }
 axion-server = { workspace = true }
+axion-grpc = { workspace = true, optional = true }
 axion-macros = { workspace = true, optional = true }
 axion-postgres = { workspace = true, optional = true }
 axion-sqlite = { workspace = true, optional = true }
@@ -72,5 +74,12 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 dotenvy = { workspace = true }
 tower = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
 tracing-subscriber = { workspace = true }
 trybuild = { workspace = true }

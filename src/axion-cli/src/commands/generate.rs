@@ -5,7 +5,7 @@ use crate::{
     args::GenerateArgs,
     output::{CheckStatus, check_artifact, is_stdout, paths_refer_to_same_file, write_artifact},
 };
-use axion_codegen::{Target, generate_from_json};
+use axion_codegen::{ProtoLock, Target, generate_from_json, generate_proto_from_json_with_lock};
 use std::{
     fs,
     io::{self, Read},
@@ -19,16 +19,29 @@ pub fn run(args: GenerateArgs) -> Result<(), CliError> {
         ));
     }
 
-    let generated = match args.target.trim().to_ascii_lowercase().as_str() {
+    let (generated, updated_lock) = match args.target.trim().to_ascii_lowercase().as_str() {
         kind @ ("settings-schema" | "csharp-options") => {
             if args.graph.is_some() {
                 return Err(CliError::usage(format!(
                     "target `{kind}` takes no `--graph`"
                 )));
             }
-            from_settings(kind)?
+            if args.proto_lock.is_some() {
+                return Err(CliError::usage(
+                    "`--proto-lock` is only supported with `--target proto`",
+                ));
+            }
+            (from_settings(kind)?, None)
         }
-        other => from_graph(parse_target(other)?, &args)?,
+        other => {
+            let target = parse_target(other)?;
+            if target != Target::Proto && args.proto_lock.is_some() {
+                return Err(CliError::usage(
+                    "`--proto-lock` is only supported with `--target proto`",
+                ));
+            }
+            from_graph(target, &args)?
+        }
     };
 
     if args.check {
@@ -39,13 +52,34 @@ pub fn run(args: GenerateArgs) -> Result<(), CliError> {
         match check_artifact(out_path, generated.as_bytes())
             .map_err(|err| CliError::operational(err.to_string()))?
         {
-            CheckStatus::UpToDate => Ok(()),
-            CheckStatus::Missing => Err(CliError::stale(stale(&args, out_path, "is missing"))),
-            CheckStatus::Stale => Err(CliError::stale(stale(&args, out_path, "is out of date"))),
+            CheckStatus::UpToDate => {}
+            CheckStatus::Missing => return Err(CliError::stale(stale(&args, out_path, "is missing"))),
+            CheckStatus::Stale => {
+                return Err(CliError::stale(stale(&args, out_path, "is out of date")));
+            }
         }
+        if let (Some(lock_path), Some(lock_bytes)) = (args.proto_lock.as_deref(), updated_lock) {
+            match check_artifact(lock_path, &lock_bytes)
+                .map_err(|err| CliError::operational(err.to_string()))?
+            {
+                CheckStatus::UpToDate => {}
+                CheckStatus::Missing => {
+                    return Err(CliError::stale(stale(&args, lock_path, "is missing")));
+                }
+                CheckStatus::Stale => {
+                    return Err(CliError::stale(stale(&args, lock_path, "is out of date")));
+                }
+            }
+        }
+        Ok(())
     } else {
         write_artifact(args.out.as_deref(), generated.as_bytes())
-            .map_err(|err| CliError::operational(err.to_string()))
+            .map_err(|err| CliError::operational(err.to_string()))?;
+        if let (Some(lock_path), Some(lock_bytes)) = (args.proto_lock.as_deref(), updated_lock) {
+            write_artifact(Some(lock_path), &lock_bytes)
+                .map_err(|err| CliError::operational(err.to_string()))?;
+        }
+        Ok(())
     }
 }
 
@@ -63,7 +97,7 @@ fn stale(args: &GenerateArgs, out: &Path, state: &str) -> String {
     )
 }
 
-fn from_graph(target: Target, args: &GenerateArgs) -> Result<String, CliError> {
+fn from_graph(target: Target, args: &GenerateArgs) -> Result<(String, Option<Vec<u8>>), CliError> {
     let graph = args
         .graph
         .as_deref()
@@ -94,16 +128,59 @@ fn from_graph(target: Target, args: &GenerateArgs) -> Result<String, CliError> {
         })?
     };
 
-    generate_from_json(&graph_json, target).map_err(|err| {
-        let source = if reading_stdin {
+    let source_name = || {
+        if reading_stdin {
             "stdin".to_owned()
         } else {
             graph.display().to_string()
+        }
+    };
+
+    if target == Target::Proto {
+        let existing_lock = match args.proto_lock.as_deref() {
+            Some(lock_path) if lock_path.exists() => {
+                let raw = fs::read_to_string(lock_path).map_err(|err| {
+                    CliError::operational(format!(
+                        "failed to read proto lockfile `{}`: {err}",
+                        lock_path.display()
+                    ))
+                })?;
+                Some(serde_json::from_str::<ProtoLock>(&raw).map_err(|err| {
+                    CliError::operational(format!(
+                        "invalid proto lockfile `{}`: {err}",
+                        lock_path.display()
+                    ))
+                })?)
+            }
+            _ => None,
         };
+        let (proto_text, next_lock) =
+            generate_proto_from_json_with_lock(&graph_json, existing_lock.as_ref()).map_err(
+                |err| {
+                    CliError::operational(format!(
+                        "failed to generate declarations from `{}`: {err}",
+                        source_name()
+                    ))
+                },
+            )?;
+        let lock_bytes = if args.proto_lock.is_some() {
+            let mut text = serde_json::to_string_pretty(&next_lock)
+                .map_err(|err| CliError::operational(err.to_string()))?;
+            text.push('\n');
+            Some(text.into_bytes())
+        } else {
+            None
+        };
+        return Ok((proto_text, lock_bytes));
+    }
+
+    let out = generate_from_json(&graph_json, target).map_err(|err| {
         CliError::operational(format!(
-            "failed to generate declarations from `{source}`: {err}"
+            "failed to generate declarations from `{}`: {err}",
+            source_name()
         ))
-    })
+    })?;
+    Ok((out, None))
 }
 
 /// Contracts other languages build on, derived from this build's server settings.
@@ -144,8 +221,9 @@ fn parse_target(raw: &str) -> Result<Target, CliError> {
         "typescript" | "ts" => Ok(Target::TypeScript),
         "client" | "ts-client" => Ok(Target::TypeScriptClient),
         "csharp" | "cs" => Ok(Target::CSharp),
+        "proto" | "protobuf" => Ok(Target::Proto),
         other => Err(CliError::usage(format!(
-            "unsupported target `{other}` (supported targets: typescript, client, csharp, settings-schema, csharp-options)"
+            "unsupported target `{other}` (supported targets: typescript, client, csharp, proto, settings-schema, csharp-options)"
         ))),
     }
 }
