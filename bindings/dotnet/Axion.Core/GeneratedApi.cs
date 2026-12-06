@@ -8,8 +8,13 @@ namespace Axion;
 /// <summary>The server could not be started or reached.</summary>
 public sealed class AxionStartException(string message) : Exception(message)
 {
+    public string? Code { get; internal init; }
+
     /// <summary>True when the requested address was already taken.</summary>
-    public bool AddressInUse => Message.Contains("failed to bind listener", StringComparison.Ordinal);
+    public bool AddressInUse => Code is null
+        ? Message.Contains("address already in use", StringComparison.OrdinalIgnoreCase)
+            || Message.Contains("EADDRINUSE", StringComparison.OrdinalIgnoreCase)
+        : Code == LauncherContract.AddressInUse;
 }
 
 /// <summary>
@@ -18,8 +23,7 @@ public sealed class AxionStartException(string message) : Exception(message)
 /// </summary>
 public sealed class GeneratedApi : IAsyncDisposable
 {
-    private const string UrlVariable = "AXION_DATABASE_URL";
-    private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan StartTimeout = TimeSpan.FromMilliseconds(LauncherContract.StartupTimeoutMs);
 
     private readonly string _executable;
     private readonly string _driver;
@@ -77,7 +81,7 @@ public sealed class GeneratedApi : IAsyncDisposable
 
     /// <summary>Start listening and return once the server accepts requests.</summary>
     /// <remarks>Quiet unless <see cref="PrintDetails"/> was called: the address is usually private.</remarks>
-    public Task StartAsync(string address = "127.0.0.1:0", CancellationToken cancellationToken = default) =>
+    public Task StartAsync(string address = LauncherContract.DefaultBind, CancellationToken cancellationToken = default) =>
         StartCoreAsync(address, links: false, cancellationToken);
 
     private async Task StartCoreAsync(string address, bool links, CancellationToken cancellationToken)
@@ -86,17 +90,17 @@ public sealed class GeneratedApi : IAsyncDisposable
             throw new InvalidOperationException("The server was already started.");
 
         var config = await WriteConfigAsync(address, cancellationToken);
-        var arguments = new List<string>
-        {
-            "serve", "--config", config, "--ready-json", "--exit-on-stdin-close",
-            "--log-level", _options.LogFilterValue, "--types", "csharp",
-        };
+        List<string> arguments =
+        [
+            .. LauncherContract.Args, LauncherContract.ConfigArg, config,
+            LauncherContract.LogFilterArg, _options.LogFilterValue, LauncherContract.LanguageArg, "csharp",
+        ];
         if (_details)
-            arguments.Add("--details");
+            arguments.Add(LauncherContract.DetailsArg);
         if (links)
-            arguments.Add("--summary");
+            arguments.Add(LauncherContract.SummaryArg);
 
-        var ready = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ready = new TaskCompletionSource<Uri>(TaskCreationOptions.RunContinuationsAsynchronously);
         var process = Spawn(arguments);
         // The two pipes are read independently. While the report is arriving on stdout, log
         // lines from stderr wait, so they cannot land in the middle of it.
@@ -117,11 +121,23 @@ public sealed class GeneratedApi : IAsyncDisposable
         {
             if (e.Data is null)
                 return;
-            if (e.Data.StartsWith("{\"", StringComparison.Ordinal) && e.Data.Contains("\"ready\""))
+            if (!ready.Task.IsCompleted)
             {
-                Release();
-                ready.TrySetResult(e.Data);
-                return;
+                try
+                {
+                    if (ReadStartupEvent(e.Data, _driver) is { } address)
+                    {
+                        Release();
+                        ready.TrySetResult(address);
+                        return;
+                    }
+                }
+                catch (AxionStartException error)
+                {
+                    Release();
+                    ready.TrySetException(error);
+                    return;
+                }
             }
             lock (gate)
             {
@@ -158,8 +174,8 @@ public sealed class GeneratedApi : IAsyncDisposable
             _process = process;
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
-            var line = await ready.Task.WaitAsync(StartTimeout, cancellationToken);
-            _http = Client(line);
+            var baseAddress = await ready.Task.WaitAsync(StartTimeout, cancellationToken);
+            _http = new HttpClient { BaseAddress = baseAddress };
         }
         catch
         {
@@ -177,7 +193,47 @@ public sealed class GeneratedApi : IAsyncDisposable
         _process?.WaitForExitAsync(cancellationToken) ?? Task.CompletedTask;
 
     /// <summary>Listen on <paramref name="address"/> until Ctrl+C or SIGTERM.</summary>
-    public async Task ServeAsync(string address = "127.0.0.1:8000", CancellationToken cancellationToken = default)
+    public Task ServeAsync(string address = "127.0.0.1:8000", CancellationToken cancellationToken = default) =>
+        UntilShutdownAsync(async stop =>
+        {
+            await StartCoreAsync(address, links: true, stop);
+            try
+            {
+                await WaitForExitAsync(stop);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                await DisposeAsync();
+            }
+            return 0;
+        }, cancellationToken);
+
+    /// <summary>Run the bundled foreground example with the binding's report language.</summary>
+    public static Task<int> RunFullAsync(string executable, string defaultDriver, string[] args) =>
+        UntilShutdownAsync(async stop =>
+        {
+            using var process = CreateProcess(Locate(executable),
+                [LauncherContract.FullCommand, LauncherContract.LanguageArg, "csharp",
+                    LauncherContract.StdinCloseArg, "--default-driver", defaultDriver, .. args],
+                captureOutput: false);
+            process.Start();
+            try
+            {
+                await process.WaitForExitAsync(stop);
+                return process.ExitCode;
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+                await StopProcessAsync(process);
+                return 0;
+            }
+        }, CancellationToken.None);
+
+    private static async Task<T> UntilShutdownAsync<T>(
+        Func<CancellationToken, Task<T>> run, CancellationToken cancellationToken)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         void Stop(PosixSignalContext context)
@@ -188,15 +244,7 @@ public sealed class GeneratedApi : IAsyncDisposable
         using var interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, Stop);
         using var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Stop);
 
-        await StartCoreAsync(address, links: true, stop.Token);
-        try
-        {
-            await WaitForExitAsync(stop.Token);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        await DisposeAsync();
+        return await run(stop.Token);
     }
 
     public async ValueTask DisposeAsync()
@@ -206,24 +254,31 @@ public sealed class GeneratedApi : IAsyncDisposable
         _http = null;
         if (process is null)
             return;
+        using (process)
+            await StopProcessAsync(process);
+    }
+
+    private static async Task StopProcessAsync(Process process)
+    {
         try
         {
             if (!process.HasExited)
             {
                 process.StandardInput.Close();
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(LauncherContract.ShutdownTimeoutMs));
                 await process.WaitForExitAsync(timeout.Token);
             }
         }
         catch (OperationCanceledException)
         {
-            process.Kill(entireProcessTree: true);
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
         }
         catch (InvalidOperationException)
         {
             // The process never started.
         }
-        process.Dispose();
     }
 
     private static string Locate(string executable)
@@ -276,11 +331,18 @@ public sealed class GeneratedApi : IAsyncDisposable
 
     private Process Spawn(IEnumerable<string> arguments)
     {
-        var start = new ProcessStartInfo(_executable)
+        var process = CreateProcess(_executable, arguments, captureOutput: true);
+        process.StartInfo.Environment[LauncherContract.DatabaseUrlEnv] = _databaseUrl;
+        return process;
+    }
+
+    private static Process CreateProcess(string executable, IEnumerable<string> arguments, bool captureOutput)
+    {
+        var start = new ProcessStartInfo(executable)
         {
             RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
+            RedirectStandardOutput = captureOutput,
+            RedirectStandardError = captureOutput,
             UseShellExecute = false,
         };
         foreach (var argument in arguments)
@@ -288,17 +350,15 @@ public sealed class GeneratedApi : IAsyncDisposable
         // The output is piped here; keep its colors when it ends up on a terminal.
         if (!Console.IsOutputRedirected && Environment.GetEnvironmentVariable("NO_COLOR") is null)
             start.Environment["CLICOLOR_FORCE"] = "1";
-        // The URL travels in the environment so no password is written to disk.
-        start.Environment[UrlVariable] = _databaseUrl;
         return new Process { StartInfo = start };
     }
 
     private async Task RunAsync(string[] command, CancellationToken cancellationToken)
     {
-        var config = await WriteConfigAsync("127.0.0.1:0", cancellationToken);
+        var config = await WriteConfigAsync(LauncherContract.DefaultBind, cancellationToken);
         try
         {
-            using var process = Spawn([.. command, "--config", config]);
+            using var process = Spawn([.. command, LauncherContract.ConfigArg, config]);
             process.Start();
             try
             {
@@ -330,7 +390,7 @@ public sealed class GeneratedApi : IAsyncDisposable
         var database = new JsonObject
         {
             ["driver"] = _driver,
-            ["url_env"] = UrlVariable,
+            ["url_env"] = LauncherContract.DatabaseUrlEnv,
             ["schemas"] = schemas,
         };
         _pool?.AddTo(database);
@@ -345,21 +405,58 @@ public sealed class GeneratedApi : IAsyncDisposable
         return path;
     }
 
-    private static HttpClient Client(string readyLine)
+    private static Uri? ReadStartupEvent(string line, string driver)
     {
-        using var ready = JsonDocument.Parse(readyLine);
-        var version = ready.RootElement.GetProperty("version").GetString()!;
+        if (!line.StartsWith('{'))
+            return null;
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(line);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+        using var startup = document;
+        var root = startup.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
+        var kind = Text(root, "event");
+        if (kind is not (LauncherContract.Ready or LauncherContract.StartupError))
+            return null;
+        var hasProtocol = root.TryGetProperty("protocol_version", out var protocol);
+        if (hasProtocol
+            ? protocol.ValueKind != JsonValueKind.Number || !protocol.TryGetInt32(out var number)
+                || number != LauncherContract.ProtocolVersion
+            : kind != LauncherContract.Ready)
+            throw new AxionStartException("Unsupported Axion launcher protocol version");
+        if (kind == LauncherContract.StartupError)
+        {
+            if (Text(root, "code") is not { Length: > 0 } code || Text(root, "message") is not { } message)
+                throw new AxionStartException("Invalid Axion startup error event");
+            throw new AxionStartException(message) { Code = code };
+        }
+        var version = Text(root, "version");
+        if (hasProtocol && (Text(root, "driver") != driver || string.IsNullOrEmpty(version)))
+            throw new AxionStartException("Axion ready event has an unexpected driver or missing version");
         var package = typeof(GeneratedApi).Assembly.GetName().Version!.ToString(3);
         if (version != package)
             throw new AxionStartException($"Server version {version} does not match package version {package}.");
-        var url = new UriBuilder(ready.RootElement.GetProperty("url").GetString()!);
-        // A wildcard bind address is not something a client can connect to.
-        if (url.Host is "0.0.0.0")
-            url.Host = "127.0.0.1";
-        else if (url.Host is "[::]")
-            url.Host = "[::1]";
-        return new HttpClient { BaseAddress = url.Uri };
+        if (!Uri.TryCreate(Text(root, "url"), UriKind.Absolute, out var url)
+            || url.Scheme is not ("http" or "https") || url.Host.Length == 0 || url.UserInfo.Length != 0)
+            throw new AxionStartException("Axion ready event has an invalid HTTP URL");
+        return url.Host switch
+        {
+            "0.0.0.0" => new UriBuilder(url) { Host = "127.0.0.1" }.Uri,
+            "[::]" => new UriBuilder(url) { Host = "[::1]" }.Uri,
+            _ => url,
+        };
     }
+
+    private static string? Text(JsonElement value, string property) =>
+        value.TryGetProperty(property, out var text) && text.ValueKind == JsonValueKind.String
+            ? text.GetString() : null;
 
     private void Record(string? line, bool echo = true)
     {

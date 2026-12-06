@@ -14,22 +14,14 @@ case "$driver" in
 esac
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-base=$(sed -nE 's/^(package\.)?version = "([^"]+)".*/\2/p' "$repo/Cargo.toml" | head -1)
-[ -n "$base" ] || { echo "no workspace version found" >&2; exit 1; }
+source "$here/../_shared/native.sh"
+base=$(axion_workspace_version "$repo")
 version=${2:-$base-local.$(date -u +%Y%m%d%H%M%S)}
-rust_image=${AXION_RUST_IMAGE:-docker.io/library/rust:1-bookworm}
 dotnet_image=${AXION_DOTNET_IMAGE:-mcr.microsoft.com/dotnet/sdk:10.0}
 
 mkdir -p "$here/dist/linux-x64" "$here/dist/nuget"
 
-echo "==> axion-$driver ($rust_image)"
-podman run --rm \
-  -v "$repo:/src:ro" -v "$here/dist/linux-x64:/out" \
-  -v axion-cargo-registry:/usr/local/cargo/registry -v axion-target-bookworm:/target \
-  -w /src -e CARGO_TARGET_DIR=/target "$rust_image" bash -euc "
-    cargo build --locked --release -p axion-cli --no-default-features --features $driver,remote
-    install -m 755 /target/release/axion /out/axion-$driver
-    strip /out/axion-$driver"
+axion_build_native "$repo" "$here/dist/linux-x64" "axion-$driver" "$driver,remote"
 
 echo "==> NuGet packages $version ($dotnet_image)"
 podman run --rm -v "$here:/work" -v axion-nuget:/root/.nuget/packages -w /work "$dotnet_image" bash -euc "

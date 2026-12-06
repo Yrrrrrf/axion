@@ -25,7 +25,7 @@ struct RawServerSection {
     bind: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDatabaseSection {
     driver: String,
@@ -145,8 +145,32 @@ pub fn load_and_resolve(
         }
     })?;
 
-    let raw: RawConfig = parse(path, &content)?;
+    resolve(parse(path, &content)?, bind_override)
+}
 
+pub(crate) fn resolve_full(
+    driver: String,
+    url: String,
+    schemas: Vec<String>,
+    bind: &str,
+    api: ServerSettings,
+) -> Result<ResolvedConfig, CliError> {
+    resolve(
+        RawConfig {
+            server: RawServerSection::default(),
+            database: RawDatabaseSection {
+                driver,
+                url: Some(url),
+                schemas: Some(schemas),
+                ..Default::default()
+            },
+            api,
+        },
+        Some(bind),
+    )
+}
+
+fn resolve(raw: RawConfig, bind_override: Option<&str>) -> Result<ResolvedConfig, CliError> {
     // Resolve socket address (`--bind` wins over `[server].bind`, defaulting to 127.0.0.1:3000).
     let bind_str = bind_override
         .or(raw.server.bind.as_deref())

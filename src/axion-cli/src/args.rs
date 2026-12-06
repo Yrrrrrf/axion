@@ -29,6 +29,9 @@ pub enum Commands {
     #[command(about = serve_about())]
     Serve(ServeArgs),
 
+    /// Serve a database using the environment and the full example defaults
+    Full(FullArgs),
+
     /// Check database connectivity or inspect discovered schema metadata
     #[command(about = db_about())]
     Db(DbArgs),
@@ -68,13 +71,13 @@ Examples:
   axion generate --graph axion.schema.json --target csharp --out Data/Axion.g.cs
   axion generate --graph axion.schema.json --target proto --out proto/schema.proto --proto-lock proto/axion-proto.lock.json
 
-The settings-schema and csharp-options targets describe the server itself and take no --graph.")]
+The settings-schema, csharp-options and launcher-contract targets take no --graph.")]
 pub struct GenerateArgs {
     /// Path to a saved Axion schema snapshot JSON file, or `-` to read from stdin
     #[arg(long, value_name = "PATH|-")]
     pub graph: Option<PathBuf>,
 
-    /// Output target: `typescript`, `client`, `csharp`, `proto`, `settings-schema` or `csharp-options`
+    /// Output target: `typescript`, `client`, `csharp`, `proto`, `settings-schema`, `csharp-options` or `launcher-contract`
     #[arg(long, default_value = "typescript", value_name = "TARGET")]
     pub target: String,
 
@@ -146,13 +149,8 @@ pub struct ServeArgs {
     #[arg(long, value_name = "FILTER")]
     pub log_level: Option<String>,
 
-    /// Print one JSON line with the bound URL on stdout once the server accepts connections
-    #[arg(long)]
-    pub ready_json: bool,
-
-    /// Shut down when standard input closes, so the server never outlives the process that started it
-    #[arg(long)]
-    pub exit_on_stdin_close: bool,
+    #[command(flatten)]
+    pub launcher: LauncherArgs,
 
     /// Print the discovered enums, tables, views, routines, routes and counts before serving
     #[arg(long)]
@@ -161,10 +159,66 @@ pub struct ServeArgs {
     /// With --ready-json, also print the counts and endpoint links (always printed without it)
     #[arg(long)]
     pub summary: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LauncherArgs {
+    /// Emit a launcher JSON line on stdout when the server is ready or startup fails
+    #[arg(long)]
+    pub ready_json: bool,
+
+    /// Shut down when standard input closes, so the server never outlives the process that started it
+    #[arg(long)]
+    pub exit_on_stdin_close: bool,
 
     /// Language whose type names --details shows: rust, csharp, typescript, python or go
     #[arg(long, default_value = "rust")]
     pub types: String,
+}
+
+#[derive(Debug, Args)]
+pub struct FullArgs {
+    /// Load database settings from this .env file
+    #[arg(value_name = "ENV_FILE", conflicts_with = "env_file")]
+    pub env_path: Option<PathBuf>,
+
+    /// Load database settings from this .env file
+    #[arg(short, long, value_name = "PATH")]
+    pub env_file: Option<PathBuf>,
+
+    /// Database driver (default: AXION_DRIVER or postgres)
+    #[arg(long)]
+    pub driver: Option<String>,
+
+    #[arg(long, hide = true, default_value = "postgres")]
+    pub default_driver: String,
+
+    /// Comma-separated schemas (default: AXION_SCHEMAS or all non-system schemas)
+    #[arg(short, long, value_name = "CSV")]
+    pub schemas: Option<String>,
+
+    /// Listener address (default: AXION_LISTEN or 127.0.0.1:8000, falling back to :3000)
+    #[arg(short, long, value_name = "IP:PORT")]
+    pub listen: Option<String>,
+
+    /// Mount only Scalar and OpenAPI
+    #[arg(long, overrides_with = "no_docs")]
+    pub scalar_only: bool,
+
+    /// Disable documentation endpoints
+    #[arg(long, overrides_with = "scalar_only")]
+    pub no_docs: bool,
+
+    /// List every column and route in the startup report
+    #[arg(long)]
+    pub full: bool,
+
+    /// Skip the column and route details
+    #[arg(short = 'q', long)]
+    pub summary_only: bool,
+
+    #[command(flatten)]
+    pub launcher: LauncherArgs,
 }
 
 #[derive(Debug, Args)]

@@ -9,6 +9,8 @@ mod args;
 mod commands;
 #[cfg(feature = "serve")]
 mod config;
+#[cfg(feature = "serve")]
+mod launcher;
 mod output;
 
 use args::{Cli, Commands};
@@ -47,6 +49,8 @@ pub(crate) fn describe_error(error: &dyn std::error::Error, secret_url: &str) ->
 pub(crate) struct CliError {
     pub exit_code: u8,
     pub message: String,
+    #[cfg(feature = "serve")]
+    pub startup_error: Option<launcher::StartupError>,
 }
 
 impl CliError {
@@ -54,6 +58,8 @@ impl CliError {
         Self {
             exit_code: EXIT_ERROR,
             message: message.into(),
+            #[cfg(feature = "serve")]
+            startup_error: None,
         }
     }
 
@@ -61,6 +67,8 @@ impl CliError {
         Self {
             exit_code: EXIT_USAGE,
             message: message.into(),
+            #[cfg(feature = "serve")]
+            startup_error: None,
         }
     }
 
@@ -68,7 +76,15 @@ impl CliError {
         Self {
             exit_code: EXIT_STALE,
             message: message.into(),
+            #[cfg(feature = "serve")]
+            startup_error: None,
         }
+    }
+
+    #[cfg(feature = "serve")]
+    pub fn during_startup(mut self, code: launcher::StartupError) -> Self {
+        self.startup_error = Some(code);
+        self
     }
 }
 
@@ -88,6 +104,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Commands::Generate(args) => commands::generate::run(args),
         Commands::Schema(args) => commands::schema::run(args),
         Commands::Serve(args) => commands::serve::run(args),
+        Commands::Full(args) => commands::full::run(args),
         Commands::Db(args) => commands::db::run(args),
     }
 }

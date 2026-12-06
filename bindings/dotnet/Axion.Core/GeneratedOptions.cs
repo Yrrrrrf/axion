@@ -11,7 +11,7 @@ public sealed partial class GeneratedOptions
     private readonly JsonObject _api = new();
 
     /// <summary>Log filter of the server process, such as <c>info,tower_http=info</c>.</summary>
-    internal string LogFilterValue { get; private set; } = "warn";
+    internal string LogFilterValue { get; private set; } = LauncherContract.DefaultLogFilter;
 
     private GeneratedOptions Set(string name, JsonNode? value)
     {

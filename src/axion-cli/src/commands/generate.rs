@@ -20,7 +20,7 @@ pub fn run(args: GenerateArgs) -> Result<(), CliError> {
     }
 
     let (generated, updated_lock) = match args.target.trim().to_ascii_lowercase().as_str() {
-        kind @ ("settings-schema" | "csharp-options") => {
+        kind @ ("settings-schema" | "csharp-options" | "launcher-contract") => {
             if args.graph.is_some() {
                 return Err(CliError::usage(format!(
                     "target `{kind}` takes no `--graph`"
@@ -53,7 +53,9 @@ pub fn run(args: GenerateArgs) -> Result<(), CliError> {
             .map_err(|err| CliError::operational(err.to_string()))?
         {
             CheckStatus::UpToDate => {}
-            CheckStatus::Missing => return Err(CliError::stale(stale(&args, out_path, "is missing"))),
+            CheckStatus::Missing => {
+                return Err(CliError::stale(stale(&args, out_path, "is missing")));
+            }
             CheckStatus::Stale => {
                 return Err(CliError::stale(stale(&args, out_path, "is out of date")));
             }
@@ -186,26 +188,25 @@ fn from_graph(target: Target, args: &GenerateArgs) -> Result<(String, Option<Vec
 /// Contracts other languages build on, derived from this build's server settings.
 #[cfg(feature = "serve")]
 fn from_settings(target: &str) -> Result<String, CliError> {
-    use axion::api::{DocsConfig, ServerSettings};
+    use axion::api::ServerSettings;
 
     let failed =
         |err: String| CliError::operational(format!("failed to generate `{target}`: {err}"));
+    if target == "launcher-contract" {
+        let text = serde_json::to_string_pretty(&crate::launcher::contract())
+            .map_err(|err| failed(err.to_string()))?;
+        return Ok(text + "\n");
+    }
     let schema = ServerSettings::json_schema();
     if target == "settings-schema" {
         let text = serde_json::to_string_pretty(&schema).map_err(|e| failed(e.to_string()))?;
         return Ok(text + "\n");
     }
-    let preset = |name, docs: DocsConfig| {
-        serde_json::to_value(docs)
-            .map(|value| (name, value))
-            .map_err(|e| failed(e.to_string()))
-    };
-    let presets = [
-        preset("all", DocsConfig::all())?,
-        preset("none", DocsConfig::none())?,
-        preset("scalar_only", DocsConfig::scalar_only())?,
-        preset("swagger_only", DocsConfig::swagger_only())?,
-    ];
+    let presets = crate::launcher::docs_presets()
+        .into_iter()
+        .map(|(name, docs)| serde_json::to_value(docs).map(|value| (name, value)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| failed(err.to_string()))?;
     axion_codegen::csharp_options(&schema, &presets).map_err(|e| failed(e.to_string()))
 }
 
@@ -223,7 +224,7 @@ fn parse_target(raw: &str) -> Result<Target, CliError> {
         "csharp" | "cs" => Ok(Target::CSharp),
         "proto" | "protobuf" => Ok(Target::Proto),
         other => Err(CliError::usage(format!(
-            "unsupported target `{other}` (supported targets: typescript, client, csharp, proto, settings-schema, csharp-options)"
+            "unsupported target `{other}` (supported targets: typescript, client, csharp, proto, settings-schema, csharp-options, launcher-contract)"
         ))),
     }
 }

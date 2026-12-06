@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +46,7 @@ type Options struct {
 type StartError struct {
 	Err    error
 	Stderr string
+	Code   string
 }
 
 func (e *StartError) Error() string {
@@ -57,8 +60,18 @@ func (e *StartError) Unwrap() error { return e.Err }
 
 // AddressInUse reports whether the requested listener was already occupied.
 func (e *StartError) AddressInUse() bool {
+	if e.Code != "" {
+		return e.Code == launcherAddressInUse
+	}
 	message := strings.ToLower(e.Stderr)
 	return strings.Contains(message, "address already in use") || strings.Contains(message, "eaddrinuse")
+}
+
+// DocsPreset returns a copy of a docs preset defined by the Rust server, or nil for an unknown name.
+func DocsPreset(name string) map[string]bool {
+	var presets map[string]map[string]bool
+	_ = json.Unmarshal([]byte(launcherDocsPresets), &presets)
+	return presets[name]
 }
 
 // Server is a running Axion process. Close releases its resources and waits for it to exit.
@@ -91,10 +104,37 @@ func executable(directory, override string) (string, error) {
 	return path, os.WriteFile(path, bundledExecutable, 0o700)
 }
 
+// RunFull runs the bundled foreground example and closes its stdin on cancellation.
+func RunFull(ctx context.Context, arguments []string) error {
+	directory, err := os.MkdirTemp("", "axion-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(directory)
+	path, err := executable(directory, "")
+	if err != nil {
+		return err
+	}
+	args := append([]string{launcherFullCommand, launcherLanguageArg, "go", launcherStdinCloseArg}, arguments...)
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	defer stdin.Close()
+	cmd.Cancel = stdin.Close
+	cmd.WaitDelay = launcherShutdownTimeoutMs * time.Millisecond
+	if err := cmd.Run(); ctx.Err() == nil {
+		return err
+	}
+	return nil
+}
+
 // Start waits for Axion to report readiness. The context bounds startup.
 // The returned server remains active until Close is called or the child exits.
 func Start(ctx context.Context, options Options) (*Server, error) {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, launcherStartupTimeoutMs*time.Millisecond)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -103,10 +143,10 @@ func Start(ctx context.Context, options Options) (*Server, error) {
 		return nil, errors.New("Axion requires a database URL")
 	}
 	if options.Listen == "" {
-		options.Listen = "127.0.0.1:0"
+		options.Listen = launcherDefaultBind
 	}
 	if options.LogFilter == "" {
-		options.LogFilter = "warn"
+		options.LogFilter = launcherDefaultLogFilter
 	}
 	if options.Stdout == nil {
 		options.Stdout = os.Stdout
@@ -135,7 +175,7 @@ func Start(ctx context.Context, options Options) (*Server, error) {
 	config, err := json.Marshal(map[string]any{
 		"server": map[string]any{"bind": options.Listen},
 		"database": map[string]any{
-			"driver": options.Driver, "url_env": "AXION_DATABASE_URL", "schemas": options.Schemas,
+			"driver": options.Driver, "url_env": launcherDatabaseUrlEnv, "schemas": options.Schemas,
 		},
 		"api": options.Settings,
 	})
@@ -146,19 +186,17 @@ func Start(ctx context.Context, options Options) (*Server, error) {
 	if err := os.WriteFile(configPath, config, 0o600); err != nil {
 		return nil, err
 	}
-	args := []string{
-		"serve", "--config", configPath, "--ready-json", "--exit-on-stdin-close",
-		"--types", "go", "--log-level", options.LogFilter,
-	}
+	args := append(launcherArgs[:], launcherConfigArg, configPath,
+		launcherLanguageArg, "go", launcherLogFilterArg, options.LogFilter)
 	if options.Details {
-		args = append(args, "--details")
+		args = append(args, launcherDetailsArg)
 	}
 	if options.Summary {
-		args = append(args, "--summary")
+		args = append(args, launcherSummaryArg)
 	}
 
 	cmd := exec.Command(path, args...)
-	cmd.Env = append(os.Environ(), "AXION_DATABASE_URL="+options.DatabaseURL)
+	cmd.Env = append(os.Environ(), launcherDatabaseUrlEnv+"="+options.DatabaseURL)
 	var diagnostics logTail
 	cmd.Stderr = io.MultiWriter(&diagnostics, options.Stderr)
 	stdin, err := cmd.StdinPipe()
@@ -180,22 +218,35 @@ func Start(ctx context.Context, options Options) (*Server, error) {
 		stdin:   stdin,
 		done:    make(chan struct{}),
 	}
-	ready := make(chan string, 1)
+	ready := make(chan launchResult, 1)
 	go func() {
-		readReport(stdout, options.Stdout, ready)
+		readReport(stdout, options.Stdout, options.Driver, ready)
 		server.exitErr = cmd.Wait()
 		_ = os.RemoveAll(directory)
 		close(server.done)
 	}()
-	select {
-	case url := <-ready:
+	finish := func(result launchResult) (*Server, error) {
+		if result.err != nil {
+			_ = server.Close()
+			return nil, result.err
+		}
 		if err := ctx.Err(); err != nil {
 			_ = server.Close()
 			return nil, err
 		}
-		server.BaseURL = url
+		server.BaseURL = result.url
 		return server, nil
+	}
+	select {
+	case result := <-ready:
+		return finish(result)
 	case <-server.done:
+		// The stdout reader drains before done, so an error event takes priority over the exit status.
+		select {
+		case result := <-ready:
+			return finish(result)
+		default:
+		}
 		err := errors.New("Axion exited before readiness")
 		if server.exitErr != nil {
 			err = fmt.Errorf("%w: %w", err, server.exitErr)
@@ -207,14 +258,65 @@ func Start(ctx context.Context, options Options) (*Server, error) {
 	}
 }
 
-func readReport(stdout io.Reader, report io.Writer, ready chan<- string) {
+type launchResult struct {
+	url string
+	err error
+}
+
+func parseStartupEvent(line string, driver Driver) (launchResult, bool) {
+	var frame struct{ Event string }
+	if !strings.HasPrefix(line, "{") || json.Unmarshal([]byte(line), &frame) != nil ||
+		(frame.Event != launcherReady && frame.Event != launcherStartupError) {
+		return launchResult{}, false
+	}
+	fail := func(message string) (launchResult, bool) {
+		return launchResult{err: &StartError{Err: errors.New(message)}}, true
+	}
+	var event struct {
+		Protocol json.RawMessage `json:"protocol_version"`
+		URL      string
+		Version  string
+		Driver   Driver
+		Code     string
+		Message  *string
+	}
+	if json.Unmarshal([]byte(line), &event) != nil {
+		return fail("Invalid Axion startup event")
+	}
+	legacy := frame.Event == launcherReady && event.Protocol == nil
+	var protocol int
+	if !legacy && (json.Unmarshal(event.Protocol, &protocol) != nil || protocol != launcherProtocolVersion) {
+		return fail("Unsupported Axion launcher protocol version")
+	}
+	if frame.Event == launcherStartupError {
+		if event.Code == "" || event.Message == nil {
+			return fail("Invalid Axion startup error event")
+		}
+		return launchResult{err: &StartError{Err: errors.New(*event.Message), Code: event.Code}}, true
+	}
+	if !legacy && (event.Driver != driver || event.Version == "") {
+		return fail("Axion ready event has an unexpected driver or missing version")
+	}
+	base, err := url.Parse(event.URL)
+	if err != nil || base.Hostname() == "" || base.User != nil || (base.Scheme != "http" && base.Scheme != "https") {
+		return fail("Axion ready event has an invalid HTTP URL")
+	}
+	switch base.Hostname() {
+	case "0.0.0.0":
+		base.Host = net.JoinHostPort("127.0.0.1", base.Port())
+	case "::":
+		base.Host = net.JoinHostPort("::1", base.Port())
+	}
+	return launchResult{url: strings.TrimRight(base.String(), "/")}, true
+}
+
+func readReport(stdout io.Reader, report io.Writer, driver Driver, ready chan<- launchResult) {
 	reader := bufio.NewReader(stdout)
 	for {
 		line, err := reader.ReadString('\n')
-		if ready != nil && strings.HasPrefix(line, "{") {
-			var event struct{ Event, URL string }
-			if json.Unmarshal([]byte(line), &event) == nil && event.Event == "ready" && event.URL != "" {
-				ready <- event.URL
+		if ready != nil {
+			if result, ok := parseStartupEvent(line, driver); ok {
+				ready <- result
 				ready = nil
 				continue
 			}
@@ -240,7 +342,7 @@ func (server *Server) Wait(ctx context.Context) error {
 func (server *Server) Close() error {
 	server.closeOnce.Do(func() {
 		_ = server.stdin.Close()
-		timeout := time.NewTimer(6 * time.Second)
+		timeout := time.NewTimer(launcherShutdownTimeoutMs * time.Millisecond)
 		defer timeout.Stop()
 		select {
 		case <-server.done:

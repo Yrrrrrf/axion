@@ -91,6 +91,9 @@ A language helper passes its own `--types` value; type names come from `axion-db
 
 ## Local build rules
 
+The .NET, TypeScript, Python, and Go launchers use the [shared launcher contract](bindings/_shared/README.md).
+`just gen-bindings --check` verifies their generated constants against the Rust CLI.
+
 - **Build in a container.** Binaries built under Nix load from `/nix/store` and will not run
   elsewhere. Use the `rust:*-bookworm` image with a separate target directory.
 - **New version every pack.** NuGet caches by version, so a rebuilt package with the same

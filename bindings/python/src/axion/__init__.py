@@ -10,17 +10,26 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
-from typing import Literal
+from typing import Literal, NoReturn
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from ._launcher_generated import LAUNCHER
+
 Driver = Literal["postgres", "mssql"]
-__all__ = ["Axion", "AxionError", "AxionStartError", "Driver"]
+__all__ = ["Axion", "AxionError", "AxionStartError", "Driver", "docs_preset", "exec_full"]
 
 
 class AxionStartError(RuntimeError):
+    def __init__(self, message: str, code: str | None = None):
+        super().__init__(message)
+        self.code = code
+
     @property
     def address_in_use(self) -> bool:
+        if self.code is not None:
+            return self.code == LAUNCHER["AddressInUse"]
         message = str(self).lower()
         return "address already in use" in message or "eaddrinuse" in message
 
@@ -34,6 +43,59 @@ class AxionError(RuntimeError):
         self.code = code if isinstance(code, str) else None
         self.detail = body.get("detail", body) if isinstance(body, dict) else body
         super().__init__(f"Axion request failed with status {status}: {self.detail}")
+
+
+def docs_preset(name: str) -> dict[str, bool]:
+    """Return a copy of a docs preset defined by the Rust server."""
+    return dict(LAUNCHER["DocsPresets"][name])
+
+
+def _executable(override: str | Path | None = None) -> str:
+    return str(override or os.environ.get("AXION_BIN") or Path(__file__).parent / "bin/axion")
+
+
+def exec_full(args: list[str]) -> NoReturn:
+    """Replace a foreground example process with the bundled Axion CLI."""
+    executable = _executable()
+    os.execvp(executable, [executable, LAUNCHER["FullCommand"], LAUNCHER["LanguageArg"], "python", *args])
+
+
+def _startup_event(line: str, driver: Driver) -> str | AxionStartError | None:
+    if not line.startswith("{"):
+        return None
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(event, dict) or event.get("event") not in (LAUNCHER["Ready"], LAUNCHER["StartupError"]):
+        return None
+    legacy = event["event"] == LAUNCHER["Ready"] and "protocol_version" not in event
+    protocol = event.get("protocol_version")
+    if not legacy and (type(protocol) is not int or protocol != LAUNCHER["ProtocolVersion"]):
+        return AxionStartError("Unsupported Axion launcher protocol version")
+    if event["event"] == LAUNCHER["StartupError"]:
+        code, message = event.get("code"), event.get("message")
+        if not isinstance(code, str) or not code or not isinstance(message, str):
+            return AxionStartError("Invalid Axion startup error event")
+        return AxionStartError(message, code)
+    version = event.get("version")
+    if not legacy and (event.get("driver") != driver or not isinstance(version, str) or not version):
+        return AxionStartError("Axion ready event has an unexpected driver or missing version")
+    value = event.get("url")
+    if not isinstance(value, str) or not value:
+        return AxionStartError("Axion ready event is missing its URL")
+    try:
+        url = urlsplit(value)
+        port = url.port
+        host = url.hostname
+    except ValueError:
+        return AxionStartError("Axion ready event has an invalid URL")
+    if url.scheme not in ("http", "https") or not host or url.username is not None:
+        return AxionStartError("Axion ready event has an invalid HTTP URL")
+    if host in ("0.0.0.0", "::"):
+        loopback = "127.0.0.1" if host == "0.0.0.0" else "[::1]"
+        url = url._replace(netloc=f"{loopback}:{port}" if port is not None else loopback)
+    return url.geturl()
 
 
 class Axion:
@@ -55,41 +117,41 @@ class Axion:
         *,
         driver: Driver,
         schemas: list[str] | None = None,
-        listen: str = "127.0.0.1:0",
+        listen: str = LAUNCHER["DefaultBind"],
         settings: dict[str, object] | None = None,
         details: bool = False,
         summary: bool = False,
-        log_filter: str = "warn",
+        log_filter: str = LAUNCHER["DefaultLogFilter"],
         executable: str | Path | None = None,
     ) -> "Axion":
-        executable = executable or os.environ.get("AXION_BIN") or Path(__file__).parent / "bin/axion"
+        executable = _executable(executable)
         with TemporaryDirectory(prefix="axion-") as directory:
             config = Path(directory) / "server.json"
             config.write_text(json.dumps({
                 "server": {"bind": listen},
                 "database": {
-                    "driver": driver, "url_env": "AXION_DATABASE_URL", "schemas": schemas or [],
+                    "driver": driver, "url_env": LAUNCHER["DatabaseUrlEnv"], "schemas": schemas or [],
                 },
                 "api": settings or {},
             }), encoding="utf-8")
             args = [
-                str(executable), "serve", "--config", str(config), "--ready-json",
-                "--exit-on-stdin-close", "--types", "python", "--log-level", log_filter,
+                str(executable), *LAUNCHER["Args"], LAUNCHER["ConfigArg"], str(config),
+                LAUNCHER["LanguageArg"], "python", LAUNCHER["LogFilterArg"], log_filter,
             ]
             if details:
-                args.append("--details")
+                args.append(LAUNCHER["DetailsArg"])
             if summary:
-                args.append("--summary")
+                args.append(LAUNCHER["SummaryArg"])
             try:
                 process = subprocess.Popen(
                     args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=True, encoding="utf-8", errors="replace",
-                    env={**os.environ, "AXION_DATABASE_URL": database_url},
+                    env={**os.environ, LAUNCHER["DatabaseUrlEnv"]: database_url},
                 )
             except OSError as error:
                 raise AxionStartError(f"Could not run {executable}: {error}") from error
 
-            ready: Queue[str | None] = Queue()
+            ready: Queue[str | AxionStartError | None] = Queue()
             diagnostics: deque[str] = deque(maxlen=25)
             assert process.stdout is not None and process.stderr is not None
             stdout, stderr = process.stdout, process.stderr
@@ -99,14 +161,10 @@ class Axion:
                 try:
                     with stdout:
                         for line in stdout:
-                            if not found and line.startswith("{"):
-                                with suppress(json.JSONDecodeError):
-                                    event = json.loads(line)
-                                    if (isinstance(event, dict) and event.get("event") == "ready"
-                                            and isinstance(event.get("url"), str) and event["url"]):
-                                        found = True
-                                        ready.put(event["url"])
-                                        continue
+                            if not found and (event := _startup_event(line, driver)) is not None:
+                                found = True
+                                ready.put(event)
+                                continue
                             print(line, end="", flush=True)
                 finally:
                     if not found:
@@ -123,7 +181,9 @@ class Axion:
             try:
                 for reader in readers:
                     reader.start()
-                url = ready.get(timeout=60)
+                url = ready.get(timeout=LAUNCHER["StartupTimeoutMs"] / 1000)
+                if isinstance(url, AxionStartError):
+                    raise url
                 if url is None:
                     server.close()
                     detail = "".join(diagnostics).strip()
@@ -133,7 +193,8 @@ class Axion:
             except BaseException as error:
                 server.close()
                 if isinstance(error, Empty):
-                    raise AxionStartError("Axion did not report readiness within 60 seconds") from error
+                    timeout = LAUNCHER["StartupTimeoutMs"] / 1000
+                    raise AxionStartError(f"Axion did not report readiness within {timeout:g} seconds") from error
                 raise
 
     def request(
@@ -165,7 +226,7 @@ class Axion:
         with suppress(BrokenPipeError):
             self._process.stdin.close()
         try:
-            self._process.wait(timeout=6)
+            self._process.wait(timeout=LAUNCHER["ShutdownTimeoutMs"] / 1000)
         except subprocess.TimeoutExpired:
             self._process.kill()
             self._process.wait()

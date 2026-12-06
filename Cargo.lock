@@ -468,6 +468,7 @@ dependencies = [
  "axion",
  "axion-codegen",
  "clap",
+ "dotenvy",
  "mimalloc",
  "pretty_assertions",
  "reqwest 0.12.28",

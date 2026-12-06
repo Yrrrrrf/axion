@@ -586,6 +586,7 @@ fn serve_launcher_contract() {
         .args(["serve", "--ready-json", "--exit-on-stdin-close"])
         .args(["--log-level", "warn", "--config"])
         .arg(&cfg)
+        .args(["--bind", "0.0.0.0:0"])
         .env("LAUNCHER_DB", "sqlite::memory:")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -601,9 +602,11 @@ fn serve_launcher_contract() {
         .unwrap();
     let ready: serde_json::Value = serde_json::from_str(&line).expect("ready line is JSON");
     assert_eq!(ready["event"], "ready");
+    assert_eq!(ready["protocol_version"], 1);
     assert_eq!(ready["driver"], "sqlite");
     assert_eq!(ready["version"], env!("CARGO_PKG_VERSION"));
     let url = ready["url"].as_str().unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
 
     let client = reqwest::blocking::Client::new();
     let spec = client
@@ -626,6 +629,22 @@ fn serve_launcher_contract() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(server.wait().unwrap().success());
+
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let failed = Command::new(axion_bin())
+        .args(["serve", "--ready-json", "--log-level", "warn", "--config"])
+        .arg(&cfg)
+        .arg("--bind")
+        .arg(occupied.local_addr().unwrap().to_string())
+        .env("LAUNCHER_DB", "sqlite::memory:")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let event: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(event["protocol_version"], 1);
+    assert_eq!(event["event"], "startup_error");
+    assert_eq!(event["code"], "address_in_use");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("failed to bind listener"));
 
     // Each report flag adds its part; a closed stdin ends the server after it is ready.
     for (flag, routes, links) in [("--details", true, false), ("--summary", false, true)] {
@@ -725,27 +744,91 @@ fn serve_config_rejects_unknown_keys_and_disabled_drivers() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The committed C# option types and settings schema must match `ServerSettings`.
+/// The committed settings and launcher artifacts must match the CLI.
 #[cfg(feature = "serve")]
 #[test]
 fn committed_setting_artifacts_are_current() {
-    let dotnet = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bindings/dotnet");
-    for (target, file) in [
-        ("settings-schema", "settings.schema.json"),
-        ("csharp-options", "Axion.Core/GeneratedOptions.g.cs"),
+    let bindings = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bindings");
+    for (target, file, recipe) in [
+        ("settings-schema", "dotnet/settings.schema.json", "gen"),
+        (
+            "csharp-options",
+            "dotnet/Axion.Core/GeneratedOptions.g.cs",
+            "gen",
+        ),
+        ("launcher-contract", "_shared/launcher.json", "gen-bindings"),
     ] {
         let out = Command::new(axion_bin())
             .args(["generate", "--target", target, "--check", "--out"])
-            .arg(dotnet.join(file))
+            .arg(bindings.join(file))
             .output()
             .unwrap();
         assert_eq!(
             out.status.code(),
             Some(0),
-            "run `just gen`: {}",
+            "run `just {recipe}`: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn full_loads_environment_and_serves_with_the_launcher() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let envfile = dir.path().join("explicit.env");
+    fs::write(
+        &envfile,
+        "DATABASE_URL=sqlite::memory:\nAXION_SCHEMAS=main\n",
+    )
+    .unwrap();
+    let mut server = Command::new(axion_bin())
+        .current_dir(dir.path())
+        .args(["full", "--env-file"])
+        .arg(&envfile)
+        .args([
+            "--driver",
+            "sqlite",
+            "--listen",
+            "127.0.0.1:0",
+            "--types",
+            "go",
+            "--no-docs",
+            "--ready-json",
+            "--exit-on-stdin-close",
+        ])
+        .env("DATABASE_URL", "invalid")
+        .env_remove("AXION_SCHEMAS")
+        .env("RUST_LOG", "warn")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = Vec::new();
+    let mut ready = false;
+    for line in BufReader::new(server.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if line.starts_with('{') {
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(event["event"], "ready");
+            assert_eq!(event["driver"], "sqlite");
+            ready = true;
+            break;
+        }
+        output.push(line);
+    }
+    assert!(ready);
+    assert!(
+        output
+            .iter()
+            .any(|line| line == "Discovering schemas: main")
+    );
+    assert!(output.iter().any(|line| line.contains("SQL → Go")));
+    assert!(!output.iter().any(|line| line.contains("Docs (Scalar)")));
+    drop(server.stdin.take());
+    assert!(server.wait().unwrap().success());
 }
 
 /// Every type the startup report names for a language is one that language's generator declares.

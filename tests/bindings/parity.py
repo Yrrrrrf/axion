@@ -11,10 +11,13 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
+import tomllib
 from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -103,7 +106,7 @@ def observe(command, mode, docs, envfile, schema, work, language):
     stdout = work / "stdout.log"
     stderr = work / "stderr.log"
     env = {key: val for key, val in os.environ.items() if key != "AXION_BIN"}
-    env.update(DATABASE_URL="replaced by env file", NO_COLOR="1", RUST_LOG="info")
+    env.update(DATABASE_URL="replaced by env file", AXION_DRIVER="", NO_COLOR="1", RUST_LOG="info")
     with stdout.open("w") as output, stderr.open("w") as errors:
         process = subprocess.Popen(
             [*command, str(envfile), "--schemas", schema, "--listen", "127.0.0.1:0", *mode],
@@ -164,37 +167,56 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rust", type=Path, default=ROOT / "target/debug/examples/full")
     parser.add_argument("--csharp", type=Path, default=ROOT / "bindings/dotnet/dist/parity-csharp/full")
+    parser.add_argument("--csharp-probe", type=Path, help="published tests/bindings/probes/launcher.cs")
     parser.add_argument("--npm", type=Path)
     parser.add_argument("--wheel", type=Path)
     parser.add_argument("--go-package", type=Path)
+    parser.add_argument("--launcher-only", action="store_true", help="skip the live database fixtures")
     args = parser.parse_args()
     if not (args.npm or args.wheel or args.go_package):
         parser.error("provide at least one of --npm, --wheel, or --go-package")
     with TemporaryDirectory(prefix="axion-parity-") as directory:
         work = Path(directory)
         languages = []
+        probes = []
+        probe_dir = ROOT / "tests/bindings/probes"
+        if args.csharp_probe:
+            probes.append(("C#", [str(args.csharp_probe.resolve())]))
         if args.npm:
             subprocess.run(["npm", "install", "--prefix", directory, str(args.npm.resolve())], check=True)
             shutil.copy(ROOT / "bindings/typescript/examples/full.ts", work)
+            shutil.copy(probe_dir / "launcher.ts", work)
             languages.append(("TypeScript", ["node", "full.ts"]))
+            probes.append(("TypeScript", ["node", "launcher.ts"]))
         if args.wheel:
             python = work / ".venv/bin/python"
             subprocess.run(["uv", "venv", str(work / ".venv")], check=True)
             subprocess.run(["uv", "pip", "install", "--python", str(python), str(args.wheel.resolve())], check=True)
             shutil.copy(ROOT / "bindings/python/examples/full.py", work)
+            shutil.copy(probe_dir / "launcher.py", work)
             languages.append(("Python", [str(python), "full.py"]))
+            probes.append(("Python", [str(python), "launcher.py"]))
         if args.go_package:
-            languages.append(("Go", [str(build_go_example(args.go_package, work))]))
+            example, probe = build_go_examples(args.go_package, work, probe_dir / "launcher.go")
+            languages.append(("Go", [str(example)]))
+            probes.append(("Go", [str(probe)]))
+        check_launchers(probes, work)
+        if args.launcher_only:
+            return
         for driver, reference, baseline in [("postgres", "Rust", args.rust), ("mssql", "C#", args.csharp)]:
             with fixture(driver) as (url, schema):
                 envfile = work / "database.env"
                 envfile.write_text(f'DATABASE_URL="{url}"\n')
                 envfile.chmod(0o600)
+                alias_file = work / "database-aliases.env"
+                alias_file.write_text(database_aliases(driver, url))
+                alias_file.chmod(0o600)
                 for mode, docs in MODES:
                     expected = observe([str(baseline.resolve())], mode, docs, envfile, schema, work, reference)
                     for language, command in languages:
                         actual = observe(
-                            [*command, "--driver", driver], mode, docs, envfile, schema, work, language,
+                            [*command, "--driver", driver], mode, docs,
+                            alias_file if "--full" in mode else envfile, schema, work, language,
                         )
                         for key, value in expected.items():
                             if value != actual[key]:
@@ -207,7 +229,65 @@ def main():
                         print(f"{language} matches {reference} on {driver}: {' '.join(mode)}", flush=True)
 
 
-def build_go_example(archive_path: Path, work: Path) -> Path:
+def database_aliases(driver: str, url: str) -> str:
+    if driver == "postgres":
+        pg = urlsplit(url)
+        values = dict(
+            DATABASE_URL="", DB_OWNER_ADMIN=pg.username, DB_OWNER_PWORD=pg.password,
+            DB_HOST=pg.hostname, DB_PORT=pg.port, DB_NAME=pg.path.removeprefix("/"),
+        )
+    else:
+        parts = dict(part.split("=", 1) for part in url.split(";"))
+        values = dict(
+            DATABASE_URL="", MSSQL_URL="", DB_SERVER=parts["Server"],
+            DB_USER=parts["User Id"], DB_PASSWORD=parts["Password"], DB_NAME=parts["Database"],
+            DB_ENCRYPT=parts["Encrypt"], DB_TRUST_CERTIFICATE=parts["TrustServerCertificate"],
+        )
+    return "".join(f'{key}="{value}"\n' for key, value in values.items())
+
+
+def check_launchers(languages, work: Path):
+    contract = ROOT / "bindings/_shared/launcher.json"
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    executable = work / "axion-mssql"
+    executable.write_text(f"#!{sys.executable}\n" + (ROOT / "tests/bindings/launcher_child.py").read_text())
+    executable.chmod(0o755)
+    record = work / "launcher-record.jsonl"
+    language_ids = {"TypeScript": "typescript", "Python": "python", "Go": "go", "C#": "csharp"}
+    failures = {
+        "version": "Unsupported Axion launcher protocol version",
+        "driver": "unexpected driver",
+        "url": "invalid HTTP URL",
+        "occupied": "fixture bind conflict",
+        "unavailable": "fixture address already in use text",
+    }
+    for language, command in languages:
+        env = {
+            **os.environ, "AXION_BIN": str(executable), "AXION_BIN_DIR": str(work),
+            "DATABASE_URL": "mock-database-credential", "AXION_TEST_CONTRACT": str(contract),
+            "AXION_TEST_RECORD": str(record), "AXION_TEST_VERSION": version,
+            "AXION_TEST_LANGUAGE": language_ids[language],
+        }
+        for case in (*failures, "ready", "legacy"):
+            record.write_text("")
+            result = subprocess.run(
+                command, cwd=work, env={**env, "AXION_TEST_CASE": case},
+                capture_output=True, text=True, timeout=15,
+            )
+            output = result.stdout + result.stderr
+            attempt, *events = map(json.loads, record.read_text().splitlines())
+            assert attempt[0] == "127.0.0.1:0" and not Path(attempt[1]).exists()
+            if case in failures:
+                assert result.returncode == 1 and failures[case] in output, (language, case, output)
+                flag = "true" if case == "occupied" else "false"
+                assert f"occupied={flag}" in output, (language, case, output)
+            else:
+                assert result.returncode == 0 and '{"note":"ready"}' in output, (language, case, output)
+                assert "http://127.0.0.1:12345" in output and events == ["stdin closed"], (language, case, output)
+        print(f"{language} launcher contract passed", flush=True)
+
+
+def build_go_examples(archive_path: Path, work: Path, probe_source: Path) -> tuple[Path, Path]:
     dependency = work / "go-dependency"
     with tarfile.open(archive_path) as archive:
         archive.extractall(dependency, filter="data")
@@ -217,14 +297,16 @@ def build_go_example(archive_path: Path, work: Path) -> Path:
     consumer = work / "go-consumer"
     consumer.mkdir()
     shutil.copy(module_dir / "examples/full.go", consumer)
-    binary = work / "full-go"
+    shutil.copy(probe_source, consumer)
+    example, probe = work / "full-go", work / "launcher-go"
     for command in [
         ["mod", "init", "axion-parity"],
         ["mod", "edit", f"-require={module}@v0.0.0", f"-replace={module}={module_dir}"],
-        ["build", "-o", str(binary), "."],
+        ["build", "-o", str(example), "full.go"],
+        ["build", "-o", str(probe), "launcher.go"],
     ]:
         subprocess.run(["go", *command], cwd=consumer, env={**os.environ, "GOWORK": "off"}, check=True)
-    return binary
+    return example, probe
 
 
 if __name__ == "__main__":

@@ -13,3 +13,8 @@ import 'scripts/dotnet.just'
 [script('bash')]
 pkg-bindings target="all":
     bash bindings/pack.sh {{quote(target)}}
+
+# Generate the launcher contract and binding constants, or pass --check.
+[group('bindings')]
+gen-bindings *args:
+    ^uv run --no-project bindings/_shared/generate.py {{args}}
