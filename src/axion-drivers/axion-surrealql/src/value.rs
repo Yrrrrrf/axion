@@ -21,12 +21,17 @@ pub(crate) fn json_to_surreal_for_column(
     col: Option<&axion_db::contract::Column>,
 ) -> Result<SurrealValue, EngineError> {
     match col {
+        Some(c) if value.is_null() && optional_record(c) => Ok(SurrealValue::None),
         Some(c) => {
             let default_table = col_target_table(Some(c));
             json_to_surreal_for_type(value, &c.logical_type, default_table)
         }
         None => Ok(json_to_surreal_untyped(value)),
     }
+}
+
+fn optional_record(column: &axion_db::contract::Column) -> bool {
+    column.is_nullable && is_record_logical_type(&column.logical_type)
 }
 
 fn is_record_logical_type(ty: &LogicalType) -> bool {
@@ -211,6 +216,27 @@ pub(crate) fn surreal_record_to_json(
         }
         other => Ok(surreal_value_to_json(other, None)),
     }
+}
+
+/// Expose absent optional record references as JSON null when the field was selected.
+pub(crate) fn selected_record_to_json(
+    value: SurrealValue,
+    resource: &Resource,
+    projection: &[Vec<String>],
+) -> Result<JsonValue, EngineError> {
+    let mut row = surreal_record_to_json(value, Some(resource))?;
+    if let JsonValue::Object(ref mut fields) = row {
+        for column in resource.columns.iter().filter(|column| {
+            optional_record(column)
+                && (projection.is_empty()
+                    || projection
+                        .iter()
+                        .any(|path| path.first() == Some(&column.name)))
+        }) {
+            fields.entry(column.name.clone()).or_insert(JsonValue::Null);
+        }
+    }
+    Ok(row)
 }
 
 pub(crate) fn surreal_value_to_json(value: SurrealValue, _ty: Option<&LogicalType>) -> JsonValue {

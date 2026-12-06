@@ -17,6 +17,7 @@ pub(crate) fn map_surreal_error(err: surrealdb::Error) -> EngineError {
     if msg.contains("already exists")
         || msg.contains("already contains")
         || msg.contains("unique index")
+        || msg.contains("check constraint failed:")
     {
         return EngineError::Conflict;
     }

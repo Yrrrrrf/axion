@@ -8,7 +8,7 @@ use crate::{
     },
     value::{
         extract_identity_record_id, json_to_surreal_for_column, parse_record_id,
-        surreal_record_to_json,
+        selected_record_to_json,
     },
 };
 use axion_db::{
@@ -86,9 +86,10 @@ pub(crate) async fn execute_create(
     let val: SurrealValue = response.take(0).map_err(map_surreal_error)?;
     match val {
         SurrealValue::None | SurrealValue::Null => Ok(BackendResult::Record(None)),
-        other => Ok(BackendResult::Record(Some(surreal_record_to_json(
+        other => Ok(BackendResult::Record(Some(selected_record_to_json(
             other,
-            Some(resource),
+            resource,
+            &[],
         )?))),
     }
 }
@@ -109,9 +110,10 @@ pub(crate) async fn execute_update(
         let val: SurrealValue = response.take(0).map_err(map_surreal_error)?;
         return match val {
             SurrealValue::None | SurrealValue::Null => Ok(BackendResult::Record(None)),
-            other => Ok(BackendResult::Record(Some(surreal_record_to_json(
+            other => Ok(BackendResult::Record(Some(selected_record_to_json(
                 other,
-                Some(resource),
+                resource,
+                &[],
             )?))),
         };
     }
@@ -168,9 +170,10 @@ pub(crate) async fn execute_update(
     let val: SurrealValue = response.take(result_idx).map_err(map_surreal_error)?;
     match val {
         SurrealValue::None | SurrealValue::Null => Ok(BackendResult::Record(None)),
-        other => Ok(BackendResult::Record(Some(surreal_record_to_json(
+        other => Ok(BackendResult::Record(Some(selected_record_to_json(
             other,
-            Some(resource),
+            resource,
+            &[],
         )?))),
     }
 }

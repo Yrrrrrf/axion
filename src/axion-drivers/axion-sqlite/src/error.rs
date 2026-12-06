@@ -14,7 +14,7 @@ pub(crate) fn sqlx_err(error: sqlx::Error) -> EngineError {
             || db_err.is_check_violation()
             || db_err
                 .code()
-                .is_some_and(|c| c.starts_with("23") || c == "1299")
+                .is_some_and(|c| c.starts_with("23") || matches!(c.as_ref(), "1299" | "1811"))
         {
             return EngineError::Conflict;
         }

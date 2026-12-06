@@ -8,7 +8,9 @@ use axion_db::engine::EngineError;
 pub(crate) fn tiberius_err(error: tiberius::error::Error) -> EngineError {
     if let tiberius::error::Error::Server(ref token) = error {
         let code = token.code();
-        if matches!(code, 2601 | 2627 | 547) {
+        if matches!(code, 2601 | 2627 | 547)
+            || (code >= 50000 && token.message().starts_with("Check constraint failed:"))
+        {
             return EngineError::Conflict;
         }
         if matches!(code, 1205 | 1222 | 4060 | 40197 | 40501 | 40613 | 49918) {

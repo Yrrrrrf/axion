@@ -6,7 +6,7 @@ use crate::{
         builder::{QueryRunner, alloc_param, escape_ident},
         filter::{append_filters, append_order_by, append_pagination},
     },
-    value::{extract_identity_record_id, surreal_record_to_json},
+    value::{extract_identity_record_id, selected_record_to_json},
 };
 use axion_db::{
     contract::{Operation, Resource},
@@ -82,7 +82,7 @@ pub(crate) async fn execute_read(
     let rows: Vec<SurrealValue> = response.take(0).map_err(map_surreal_error)?;
     let json_rows = rows
         .into_iter()
-        .map(|v| surreal_record_to_json(v, Some(resource)))
+        .map(|v| selected_record_to_json(v, resource, &operation.query.projection))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(BackendResult::Rows(json_rows))
 }
@@ -98,7 +98,7 @@ pub(crate) async fn execute_read_raw(
     let rows: Vec<SurrealValue> = response.take(0).map_err(map_surreal_error)?;
     let json_rows = rows
         .into_iter()
-        .map(|v| surreal_record_to_json(v, Some(resource)))
+        .map(|v| selected_record_to_json(v, resource, &operation.query.projection))
         .collect::<Result<Vec<_>, _>>()?;
     if operation.query.result.cardinality == "one" {
         return match json_rows.as_slice() {
