@@ -116,6 +116,78 @@ impl BackendTransaction for MssqlUnit {
     }
 
     async fn rollback(mut self: Box<Self>) -> Result<(), EngineError> {
-        self.finish("ROLLBACK TRANSACTION").await
+        // A failing trigger can already have rolled back the transaction.
+        self.finish("IF XACT_STATE() <> 0 ROLLBACK TRANSACTION")
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::parse_config;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable SQL Server set via AXION_TEST_MSSQL_URL"]
+    async fn rollback_reuses_connection_after_server_ends_transaction() {
+        let url = std::env::var("AXION_TEST_MSSQL_URL").expect("set AXION_TEST_MSSQL_URL");
+        let manager = MssqlConnectionManager::new(parse_config(&url).unwrap());
+        let pool = bb8::Pool::builder()
+            .max_size(1)
+            .build(manager)
+            .await
+            .unwrap();
+
+        for server_rolled_back in [false, true] {
+            let mut conn = pool.get_owned().await.unwrap();
+            conn.dirty = true;
+            let row = conn
+                .client
+                .simple_query(
+                    "BEGIN TRANSACTION; \
+                     EXEC sys.sp_set_session_context @key = N'axion_test', @value = N'set'; \
+                     SELECT CAST(@@SPID AS int) AS session_id",
+                )
+                .await
+                .unwrap()
+                .into_row()
+                .await
+                .unwrap()
+                .unwrap();
+            let session_id = row.get::<i32, _>("session_id").unwrap();
+            if server_rolled_back {
+                conn.client
+                    .simple_query("ROLLBACK TRANSACTION")
+                    .await
+                    .unwrap()
+                    .into_results()
+                    .await
+                    .unwrap();
+            }
+            Box::new(MssqlUnit {
+                conn,
+                session_keys: vec!["axion_test".into()],
+            })
+            .rollback()
+            .await
+            .unwrap();
+
+            let mut conn = pool.get().await.unwrap();
+            let row = conn
+                .client
+                .simple_query(
+                    "SELECT CAST(@@SPID AS int) AS session_id, @@TRANCOUNT AS tx_count, \
+                     CAST(SESSION_CONTEXT(N'axion_test') AS nvarchar(10)) AS context_value",
+                )
+                .await
+                .unwrap()
+                .into_row()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.get::<i32, _>("session_id"), Some(session_id));
+            assert_eq!(row.get::<i32, _>("tx_count"), Some(0));
+            assert_eq!(row.get::<&str, _>("context_value"), None);
+        }
     }
 }

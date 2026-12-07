@@ -12,7 +12,8 @@ use std::str::FromStr;
 use surrealdb::types::{
     Array as SurrealArray, Bytes as SurrealBytes, Datetime as SurrealDatetime,
     Decimal as SurrealDecimal, Number as SurrealNumber, Object as SurrealObject, RecordId,
-    RecordIdKey, Set as SurrealSet, ToSql, Uuid as SurrealUuid, Value as SurrealValue,
+    RecordIdKey, Set as SurrealSet, Time as SurrealTime, ToSql, Uuid as SurrealUuid,
+    Value as SurrealValue,
 };
 
 /// Convert a JSON value into a typed [`SurrealValue`] guided by an optional [`axion_db::contract::Column`].
@@ -103,6 +104,14 @@ pub(crate) fn json_to_surreal_for_type(
             Ok(SurrealValue::Datetime(SurrealDatetime::from(
                 dt.with_timezone(&chrono::Utc),
             )))
+        }
+        "time" => {
+            let time = value
+                .as_str()
+                .ok_or_else(|| EngineError::invalid("Expected time string"))?
+                .parse::<SurrealTime>()
+                .map_err(|_| EngineError::invalid("Invalid time value"))?;
+            Ok(SurrealValue::Time(time))
         }
         "uuid" => {
             let s = value
@@ -395,6 +404,21 @@ fn unescape_table_part(s: &str) -> String {
 mod tests {
     use super::*;
     use axion_db::engine::EngineError;
+
+    #[test]
+    fn time_values_bind_as_native_times() {
+        let ty = LogicalType {
+            kind: "time".into(),
+            ..Default::default()
+        };
+        let value = JsonValue::String("00:05:00.1".into());
+        let binding = json_to_surreal_for_type(&value, &ty, None).unwrap();
+        assert_eq!(binding, SurrealValue::Time("00:05:00.1".parse().unwrap()));
+        assert!(matches!(
+            json_to_surreal_for_type(&JsonValue::String("25:00:00".into()), &ty, None),
+            Err(EngineError::Invalid(_))
+        ));
+    }
 
     #[test]
     fn parse_record_id_rejects_cross_table_escape() {

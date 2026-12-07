@@ -27,6 +27,7 @@ pub(crate) async fn execute_create(
     let mut explicit_id: Option<RecordId> = None;
     let mut relation_in: Option<RecordId> = None;
     let mut relation_out: Option<RecordId> = None;
+    let mut time_fields = Vec::new();
 
     let is_relation = is_relation_resource(resource);
 
@@ -53,31 +54,42 @@ pub(crate) async fn execute_create(
             relation_out = Some(parse_record_id(s, col_target_table(col))?);
             continue;
         }
-        let converted = json_to_surreal_for_column(val, col)?;
+        let mut converted = json_to_surreal_for_column(val, col)?;
+        if bind_time_as_text(&mut converted) {
+            let field = escape_ident(name);
+            time_fields.push(format!("{field}: type::time($content.{field})"));
+        }
         content.insert(name.clone(), converted);
     }
 
+    let content_expr = if time_fields.is_empty() {
+        "$content".to_owned()
+    } else {
+        format!("object::extend($content, {{{}}})", time_fields.join(", "))
+    };
     let sql = if is_relation && let (Some(in_id), Some(out_id)) = (relation_in, relation_out) {
         params.insert("rel_in", SurrealValue::RecordId(in_id));
         params.insert("rel_out", SurrealValue::RecordId(out_id));
         params.insert("content", SurrealValue::Object(content));
         if let Some(id) = explicit_id {
             params.insert("target_id", SurrealValue::RecordId(id));
-            "RELATE ONLY $rel_in->$target_id->$rel_out CONTENT $content RETURN AFTER;".to_owned()
+            format!(
+                "RELATE ONLY $rel_in->$target_id->$rel_out CONTENT {content_expr} RETURN AFTER;"
+            )
         } else {
             format!(
-                "RELATE ONLY $rel_in->{}->$rel_out CONTENT $content RETURN AFTER;",
+                "RELATE ONLY $rel_in->{}->$rel_out CONTENT {content_expr} RETURN AFTER;",
                 escape_ident(&resource.name)
             )
         }
     } else if let Some(id) = explicit_id {
         params.insert("target_id", SurrealValue::RecordId(id));
         params.insert("content", SurrealValue::Object(content));
-        "CREATE ONLY $target_id CONTENT $content RETURN AFTER;".to_owned()
+        format!("CREATE ONLY $target_id CONTENT {content_expr} RETURN AFTER;")
     } else {
         params.insert("content", SurrealValue::Object(content));
         format!(
-            "CREATE ONLY {} CONTENT $content RETURN AFTER;",
+            "CREATE ONLY {} CONTENT {content_expr} RETURN AFTER;",
             escape_ident(&resource.name)
         )
     };
@@ -118,23 +130,27 @@ pub(crate) async fn execute_update(
         };
     }
 
-    let (sql, result_idx) = match (!operation.values.is_empty(), !operation.unset.is_empty()) {
-        (true, false) => {
-            let mut assignments = Vec::with_capacity(operation.values.len());
-            for (idx, (name, val)) in operation.values.iter().enumerate() {
-                let key = format!("v{idx}");
-                let converted = json_to_surreal_for_column(val, resource.column(name))?;
-                params.insert(key.clone(), converted);
-                assignments.push(format!("{} = ${key}", escape_ident(name)));
-            }
-            (
-                format!(
-                    "UPDATE ONLY $target_id SET {} RETURN AFTER;",
-                    assignments.join(", ")
-                ),
-                0usize,
-            )
-        }
+    let mut assignments = Vec::with_capacity(operation.values.len());
+    for (idx, (name, val)) in operation.values.iter().enumerate() {
+        let key = format!("v{idx}");
+        let mut converted = json_to_surreal_for_column(val, resource.column(name))?;
+        let expr = if bind_time_as_text(&mut converted) {
+            format!("type::time(${key})")
+        } else {
+            format!("${key}")
+        };
+        params.insert(key, converted);
+        assignments.push(format!("{} = {expr}", escape_ident(name)));
+    }
+
+    let (sql, result_idx) = match (!assignments.is_empty(), !operation.unset.is_empty()) {
+        (true, false) => (
+            format!(
+                "UPDATE ONLY $target_id SET {} RETURN AFTER;",
+                assignments.join(", ")
+            ),
+            0usize,
+        ),
         (false, true) => {
             let fields: Vec<String> = operation.unset.iter().map(|f| escape_ident(f)).collect();
             (
@@ -146,13 +162,6 @@ pub(crate) async fn execute_update(
             )
         }
         (true, true) => {
-            let mut assignments = Vec::with_capacity(operation.values.len());
-            for (idx, (name, val)) in operation.values.iter().enumerate() {
-                let key = format!("v{idx}");
-                let converted = json_to_surreal_for_column(val, resource.column(name))?;
-                params.insert(key.clone(), converted);
-                assignments.push(format!("{} = ${key}", escape_ident(name)));
-            }
             let fields: Vec<String> = operation.unset.iter().map(|f| escape_ident(f)).collect();
             (
                 format!(
@@ -175,6 +184,17 @@ pub(crate) async fn execute_update(
             resource,
             &[],
         )?))),
+    }
+}
+
+// The SDK's CBOR requests transport Time as Duration. Bind the validated time as text and
+// cast it in SurrealQL so the schema receives a time on both remote and embedded connections.
+fn bind_time_as_text(value: &mut SurrealValue) -> bool {
+    if let SurrealValue::Time(time) = value {
+        *value = SurrealValue::String(time.to_string());
+        true
+    } else {
+        false
     }
 }
 
