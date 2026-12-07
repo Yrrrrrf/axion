@@ -1,0 +1,12 @@
+[server]
+bind = "127.0.0.1:0"
+grpc_bind = "127.0.0.1:0"
+
+[database]
+driver = "surrealql"
+url_env = "DATABASE_URL"
+namespace = "a_hub"
+database = "a_hub"
+
+[api]
+exclude_resources = ["a_hub.internal__schedule_slot", "a_hub.internal__room_totals"]

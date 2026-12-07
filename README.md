@@ -90,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
 | `postgres` | Yes | PostgreSQL driver (`axion_db::driver::postgresql`) |
 | `sqlite` | Yes | SQLite driver (`axion_db::driver::sqlite`) |
 | `display` | Yes | Terminal SQL → Rust schema/type tables (`owo-colors`, `comfy-table`) |
-| `turso` | No | Turso Database v0.7.2 driver (`STRICT` tables, `F32_BLOB` vectors, MVCC) |
+| `turso` | No | Turso Database v0.8.4 driver (`STRICT` tables, `F32_BLOB` vectors, MVCC) |
 | `surrealql` | No | SurrealDB 4.0.1 remote client (`ws://`, `http://`, graph `TYPE RELATION` edges, `UNSET`) |
 | `surrealql-mem` | No | Adds embedded in-memory SurrealDB (`kv-mem`) on top of `surrealql` |
 | `mssql` | No | Microsoft SQL Server driver (`tiberius`, `bb8` pool, ADO.NET connection strings) |
@@ -174,7 +174,7 @@ examples with the Rust and C# examples.
 | [docs/drivers.md](docs/drivers.md) | Driver parity matrix and backend notes (PostgreSQL, SQL Server, SQLite, Turso, SurrealDB) |
 | [docs/packaging.md](docs/packaging.md) | Native binary and polyglot package build & release pipeline |
 | [benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md) | 5-database HTTP parity and throughput benchmark runbook |
-| [tests/bindings/README.md](tests/bindings/README.md) | Cross-language binding parity test harness |
+| [tests/bindings/README.md](tests/bindings/README.md) | `just verify-ahub` for the installed bindings across five engines, plus foreground launcher parity |
 | [resources/attributions.md](resources/attributions.md) | Project asset attributions |
 
 Run the test suite with:

@@ -99,3 +99,21 @@ bench *args:
         ^cargo run --release --bin bench -- ...$forwarded
     }
 
+[doc('Build and verify the Rust CLI and installed bindings against disposable A-Hub databases')]
+[group('test')]
+[script]
+[positional-arguments]
+verify-ahub *args:
+    def --wrapped main [...args: string] {
+        ^uv run --no-project python -B tests/bindings/ahub.py ...$args
+    }
+
+[doc('Rehearse the PostgreSQL pilot with packaged Axion, role isolation, and restart tests')]
+[group('test')]
+[script]
+[positional-arguments]
+verify-postgres-pilot *args:
+    def --wrapped main [...args: string] {
+        ^uv run --no-project python -B tests/bindings/postgres_pilot.py ...$args
+    }
+

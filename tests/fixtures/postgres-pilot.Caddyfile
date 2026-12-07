@@ -1,0 +1,36 @@
+{
+    admin off
+    auto_https off
+    servers {
+        protocols h1 h2
+    }
+}
+
+https://:8443 {
+    tls /pilot-tls/edge.crt /pilot-tls/edge.key
+    @admin path /health/cache /health/clear-cache /axion.v1.EngineService/ReloadCache
+    @grpc path /axion.v1.EngineService/* /grpc.health.v1.Health/*
+    @a header Authorization "Bearer {$PILOT_TOKEN_A}"
+    @b header Authorization "Bearer {$PILOT_TOKEN_B}"
+
+    route {
+        respond @admin 403
+        handle @a {
+            reverse_proxy @grpc h2c://pilot-a:50051 {
+                header_up -Authorization
+            }
+            reverse_proxy pilot-a:8080 {
+                header_up -Authorization
+            }
+        }
+        handle @b {
+            reverse_proxy @grpc h2c://pilot-b:50051 {
+                header_up -Authorization
+            }
+            reverse_proxy pilot-b:8080 {
+                header_up -Authorization
+            }
+        }
+        respond 401
+    }
+}

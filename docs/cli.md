@@ -57,6 +57,15 @@ cors = true
 # See bindings/dotnet/settings.schema.json for all supported [api] keys
 ```
 
+Use `exclude_resources` under `[api]` to keep database helpers out of REST and gRPC. For example, an A-Hub SurrealDB configuration can hide the scheduling guard and the intermediate reporting view while leaving them available to database triggers and routines.
+
+```toml
+[api]
+exclude_resources = ["a_hub.internal__schedule_slot", "a_hub.internal__room_totals"]
+```
+
+The [A-Hub test config](../tests/fixtures/ahub-surrealdb.toml) runs both listeners with this policy.
+
 **Precedence:** CLI flags (`--bind`, `--grpc-bind`, `--proto-lock`, `--log-level`) override config file values, which override `GeneratedOptions::default()`.
 
 ---
