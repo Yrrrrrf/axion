@@ -95,6 +95,7 @@ async fn main() -> anyhow::Result<()> {
 | `surrealql-mem` | No | Adds embedded in-memory SurrealDB (`kv-mem`) on top of `surrealql` |
 | `mssql` | No | Microsoft SQL Server driver (`tiberius`, `bb8` pool, ADO.NET connection strings) |
 | `macros` | Yes | `#[derive(AxionResource)]`, `#[axion_routine]` and the authorizer/context macros |
+| `grpc` | No | Standalone gRPC server (`axion-grpc`: `EngineService`, typed Protobuf3 services, `grpc.health.v1`, `grpc.reflection.v1`) |
 | `compression` | No | Compressed responses |
 | `metrics` | No | Prometheus metrics at `/metrics` |
 | `settings` | No | `ServerSettings`: every option from TOML or JSON, as the CLI and .NET packages use |
@@ -126,22 +127,33 @@ SQL and Rust types, routines, triggers, the route tree and the counts per schema
 tables it shows one line per table; `full_report` lists every column and route. Colors turn off when
 the output is not a terminal, or with `NO_COLOR`.
 
-### Typed clients
+### Typed clients & Protobuf schemas
 
 ```sh
 axion generate --graph axion.schema.json --target typescript --out src/axion.d.ts
 axion generate --graph axion.schema.json --target client     --out src/axion-client.ts
 axion generate --graph axion.schema.json --target csharp     --out Data/Axion.g.cs
+axion generate --graph axion.schema.json --target proto      --out proto/schema.proto --proto-lock proto/axion-proto.lock.json
 ```
 
 Every language names its types the same way, and the startup report prints those names: `dbo.items`
 is `DboItems`, with `DboItemsCreate`, `DboItemsUpdate` and `DboItemsResource`.
 
+### gRPC (`axion-grpc`)
+
+Enable `--features grpc` to run gRPC alongside HTTP over the same `Engine` and database pool — exposing Layer 1 (`axion.v1.EngineService`), Layer 2 (schema-compiled binary Protobuf3 services with `ProtoLock` tag stability), `grpc.health.v1`, and `grpc.reflection.v1`:
+
+```sh
+axion serve --config axion.toml --grpc-bind 127.0.0.1:50051 --proto-lock proto/axion-proto.lock.json
+```
+
+See [docs/grpc.md](docs/grpc.md) for the full gRPC architecture, wire mapping, and Rust/CLI usage.
+
 ### From C# and .NET
 
 `Axion.MSSql` runs the Axion server next to your app, with a typed client and ASP.NET Core
 hosting. See [bindings/dotnet/README.md](bindings/dotnet/README.md), and
-[PACKAGING.md](PACKAGING.md) for how the packages are built.
+[docs/packaging.md](docs/packaging.md) for how the packages are built.
 
 ### From Node.js, Python, and Go
 
@@ -151,6 +163,19 @@ works with the generated client. The [Python binding](bindings/python/README.md)
 and provides a JSON HTTP client. The [Go binding](bindings/go/README.md) uses the Go standard
 library. The [cross-language example checks](tests/bindings/README.md) compare all three
 examples with the Rust and C# examples.
+
+### Documentation
+
+| Document | Contents |
+| --- | --- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | 12-crate topology, dependency DAG, SchemaGraph 1.1, and runtime internals |
+| [docs/grpc.md](docs/grpc.md) | `axion-grpc` Layer 1/2 runtime, `ProtoLock`, reflection, health, and CLI/binding usage |
+| [docs/cli.md](docs/cli.md) | `axion` CLI subcommands (`serve`, `full`, `generate`, `schema`, `db`), config, and launcher protocol |
+| [docs/drivers.md](docs/drivers.md) | Driver parity matrix and backend notes (PostgreSQL, SQL Server, SQLite, Turso, SurrealDB) |
+| [docs/packaging.md](docs/packaging.md) | Native binary and polyglot package build & release pipeline |
+| [benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md) | 5-database HTTP parity and throughput benchmark runbook |
+| [tests/bindings/README.md](tests/bindings/README.md) | Cross-language binding parity test harness |
+| [resources/attributions.md](resources/attributions.md) | Project asset attributions |
 
 Run the test suite with:
 

@@ -1,28 +1,35 @@
 # Axion v0.0.6 — Dense Technical Architecture & System Reference
 
-> **One-liner:** High-performance, driver-agnostic Rust engine that introspects live database schemas into a portable `SchemaGraph` (contract 1.1) and compiles an Axum REST + Graph + OpenAPI 3.1 API at runtime with zero ORM boilerplate, zero-copy metadata snapshots, procedural ergonomics macros, and pluggable database driver crates.
+> **One-liner:** High-performance, driver-agnostic Rust engine that introspects live database schemas into a portable `SchemaGraph` (contract 1.1) and compiles both an Axum REST + Graph + OpenAPI 3.1 API (`axion-server`) and a dual-layer gRPC + Protobuf3 API (`axion-grpc`) at runtime with zero ORM boilerplate, zero-copy metadata snapshots, procedural ergonomics macros, and pluggable database driver crates.
 
 ---
 
-## 1. Workspace Topology & Dependency DAG (11 Crates, Rust 2024 Edition)
+## 1. Workspace Topology & Dependency DAG (12 Crates, Rust 2024 Edition)
 
 ```text
 axion/
 ├── Cargo.toml                            # Workspace root (v0.0.6, resolver = "3")
-├── bindings/dotnet/                      # Axion.Core + Axion.MSSql NuGet packages: launch the native server, typed C# client, ASP.NET Core hosting (PACKAGING.md)
+├── docs/                                 # Deep-dive docs: grpc.md, cli.md, drivers.md, packaging.md
+├── bindings/                             # Polyglot native launchers sharing `_shared/launcher.json` (docs/packaging.md)
+│   ├── _shared/                          # Canonical launcher contract (`launcher.json` + `generate.py`)
+│   ├── dotnet/                           # Axion.Core + Axion.MSSql NuGet packages (Native AOT, ASP.NET Core hosting)
+│   ├── go/                               # Go module embedding the native server + HTTP/gRPC launcher
+│   ├── python/                           # Python wheel (`axion-db`) + HTTP/gRPC launcher
+│   └── typescript/                       # Node.js / TypeScript package (`@yrrrrrf/axion`) + HTTP/gRPC launcher
 └── src/
-    ├── axion-cli/                        # `axion` binary: serve (TOML/JSON settings, launcher contract), schema export, db inspect, generate
-    ├── axion-codegen/                    # TypeScript, client, C#, settings-schema and csharp-options generators from a SchemaGraph
+    ├── axion-cli/                        # `axion` binary: serve (HTTP + gRPC, TOML/JSON settings, launcher contract), full, schema export, db, generate
+    ├── axion-codegen/                    # TypeScript, client, C#, Protobuf (`--target proto`), settings-schema, csharp-options, launcher-contract generators
     ├── axion/                            # Thin public facade (re-exports, prelude, __private, macro_rules! GeneratedApiConnectExt, examples/, tests/)
     ├── axion-macros/                     # Proc-macro crate (#[axion_authorizer], #[axion_context], #[derive(AxionResource)] — ZERO runtime deps)
     ├── axion-core/
-    │   ├── axion-db/                     # Pure core: schema contract 1.1, validation, AxionResource, Engine, Driver/BackendAdapter traits, `sql` helpers for the SQL drivers (ZERO sqlx/tokio/axum/proc-macros)
-    │   └── axion-server/                 # Driver-agnostic HTTP runtime: Axum, matchit radix router, Bytes cache, ContextExtractor, modular docs/*
+    │   ├── axion-db/                     # Pure core: schema contract 1.1, validation, exposure, cursor, proto (`ProtoPlan`/`ProtoLock`), Engine, Driver/BackendAdapter traits, `sql` helpers (ZERO sqlx/tokio/axum/tonic/prost/proc-macros)
+    │   ├── axion-server/                 # Driver-agnostic HTTP runtime: Axum, matchit radix router, Bytes cache, ContextExtractor, modular docs/*
+    │   └── axion-grpc/                   # Standalone tonic/prost gRPC runtime: Layer 1 `EngineService`, Layer 2 dynamic binary Protobuf services, `grpc.health.v1`, `grpc.reflection.v1` (docs/grpc.md)
     └── axion-drivers/
         ├── axion-postgres/               # PostgreSQL driver (sqlx/postgres, catalog introspection, pool builder, RLS set_config, array/interval/routine codecs)
         ├── axion-sqlite/                 # SQLite driver (sqlx/sqlite, PRAGMA introspection, pool builder, :memory: safety, DDL constraint parsing)
         ├── axion-turso/                  # Turso v0.7.2 driver (STRICT tables, F32_BLOB(N) vectors, MVCC BusySnapshot -> Transient)
-        ├── axion-surrealql/              # SurrealDB 4.0.1 driver (INFO FOR DB/TABLE, record<T> IDs, TYPE RELATION edges, UNSET, $auth)
+        ├── axion-surrealql/              # SurrealDB 4.0.1 driver (INFO FOR DB/TABLE, record<T> IDs, TYPE RELATION edges, UNSET, $auth, PERMISSIONS NONE filtering)
         └── axion-mssql/                  # Microsoft SQL Server driver (tiberius 0.13 + rustls + bb8, sys.* introspection, OUTPUT INSERTED.*, sp_set_session_context RLS)
 ```
 
@@ -31,24 +38,27 @@ flowchart TD
     axion["axion (facade)"]
     macros["axion-macros (proc-macro = true)\nsyn + quote + proc-macro2 ONLY"]
     server["axion-server (Axum + matchit + docs/*)"]
+    grpc["axion-grpc (tonic + prost)\nLayer 1 + Layer 2 + Health + Reflection"]
     pg["axion-postgres"]
     sq["axion-sqlite"]
     tu["axion-turso"]
     su["axion-surrealql"]
     ms["axion-mssql"]
-    db["axion-db (pure contract + Engine + traits)"]
+    db["axion-db (pure contract + Engine + exposure + cursor + proto + traits)"]
 
     axion --> server & pg & sq & tu & su & ms
+    axion -. "feature `grpc` (opt-in)" .-> grpc
     axion -. "feature `macros` (default-on)" .-> macros
     server --> db
+    grpc --> db
     pg & sq & tu & su & ms --> db
 ```
 
 **Invariants:**
-- `axion-db` has **zero** driver, HTTP, runtime-executor (`tokio`), or proc-macro dependencies.
-- `axion-macros` depends **only** on `syn` (`full`), `quote`, and `proc-macro2` — zero dependency on `axion-db`, `axion-server`, `tokio`, `axum`, or any driver.
-- `axion-server` has **zero** driver dependencies — connects to any backend through `axion_db::driver::Driver` / `Engine`.
-- Driver crates depend **only** on `axion-db` + their own SDK; editing one driver never recompiles any other driver, `axion-server`, or `axion-macros`.
+- `axion-db` has **zero** driver, HTTP, gRPC (`tonic`/`prost`), runtime-executor (`tokio`), or proc-macro dependencies.
+- `axion-macros` depends **only** on `syn` (`full`), `quote`, and `proc-macro2` — zero dependency on `axion-db`, `axion-server`, `axion-grpc`, `tokio`, `axum`, or any driver.
+- `axion-server` and `axion-grpc` have **zero** driver dependencies and **zero** dependency on each other — both share `axion-db::{exposure, cursor, contract, engine}` and connect to any backend through `Engine`.
+- Driver crates depend **only** on `axion-db` + their own SDK; editing one driver never recompiles any other driver, `axion-server`, `axion-grpc`, or `axion-macros`.
 
 ---
 

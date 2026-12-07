@@ -3,8 +3,7 @@
 How a Rust change reaches a consumer in another language. Follow the stages in order and
 do not start one until the previous gate passes.
 
-**Status:** stages 0 to 6 are done and pass locally on Linux x64 with SQL Server. Stage 7 has not
-started and nothing is published.
+**Status:** stages 0 to 6 are done and pass locally on Linux x64 across `.NET`, `TypeScript`, `Python`, and `Go` (sharing [`bindings/_shared/launcher.json`](../bindings/_shared/launcher.json)). Stage 7 (public registry publishing) has not started yet.
 
 ## Shape
 
