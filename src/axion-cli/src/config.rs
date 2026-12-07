@@ -3,7 +3,13 @@
 use crate::CliError;
 use axion::{api::ServerSettings, driver::PoolConfig};
 use serde::Deserialize;
-use std::{collections::HashSet, env, fs, net::SocketAddr, path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    env, fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:3000";
 
@@ -24,6 +30,7 @@ struct RawConfig {
 struct RawServerSection {
     bind: Option<String>,
     grpc_bind: Option<String>,
+    proto_lock: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -88,6 +95,8 @@ pub struct ResolvedConfig {
     pub bind: SocketAddr,
     #[cfg(feature = "grpc")]
     pub grpc_bind: Option<SocketAddr>,
+    #[cfg(feature = "grpc")]
+    pub proto_lock: Option<PathBuf>,
     pub driver: DriverKind,
     pub url: String,
     pub schemas: Vec<String>,
@@ -130,13 +139,14 @@ pub fn load_and_resolve(
     path: &Path,
     bind_override: Option<&str>,
 ) -> Result<ResolvedConfig, CliError> {
-    load_and_resolve_with_grpc(path, bind_override, None)
+    load_and_resolve_with_grpc(path, bind_override, None, None)
 }
 
 pub fn load_and_resolve_with_grpc(
     path: &Path,
     bind_override: Option<&str>,
     grpc_bind_override: Option<&str>,
+    proto_lock_override: Option<&Path>,
 ) -> Result<ResolvedConfig, CliError> {
     let content = fs::read_to_string(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -152,15 +162,22 @@ pub fn load_and_resolve_with_grpc(
         }
     })?;
 
-    resolve(parse(path, &content)?, bind_override, grpc_bind_override)
+    resolve(
+        parse(path, &content)?,
+        bind_override,
+        grpc_bind_override,
+        proto_lock_override,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_full(
     driver: String,
     url: String,
     schemas: Vec<String>,
     bind: &str,
     grpc_bind: Option<&str>,
+    proto_lock: Option<&Path>,
     namespace: Option<String>,
     database: Option<String>,
     api: ServerSettings,
@@ -180,6 +197,7 @@ pub(crate) fn resolve_full(
         },
         Some(bind),
         grpc_bind,
+        proto_lock,
     )
 }
 
@@ -187,6 +205,7 @@ fn resolve(
     raw: RawConfig,
     bind_override: Option<&str>,
     grpc_bind_override: Option<&str>,
+    proto_lock_override: Option<&Path>,
 ) -> Result<ResolvedConfig, CliError> {
     // Resolve socket address (`--bind` wins over `[server].bind`, defaulting to 127.0.0.1:3000).
     let bind_str = bind_override
@@ -214,6 +233,15 @@ fn resolve(
         }
         None => None,
     };
+
+    let _proto_lock = proto_lock_override
+        .map(Path::to_path_buf)
+        .or(raw.server.proto_lock);
+    if _proto_lock.is_some() && cfg!(not(feature = "grpc")) {
+        return Err(CliError::operational(
+            "gRPC server is not enabled in this build; rebuild with `--features grpc`",
+        ));
+    }
 
     // Resolve and validate database driver + feature availability before connecting.
     let driver = match raw.database.driver.trim().to_ascii_lowercase().as_str() {
@@ -373,6 +401,8 @@ fn resolve(
         bind,
         #[cfg(feature = "grpc")]
         grpc_bind: _grpc_bind,
+        #[cfg(feature = "grpc")]
+        proto_lock: _proto_lock,
         driver,
         url,
         schemas,

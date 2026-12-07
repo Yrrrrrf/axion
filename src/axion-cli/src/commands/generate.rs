@@ -140,21 +140,8 @@ fn from_graph(target: Target, args: &GenerateArgs) -> Result<(String, Option<Vec
 
     if target == Target::Proto {
         let existing_lock = match args.proto_lock.as_deref() {
-            Some(lock_path) if lock_path.exists() => {
-                let raw = fs::read_to_string(lock_path).map_err(|err| {
-                    CliError::operational(format!(
-                        "failed to read proto lockfile `{}`: {err}",
-                        lock_path.display()
-                    ))
-                })?;
-                Some(serde_json::from_str::<ProtoLock>(&raw).map_err(|err| {
-                    CliError::operational(format!(
-                        "invalid proto lockfile `{}`: {err}",
-                        lock_path.display()
-                    ))
-                })?)
-            }
-            _ => None,
+            Some(lock_path) => ProtoLock::load_from_file(lock_path).map_err(CliError::operational)?,
+            None => None,
         };
         let (proto_text, next_lock) =
             generate_proto_from_json_with_lock(&graph_json, existing_lock.as_ref()).map_err(
@@ -166,10 +153,7 @@ fn from_graph(target: Target, args: &GenerateArgs) -> Result<(String, Option<Vec
                 },
             )?;
         let lock_bytes = if args.proto_lock.is_some() {
-            let mut text = serde_json::to_string_pretty(&next_lock)
-                .map_err(|err| CliError::operational(err.to_string()))?;
-            text.push('\n');
-            Some(text.into_bytes())
+            Some(next_lock.to_json_bytes().map_err(CliError::operational)?)
         } else {
             None
         };

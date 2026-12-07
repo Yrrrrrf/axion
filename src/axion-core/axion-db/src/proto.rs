@@ -84,6 +84,61 @@ impl Default for ProtoLock {
     }
 }
 
+impl ProtoLock {
+    /// Read and deserialize a lockfile from `path`, returning `Ok(None)` if it does not exist yet.
+    pub fn load_from_file(path: &std::path::Path) -> Result<Option<Self>, String> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed to read proto lockfile `{}`: {err}", path.display()))?;
+        let lock = serde_json::from_str::<Self>(&raw)
+            .map_err(|err| format!("invalid proto lockfile `{}`: {err}", path.display()))?;
+        Ok(Some(lock))
+    }
+
+    /// Serialize this lockfile as pretty-printed JSON with a trailing newline.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut text = serde_json::to_string_pretty(self).map_err(|err| err.to_string())?;
+        text.push('\n');
+        Ok(text.into_bytes())
+    }
+
+    /// Persist this lockfile to `path` atomically (creating parent directories if needed).
+    pub fn save_to_file(&self, path: &std::path::Path) -> Result<(), String> {
+        let bytes = self.to_json_bytes()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create directory `{}` for proto lockfile: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("proto.lock.json");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, &bytes).map_err(|err| {
+            format!(
+                "failed to write temporary proto lockfile `{}`: {err}",
+                tmp.display()
+            )
+        })?;
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "failed to persist proto lockfile `{}`: {err}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Persisted enum value numbers and retired reservations for one Protobuf enum.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumLock {

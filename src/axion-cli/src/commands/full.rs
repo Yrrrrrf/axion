@@ -13,7 +13,11 @@ pub fn run(_args: FullArgs) -> Result<(), CliError> {
 use {
     super::serve::{ServeConfig, run_configured},
     axion::api::{DocsConfig, ServerSettings},
-    std::{env, net::Ipv6Addr, path::Path},
+    std::{
+        env,
+        net::Ipv6Addr,
+        path::{Path, PathBuf},
+    },
 };
 
 #[cfg(feature = "serve")]
@@ -46,6 +50,10 @@ fn configure(args: &FullArgs) -> Result<ServeConfig, CliError> {
         .grpc_bind
         .clone()
         .or_else(|| nonempty(&["AXION_GRPC_BIND"]));
+    let proto_lock = args
+        .proto_lock
+        .clone()
+        .or_else(|| nonempty(&["AXION_PROTO_LOCK"]).map(PathBuf::from));
     let namespace = args
         .namespace
         .clone()
@@ -78,6 +86,7 @@ fn configure(args: &FullArgs) -> Result<ServeConfig, CliError> {
         schemas,
         listen.as_deref().unwrap_or("127.0.0.1:8000"),
         grpc_bind.as_deref(),
+        proto_lock.as_deref(),
         namespace,
         surreal_db,
         ServerSettings {

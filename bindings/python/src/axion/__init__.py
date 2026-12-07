@@ -60,7 +60,24 @@ def exec_full(args: list[str]) -> NoReturn:
     os.execvp(executable, [executable, LAUNCHER["FullCommand"], LAUNCHER["LanguageArg"], "python", *args])
 
 
-def _startup_event(line: str, driver: Driver) -> str | AxionStartError | None:
+def _parse_ready_url(value: object, label: str = "URL") -> str | AxionStartError:
+    if not isinstance(value, str) or not value:
+        return AxionStartError(f"Axion ready event is missing its {label}")
+    try:
+        url = urlsplit(value)
+        port = url.port
+        host = url.hostname
+    except ValueError:
+        return AxionStartError(f"Axion ready event has an invalid {label}")
+    if url.scheme not in ("http", "https") or not host or url.username is not None:
+        return AxionStartError(f"Axion ready event has an invalid HTTP {label}")
+    if host in ("0.0.0.0", "::"):
+        loopback = "127.0.0.1" if host == "0.0.0.0" else "[::1]"
+        url = url._replace(netloc=f"{loopback}:{port}" if port is not None else loopback)
+    return url.geturl()
+
+
+def _startup_event(line: str, driver: Driver) -> tuple[str, str | None] | AxionStartError | None:
     if not line.startswith("{"):
         return None
     try:
@@ -81,30 +98,32 @@ def _startup_event(line: str, driver: Driver) -> str | AxionStartError | None:
     version = event.get("version")
     if not legacy and (event.get("driver") != driver or not isinstance(version, str) or not version):
         return AxionStartError("Axion ready event has an unexpected driver or missing version")
-    value = event.get("url")
-    if not isinstance(value, str) or not value:
-        return AxionStartError("Axion ready event is missing its URL")
-    try:
-        url = urlsplit(value)
-        port = url.port
-        host = url.hostname
-    except ValueError:
-        return AxionStartError("Axion ready event has an invalid URL")
-    if url.scheme not in ("http", "https") or not host or url.username is not None:
-        return AxionStartError("Axion ready event has an invalid HTTP URL")
-    if host in ("0.0.0.0", "::"):
-        loopback = "127.0.0.1" if host == "0.0.0.0" else "[::1]"
-        url = url._replace(netloc=f"{loopback}:{port}" if port is not None else loopback)
-    return url.geturl()
+    url = _parse_ready_url(event.get("url"))
+    if isinstance(url, AxionStartError):
+        return url
+    grpc_url: str | None = None
+    if event.get("grpc_url") is not None:
+        parsed_grpc = _parse_ready_url(event.get("grpc_url"), "gRPC URL")
+        if isinstance(parsed_grpc, AxionStartError):
+            return parsed_grpc
+        grpc_url = parsed_grpc
+    return (url, grpc_url)
 
 
 class Axion:
     """An Axion child process. Use it as a context manager to close it."""
 
-    def __init__(self, process: subprocess.Popen[str], readers: tuple[Thread, Thread], url: str):
+    def __init__(
+        self,
+        process: subprocess.Popen[str],
+        readers: tuple[Thread, Thread],
+        url: str,
+        grpc_url: str | None = None,
+    ):
         self._process = process
         self._readers = readers
         self.base_url = url
+        self.grpc_url = grpc_url
 
     @property
     def pid(self) -> int:
@@ -118,6 +137,7 @@ class Axion:
         driver: Driver,
         schemas: list[str] | None = None,
         listen: str = LAUNCHER["DefaultBind"],
+        grpc_listen: str | None = None,
         settings: dict[str, object] | None = None,
         details: bool = False,
         summary: bool = False,
@@ -138,6 +158,8 @@ class Axion:
                 str(executable), *LAUNCHER["Args"], LAUNCHER["ConfigArg"], str(config),
                 LAUNCHER["LanguageArg"], "python", LAUNCHER["LogFilterArg"], log_filter,
             ]
+            if grpc_listen:
+                args.extend([LAUNCHER["GrpcBindArg"], grpc_listen])
             if details:
                 args.append(LAUNCHER["DetailsArg"])
             if summary:
@@ -151,7 +173,7 @@ class Axion:
             except OSError as error:
                 raise AxionStartError(f"Could not run {executable}: {error}") from error
 
-            ready: Queue[str | AxionStartError | None] = Queue()
+            ready: Queue[tuple[str, str | None] | AxionStartError | None] = Queue()
             diagnostics: deque[str] = deque(maxlen=25)
             assert process.stdout is not None and process.stderr is not None
             stdout, stderr = process.stdout, process.stderr
@@ -181,14 +203,14 @@ class Axion:
             try:
                 for reader in readers:
                     reader.start()
-                url = ready.get(timeout=LAUNCHER["StartupTimeoutMs"] / 1000)
-                if isinstance(url, AxionStartError):
-                    raise url
-                if url is None:
+                result = ready.get(timeout=LAUNCHER["StartupTimeoutMs"] / 1000)
+                if isinstance(result, AxionStartError):
+                    raise result
+                if result is None:
                     server.close()
                     detail = "".join(diagnostics).strip()
                     raise AxionStartError(f"Axion exited before readiness (status {process.returncode})\n{detail}")
-                server.base_url = url
+                server.base_url, server.grpc_url = result
                 return server
             except BaseException as error:
                 server.close()

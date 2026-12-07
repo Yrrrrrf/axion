@@ -13,6 +13,7 @@ export interface AxionOptions {
   databaseUrl: string;
   schemas?: string[];
   listen?: string;
+  grpcListen?: string;
   settings?: Record<string, unknown>;
   details?: boolean;
   summary?: boolean;
@@ -23,6 +24,7 @@ export interface AxionOptions {
 
 export interface AxionServer extends AsyncDisposable {
   readonly baseUrl: string;
+  readonly grpcUrl?: string;
   readonly pid: number;
   readonly exited: Promise<number>;
   close(): Promise<void>;
@@ -44,16 +46,16 @@ export function docsPreset(name: keyof typeof launcher.DocsPresets) {
   return { ...launcher.DocsPresets[name] };
 }
 
-function readyUrl(value: unknown): string {
-  if (typeof value !== "string" || !value) throw new AxionStartError("Axion ready event is missing its URL");
+function readyUrl(value: unknown, label = "URL"): string {
+  if (typeof value !== "string" || !value) throw new AxionStartError(`Axion ready event is missing its ${label}`);
   let url: URL;
   try {
     url = new URL(value);
   } catch {
-    throw new AxionStartError("Axion ready event has an invalid URL");
+    throw new AxionStartError(`Axion ready event has an invalid ${label}`);
   }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
-    throw new AxionStartError("Axion ready event has an invalid HTTP URL");
+    throw new AxionStartError(`Axion ready event has an invalid HTTP ${label}`);
   }
   if (url.hostname === "0.0.0.0") url.hostname = "127.0.0.1";
   else if (url.hostname === "[::]") url.hostname = "[::1]";
@@ -79,6 +81,7 @@ export async function startAxion(options: AxionOptions): Promise<AxionServer> {
       ...launcher.Args, launcher.ConfigArg, config, launcher.LanguageArg, "typescript",
       launcher.LogFilterArg, options.logFilter ?? launcher.DefaultLogFilter,
     ];
+    if (options.grpcListen) args.push(launcher.GrpcBindArg, options.grpcListen);
     if (options.details) args.push(launcher.DetailsArg);
     if (options.summary) args.push(launcher.SummaryArg);
 
@@ -101,7 +104,7 @@ export async function startAxion(options: AxionOptions): Promise<AxionServer> {
     });
 
     let removeAbortListener = () => {};
-    const readiness = new Promise<string>((resolve, reject) => {
+    const readiness = new Promise<{ baseUrl: string; grpcUrl?: string }>((resolve, reject) => {
       handleEvent = line => {
         if (!line.startsWith("{")) return false;
         let event;
@@ -126,7 +129,11 @@ export async function startAxion(options: AxionOptions): Promise<AxionServer> {
           if (!legacy && (event.driver !== options.driver || typeof event.version !== "string" || !event.version)) {
             throw new AxionStartError("Axion ready event has an unexpected driver or missing version");
           }
-          resolve(readyUrl(event.url));
+          const baseUrl = readyUrl(event.url);
+          const grpcUrl = event.grpc_url !== undefined && event.grpc_url !== null
+            ? readyUrl(event.grpc_url, "gRPC URL")
+            : undefined;
+          resolve(grpcUrl !== undefined ? { baseUrl, grpcUrl } : { baseUrl });
         } catch (error) {
           reject(error);
         }
@@ -142,8 +149,15 @@ export async function startAxion(options: AxionOptions): Promise<AxionServer> {
       if (signal.aborted) abort();
     });
     try {
-      const baseUrl = await readiness;
-      return { baseUrl, pid: child.pid!, exited, close, [Symbol.asyncDispose]: close };
+      const { baseUrl, grpcUrl } = await readiness;
+      return {
+        baseUrl,
+        ...(grpcUrl !== undefined ? { grpcUrl } : {}),
+        pid: child.pid!,
+        exited,
+        close,
+        [Symbol.asyncDispose]: close,
+      };
     } catch (error) {
       await close();
       throw error;

@@ -71,7 +71,18 @@ impl GrpcServer {
                 "Invalid pagination or gRPC message size limits".into(),
             ));
         }
-        let generation = GrpcGeneration::build(engine, &options, options.proto_lock.as_ref())?;
+        let disk_lock = match (&options.proto_lock, &options.proto_lock_path) {
+            (None, Some(path)) => ProtoLock::load_from_file(path).map_err(EngineError::Invalid)?,
+            _ => None,
+        };
+        let seed_lock = options.proto_lock.as_ref().or(disk_lock.as_ref());
+        let generation = GrpcGeneration::build(engine, &options, seed_lock)?;
+        if let Some(path) = options.proto_lock_path.as_deref() {
+            generation
+                .lock
+                .save_to_file(path)
+                .map_err(EngineError::Invalid)?;
+        }
         Ok(Self {
             state: Arc::new(GrpcState {
                 current: ArcSwap::from_pointee(generation),
@@ -192,6 +203,9 @@ impl GrpcState {
         let previous = self.current.load_full();
         let fresh_engine = previous.engine.rediscover().await?;
         let next = GrpcGeneration::build(fresh_engine, &self.options, Some(&previous.lock))?;
+        if let Some(path) = self.options.proto_lock_path.as_deref() {
+            next.lock.save_to_file(path).map_err(EngineError::Invalid)?;
+        }
         let revision = next.revision.clone();
         self.current.store(Arc::new(next));
         *self.ready_cache.lock().await = None;

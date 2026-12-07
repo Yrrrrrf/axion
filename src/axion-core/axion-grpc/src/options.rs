@@ -9,7 +9,7 @@ use axion_db::{
 pub use axion_db::exposure::{
     ExposurePolicy, OperationPredicate, ResourcePredicate, RoutinePredicate,
 };
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 use tonic::{Status, metadata::MetadataMap};
 
 /// Alias retained for callers importing `GrpcExposurePolicy` directly.
@@ -62,6 +62,8 @@ pub struct GrpcOptions {
     pub proto_package: String,
     /// Optional lockfile keeping Layer 2 Protobuf field tags stable across schema changes.
     pub proto_lock: Option<ProtoLock>,
+    /// Optional on-disk path to load the initial [`ProtoLock`] from and persist updates on startup & `ReloadCache`.
+    pub proto_lock_path: Option<PathBuf>,
 }
 
 impl Default for GrpcOptions {
@@ -84,6 +86,7 @@ impl Default for GrpcOptions {
             include_restricted_routines: false,
             proto_package: axion_db::proto::DEFAULT_PROTO_PACKAGE.into(),
             proto_lock: None,
+            proto_lock_path: None,
         }
     }
 }
@@ -146,6 +149,11 @@ impl GrpcOptions {
 
     pub fn with_proto_lock(mut self, lock: ProtoLock) -> Self {
         self.proto_lock = Some(lock);
+        self
+    }
+
+    pub fn with_proto_lock_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.proto_lock_path = Some(path.into());
         self
     }
 

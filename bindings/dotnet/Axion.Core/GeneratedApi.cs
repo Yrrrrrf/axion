@@ -57,6 +57,9 @@ public sealed class GeneratedApi : IAsyncDisposable
 
     public Uri BaseAddress => HttpClient.BaseAddress!;
 
+    /// <summary>gRPC listener address when started with <c>grpcAddress</c>, otherwise <see langword="null"/>.</summary>
+    public Uri? GrpcAddress { get; private set; }
+
     /// <summary>True while the server process is alive.</summary>
     public bool IsRunning => _process is { HasExited: false };
 
@@ -81,10 +84,14 @@ public sealed class GeneratedApi : IAsyncDisposable
 
     /// <summary>Start listening and return once the server accepts requests.</summary>
     /// <remarks>Quiet unless <see cref="PrintDetails"/> was called: the address is usually private.</remarks>
-    public Task StartAsync(string address = LauncherContract.DefaultBind, CancellationToken cancellationToken = default) =>
-        StartCoreAsync(address, links: false, cancellationToken);
+    public Task StartAsync(
+        string address = LauncherContract.DefaultBind,
+        string? grpcAddress = null,
+        CancellationToken cancellationToken = default) =>
+        StartCoreAsync(address, grpcAddress, links: false, cancellationToken);
 
-    private async Task StartCoreAsync(string address, bool links, CancellationToken cancellationToken)
+    private async Task StartCoreAsync(
+        string address, string? grpcAddress, bool links, CancellationToken cancellationToken)
     {
         if (_process is not null)
             throw new InvalidOperationException("The server was already started.");
@@ -95,12 +102,18 @@ public sealed class GeneratedApi : IAsyncDisposable
             .. LauncherContract.Args, LauncherContract.ConfigArg, config,
             LauncherContract.LogFilterArg, _options.LogFilterValue, LauncherContract.LanguageArg, "csharp",
         ];
+        if (!string.IsNullOrWhiteSpace(grpcAddress))
+        {
+            arguments.Add(LauncherContract.GrpcBindArg);
+            arguments.Add(grpcAddress);
+        }
         if (_details)
             arguments.Add(LauncherContract.DetailsArg);
         if (links)
             arguments.Add(LauncherContract.SummaryArg);
 
-        var ready = new TaskCompletionSource<Uri>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ready = new TaskCompletionSource<(Uri BaseAddress, Uri? GrpcAddress)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         var process = Spawn(arguments);
         // The two pipes are read independently. While the report is arriving on stdout, log
         // lines from stderr wait, so they cannot land in the middle of it.
@@ -174,8 +187,9 @@ public sealed class GeneratedApi : IAsyncDisposable
             _process = process;
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
-            var baseAddress = await ready.Task.WaitAsync(StartTimeout, cancellationToken);
+            var (baseAddress, grpcUri) = await ready.Task.WaitAsync(StartTimeout, cancellationToken);
             _http = new HttpClient { BaseAddress = baseAddress };
+            GrpcAddress = grpcUri;
         }
         catch
         {
@@ -193,10 +207,13 @@ public sealed class GeneratedApi : IAsyncDisposable
         _process?.WaitForExitAsync(cancellationToken) ?? Task.CompletedTask;
 
     /// <summary>Listen on <paramref name="address"/> until Ctrl+C or SIGTERM.</summary>
-    public Task ServeAsync(string address = "127.0.0.1:8000", CancellationToken cancellationToken = default) =>
+    public Task ServeAsync(
+        string address = "127.0.0.1:8000",
+        string? grpcAddress = null,
+        CancellationToken cancellationToken = default) =>
         UntilShutdownAsync(async stop =>
         {
-            await StartCoreAsync(address, links: true, stop);
+            await StartCoreAsync(address, grpcAddress, links: true, stop);
             try
             {
                 await WaitForExitAsync(stop);
@@ -252,6 +269,7 @@ public sealed class GeneratedApi : IAsyncDisposable
         var process = Interlocked.Exchange(ref _process, null);
         _http?.Dispose();
         _http = null;
+        GrpcAddress = null;
         if (process is null)
             return;
         using (process)
@@ -405,7 +423,20 @@ public sealed class GeneratedApi : IAsyncDisposable
         return path;
     }
 
-    private static Uri? ReadStartupEvent(string line, string driver)
+    private static Uri ParseReadyUrl(string? raw, string label)
+    {
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var url)
+            || url.Scheme is not ("http" or "https") || url.Host.Length == 0 || url.UserInfo.Length != 0)
+            throw new AxionStartException($"Axion ready event has an invalid HTTP {label}");
+        return url.Host switch
+        {
+            "0.0.0.0" => new UriBuilder(url) { Host = "127.0.0.1" }.Uri,
+            "[::]" => new UriBuilder(url) { Host = "[::1]" }.Uri,
+            _ => url,
+        };
+    }
+
+    private static (Uri BaseAddress, Uri? GrpcAddress)? ReadStartupEvent(string line, string driver)
     {
         if (!line.StartsWith('{'))
             return null;
@@ -443,15 +474,10 @@ public sealed class GeneratedApi : IAsyncDisposable
         var package = typeof(GeneratedApi).Assembly.GetName().Version!.ToString(3);
         if (version != package)
             throw new AxionStartException($"Server version {version} does not match package version {package}.");
-        if (!Uri.TryCreate(Text(root, "url"), UriKind.Absolute, out var url)
-            || url.Scheme is not ("http" or "https") || url.Host.Length == 0 || url.UserInfo.Length != 0)
-            throw new AxionStartException("Axion ready event has an invalid HTTP URL");
-        return url.Host switch
-        {
-            "0.0.0.0" => new UriBuilder(url) { Host = "127.0.0.1" }.Uri,
-            "[::]" => new UriBuilder(url) { Host = "[::1]" }.Uri,
-            _ => url,
-        };
+        var baseUrl = ParseReadyUrl(Text(root, "url"), "URL");
+        var grpcRaw = Text(root, "grpc_url");
+        var grpcUrl = grpcRaw is not null ? ParseReadyUrl(grpcRaw, "gRPC URL") : null;
+        return (baseUrl, grpcUrl);
     }
 
     private static string? Text(JsonElement value, string property) =>

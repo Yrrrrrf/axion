@@ -17,6 +17,7 @@ pub fn run(args: ServeArgs) -> Result<(), CliError> {
                 &args.config,
                 args.bind.as_deref(),
                 args.grpc_bind.as_deref(),
+                args.proto_lock.as_deref(),
             )?,
             fallback: None,
             log_filter: args
@@ -121,7 +122,7 @@ fn run_server(
         #[cfg(feature = "grpc")]
         let grpc_pair = match cfg.grpc_bind {
             Some(grpc_addr) => {
-                let grpc_opts = grpc_options_from_http(&options);
+                let grpc_opts = grpc_options_from_http(&options, cfg.proto_lock.as_deref());
                 let grpc = axion::grpc::GrpcServer::with_options(engine, grpc_opts).map_err(
                     |err| {
                         CliError::operational(format!("failed to build gRPC server: {err}"))
@@ -303,7 +304,10 @@ async fn shutdown_signal() {
 }
 
 #[cfg(feature = "grpc")]
-fn grpc_options_from_http(http: &axion::api::GeneratedOptions) -> axion::grpc::GrpcOptions {
+fn grpc_options_from_http(
+    http: &axion::api::GeneratedOptions,
+    proto_lock_path: Option<&std::path::Path>,
+) -> axion::grpc::GrpcOptions {
     axion::grpc::GrpcOptions {
         default_limit: http.default_limit,
         max_limit: http.max_limit,
@@ -313,6 +317,7 @@ fn grpc_options_from_http(http: &axion::api::GeneratedOptions) -> axion::grpc::G
         ready_cache_ms: http.ready_cache_ms,
         include_extension_routines: http.include_extension_routines,
         include_restricted_routines: http.include_restricted_routines,
+        proto_lock_path: proto_lock_path.map(std::path::Path::to_path_buf),
         ..axion::grpc::GrpcOptions::default()
     }
 }

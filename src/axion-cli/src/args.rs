@@ -149,6 +149,10 @@ pub struct ServeArgs {
     #[arg(long, value_name = "IP:PORT")]
     pub grpc_bind: Option<String>,
 
+    /// Path to a Protobuf field/enum tag lockfile loaded at startup and updated on ReloadCache (requires `--features grpc`)
+    #[arg(long, value_name = "PATH")]
+    pub proto_lock: Option<PathBuf>,
+
     /// Log filter such as `info`, `warn` or `info,tower_http=warn` (default: `RUST_LOG`, else `info`)
     #[arg(long, value_name = "FILTER")]
     pub log_level: Option<String>,
@@ -208,6 +212,10 @@ pub struct FullArgs {
     /// Also serve gRPC on this socket address (default: AXION_GRPC_BIND; requires `--features grpc`)
     #[arg(long, value_name = "IP:PORT")]
     pub grpc_bind: Option<String>,
+
+    /// Path to a Protobuf field/enum tag lockfile (default: AXION_PROTO_LOCK; requires `--features grpc`)
+    #[arg(long, value_name = "PATH")]
+    pub proto_lock: Option<PathBuf>,
 
     /// SurrealDB namespace (default: AXION_SURREAL_NAMESPACE or SURREAL_NS)
     #[arg(long, value_name = "NAME")]

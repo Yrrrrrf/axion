@@ -33,6 +33,7 @@ type Options struct {
 	DatabaseURL string
 	Schemas     []string
 	Listen      string
+	GrpcListen  string
 	Settings    map[string]any
 	Details     bool
 	Summary     bool
@@ -77,6 +78,7 @@ func DocsPreset(name string) map[string]bool {
 // Server is a running Axion process. Close releases its resources and waits for it to exit.
 type Server struct {
 	BaseURL string
+	GrpcURL string
 	Client  *http.Client
 
 	process   *os.Process
@@ -188,6 +190,9 @@ func Start(ctx context.Context, options Options) (*Server, error) {
 	}
 	args := append(launcherArgs[:], launcherConfigArg, configPath,
 		launcherLanguageArg, "go", launcherLogFilterArg, options.LogFilter)
+	if options.GrpcListen != "" {
+		args = append(args, launcherGrpcBindArg, options.GrpcListen)
+	}
 	if options.Details {
 		args = append(args, launcherDetailsArg)
 	}
@@ -235,6 +240,7 @@ func Start(ctx context.Context, options Options) (*Server, error) {
 			return nil, err
 		}
 		server.BaseURL = result.url
+		server.GrpcURL = result.grpcURL
 		return server, nil
 	}
 	select {
@@ -259,8 +265,23 @@ func Start(ctx context.Context, options Options) (*Server, error) {
 }
 
 type launchResult struct {
-	url string
-	err error
+	url     string
+	grpcURL string
+	err     error
+}
+
+func normalizeReadyURL(raw, label string) (string, error) {
+	base, err := url.Parse(raw)
+	if err != nil || base.Hostname() == "" || base.User != nil || (base.Scheme != "http" && base.Scheme != "https") {
+		return "", &StartError{Err: fmt.Errorf("Axion ready event has an invalid HTTP %s", label)}
+	}
+	switch base.Hostname() {
+	case "0.0.0.0":
+		base.Host = net.JoinHostPort("127.0.0.1", base.Port())
+	case "::":
+		base.Host = net.JoinHostPort("::1", base.Port())
+	}
+	return strings.TrimRight(base.String(), "/"), nil
 }
 
 func parseStartupEvent(line string, driver Driver) (launchResult, bool) {
@@ -275,6 +296,7 @@ func parseStartupEvent(line string, driver Driver) (launchResult, bool) {
 	var event struct {
 		Protocol json.RawMessage `json:"protocol_version"`
 		URL      string
+		GrpcURL  string `json:"grpc_url"`
 		Version  string
 		Driver   Driver
 		Code     string
@@ -297,17 +319,18 @@ func parseStartupEvent(line string, driver Driver) (launchResult, bool) {
 	if !legacy && (event.Driver != driver || event.Version == "") {
 		return fail("Axion ready event has an unexpected driver or missing version")
 	}
-	base, err := url.Parse(event.URL)
-	if err != nil || base.Hostname() == "" || base.User != nil || (base.Scheme != "http" && base.Scheme != "https") {
-		return fail("Axion ready event has an invalid HTTP URL")
+	baseURL, err := normalizeReadyURL(event.URL, "URL")
+	if err != nil {
+		return launchResult{err: err}, true
 	}
-	switch base.Hostname() {
-	case "0.0.0.0":
-		base.Host = net.JoinHostPort("127.0.0.1", base.Port())
-	case "::":
-		base.Host = net.JoinHostPort("::1", base.Port())
+	var grpcURL string
+	if event.GrpcURL != "" {
+		grpcURL, err = normalizeReadyURL(event.GrpcURL, "gRPC URL")
+		if err != nil {
+			return launchResult{err: err}, true
+		}
 	}
-	return launchResult{url: strings.TrimRight(base.String(), "/")}, true
+	return launchResult{url: baseURL, grpcURL: grpcURL}, true
 }
 
 func readReport(stdout io.Reader, report io.Writer, driver Driver, ready chan<- launchResult) {
