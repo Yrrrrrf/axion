@@ -17,12 +17,15 @@ use axion_db::{
 };
 use bytes::Bytes;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     future::Future,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Upper bound on a database readiness ping (matches `axion-server`).
+const PING_TIMEOUT: Duration = Duration::from_secs(2);
 use tokio::{net::TcpListener, sync::Mutex};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::service::Routes;
@@ -68,7 +71,7 @@ impl GrpcServer {
                 "Invalid pagination or gRPC message size limits".into(),
             ));
         }
-        let generation = GrpcGeneration::build(engine, &options)?;
+        let generation = GrpcGeneration::build(engine, &options, options.proto_lock.as_ref())?;
         Ok(Self {
             state: Arc::new(GrpcState {
                 current: ArcSwap::from_pointee(generation),
@@ -169,24 +172,26 @@ impl GrpcServer {
 impl GrpcState {
     pub(crate) async fn check_ready(&self) -> bool {
         let ttl = Duration::from_millis(self.options.ready_cache_ms);
-        if ttl.is_zero() {
-            return self.current.load().engine.ping().await;
-        }
         let mut guard = self.ready_cache.lock().await;
-        if let Some((checked_at, ok)) = *guard
+        if !ttl.is_zero()
+            && let Some((checked_at, ok)) = *guard
             && checked_at.elapsed() < ttl
         {
             return ok;
         }
-        let ok = self.current.load().engine.ping().await;
+        let engine = self.current.load().engine.clone();
+        let ok = tokio::time::timeout(PING_TIMEOUT, engine.ping())
+            .await
+            .unwrap_or(false);
         *guard = Some((Instant::now(), ok));
         ok
     }
 
     pub(crate) async fn reload(&self) -> Result<String, EngineError> {
         let _gate = self.refresh.lock().await;
-        let fresh_engine = self.current.load().engine.rediscover().await?;
-        let next = GrpcGeneration::build(fresh_engine, &self.options)?;
+        let previous = self.current.load_full();
+        let fresh_engine = previous.engine.rediscover().await?;
+        let next = GrpcGeneration::build(fresh_engine, &self.options, Some(&previous.lock))?;
         let revision = next.revision.clone();
         self.current.store(Arc::new(next));
         *self.ready_cache.lock().await = None;
@@ -195,48 +200,33 @@ impl GrpcState {
 }
 
 impl GrpcGeneration {
-    fn build(engine: Engine, options: &GrpcOptions) -> Result<Self, EngineError> {
-        let mut graph = engine.graph().clone();
-        graph
-            .relationships
-            .extend(options.relationships.iter().cloned());
+    pub(crate) fn resource(
+        &self,
+        id: &ResourceId,
+    ) -> Result<&axion_db::contract::Resource, tonic::Status> {
+        self.resource_index
+            .get(id)
+            .map(|&idx| &self.engine.graph().resources[idx])
+            .ok_or_else(|| {
+                crate::error::status_from_code(
+                    axion_db::contract::ErrorCode::NotFound,
+                    "Resource not found",
+                )
+            })
+    }
 
-        let known: BTreeSet<_> = graph
-            .resources
-            .iter()
-            .map(|r| r.resource_id(&graph.source).key())
-            .collect();
-        graph.resources.retain(|r| (options.exposure.resource)(r));
-        for resource in &mut graph.resources {
-            let original = resource.clone();
-            resource
-                .supported_operations
-                .retain(|op| (options.exposure.operation)(&original, op));
-        }
-        graph.routines.retain(|r| {
-            (options.include_extension_routines || r.extension.is_none())
-                && (options.include_restricted_routines || !r.is_restricted())
-                && (options.exposure.routine)(r)
-        });
-        let exposed: BTreeSet<_> = graph
-            .resources
-            .iter()
-            .map(|r| r.resource_id(&graph.source).key())
-            .collect();
-        graph.relationships.retain(|r| {
-            let target = r.target.key();
-            exposed.contains(&r.source.key())
-                && (!known.contains(&target) || exposed.contains(&target))
-                && r.backing_resource
-                    .as_ref()
-                    .is_none_or(|id| exposed.contains(&id.key()))
-        });
-        graph.triggers.retain(|t| {
-            graph
-                .resources
-                .iter()
-                .any(|r| r.schema == t.schema && r.name == t.resource)
-        });
+    fn build(
+        engine: Engine,
+        options: &GrpcOptions,
+        seed_lock: Option<&ProtoLock>,
+    ) -> Result<Self, EngineError> {
+        let graph = axion_db::exposure::expose_graph(
+            engine.graph(),
+            &options.relationships,
+            &options.exposure,
+            options.include_extension_routines,
+            options.include_restricted_routines,
+        );
 
         let engine = engine.with_graph(graph)?;
         let graph = engine.graph();
@@ -254,11 +244,8 @@ impl GrpcGeneration {
             by_ns_name.insert((r.schema.clone(), r.name.clone()), idx);
         }
 
-        let (plan, lock) = ProtoPlan::build_with_package(
-            graph,
-            &options.proto_package,
-            options.proto_lock.as_ref(),
-        );
+        let (plan, lock) =
+            ProtoPlan::build_with_package(graph, &options.proto_package, seed_lock);
         let wire = WireSchema::from_plan(&plan);
 
         let mut typed_methods = HashMap::new();
@@ -280,6 +267,7 @@ impl GrpcGeneration {
             options.enable_engine_service,
             options.enable_typed_services,
             options.enable_health,
+            options.enable_reflection,
         );
 
         Ok(Self {
@@ -307,6 +295,8 @@ async fn shutdown_signal() {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         {
             sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
         }
     };
     #[cfg(not(unix))]

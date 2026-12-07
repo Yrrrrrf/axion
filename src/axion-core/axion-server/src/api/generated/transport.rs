@@ -1,8 +1,7 @@
 use super::{GeneratedOptions, Route, cursor};
 use axion_db::{
     contract::{
-        Capabilities, ErrorCode, ErrorEnvelope, Filter, LogicalType, QuerySpec, Resource, Routine,
-        Sort,
+        Capabilities, ErrorCode, ErrorEnvelope, LogicalType, QuerySpec, Resource, Routine,
     },
     engine::{Engine, EngineError},
     validation::{column_type, normalize_value},
@@ -462,76 +461,23 @@ pub(super) fn collection_query(
                     q.offset = value;
                 }
             } else {
-                if !capabilities.sorting {
-                    return Err(ApiError::invalid());
+                let parsed = axion_db::cursor::parse_sort_tokens(
+                    resource,
+                    capabilities,
+                    raw,
+                    key == "order_by" && direction == "desc",
+                )
+                .map_err(|_| ApiError::invalid())?;
+                if let Some(last) = parsed.last() {
+                    direction = if last.descending { "desc" } else { "asc" };
                 }
-                for token in raw.split(',') {
-                    let name = token.trim_start_matches(['+', '-']);
-                    let mut descending =
-                        token.starts_with('-') || key == "order_by" && direction == "desc";
-                    let name = if let Some((n, explicit)) = name.rsplit_once(':') {
-                        direction = explicit;
-                        if !matches!(direction, "asc" | "desc") {
-                            return Err(ApiError::invalid());
-                        }
-                        descending = direction == "desc";
-                        n
-                    } else {
-                        name
-                    };
-                    if resource.column(name).is_none() {
-                        return Err(ApiError::invalid());
-                    }
-                    q.sort.push(Sort {
-                        field: name.into(),
-                        descending,
-                    });
-                }
+                q.sort.extend(parsed);
             }
             continue;
         }
-        let (field, op) = if resource.column(key).is_some() {
-            (key.as_str(), "eq")
-        } else if let Some((name, op)) = key
-            .strip_suffix(']')
-            .and_then(|k| k.rsplit_once('['))
-            .filter(|(n, o)| {
-                !n.is_empty() && !o.is_empty() && o.bytes().all(|b| b.is_ascii_lowercase())
-            })
-        {
-            (name, op)
-        } else {
-            key.rsplit_once("__").unwrap_or((key, "eq"))
-        };
-        let c = resource.column(field).ok_or_else(ApiError::invalid)?;
-        if !capabilities
-            .filter_operators
-            .iter()
-            .any(|allowed| allowed == op)
-        {
-            return Err(ApiError::invalid());
-        }
-        let value = match op {
-            "isnull" => match raw.to_ascii_lowercase().as_str() {
-                "true" | "1" => json!(true),
-                "false" | "0" => json!(false),
-                _ => return Err(ApiError::invalid()),
-            },
-            "like" | "ilike" if !matches!(c.logical_type.kind.as_str(), "string" | "enum") => {
-                return Err(ApiError::invalid());
-            }
-            "in" | "notin" => Value::Array(raw.split(',').map(|s| json!(s.trim())).collect()),
-            "like" | "ilike" => json!(raw),
-            _ if matches!(c.logical_type.kind.as_str(), "array" | "json" | "object") => {
-                serde_json::from_str(raw).map_err(|_| ApiError::invalid())?
-            }
-            _ => json!(raw),
-        };
-        q.filters.push(Filter {
-            field: field.into(),
-            operator: op.into(),
-            value,
-        });
+        let filter = axion_db::cursor::parse_filter_entry(resource, capabilities, key, raw)
+            .map_err(|_| ApiError::invalid())?;
+        q.filters.push(filter);
     }
     Ok(q)
 }

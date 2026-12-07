@@ -2,34 +2,18 @@
 
 use crate::error::status_from_code;
 use axion_db::{
-    contract::{ErrorCode, Relationship, Resource, Routine},
+    contract::{ErrorCode, Relationship},
     engine::ExecutionContext,
     proto::ProtoLock,
 };
-use std::{collections::BTreeSet, future::Future, pin::Pin, sync::Arc};
+pub use axion_db::exposure::{
+    ExposurePolicy, OperationPredicate, ResourcePredicate, RoutinePredicate,
+};
+use std::{future::Future, pin::Pin, sync::Arc};
 use tonic::{Status, metadata::MetadataMap};
 
-pub type ResourcePredicate = Arc<dyn Fn(&Resource) -> bool + Send + Sync>;
-pub type OperationPredicate = Arc<dyn Fn(&Resource, &str) -> bool + Send + Sync>;
-pub type RoutinePredicate = Arc<dyn Fn(&Routine) -> bool + Send + Sync>;
-
-/// Exposure predicates applied before graph and gRPC service publication.
-#[derive(Clone)]
-pub struct GrpcExposurePolicy {
-    pub resource: ResourcePredicate,
-    pub operation: OperationPredicate,
-    pub routine: RoutinePredicate,
-}
-
-impl Default for GrpcExposurePolicy {
-    fn default() -> Self {
-        Self {
-            resource: Arc::new(|_| true),
-            operation: Arc::new(|_, _| true),
-            routine: Arc::new(|_| true),
-        }
-    }
-}
+/// Alias retained for callers importing `GrpcExposurePolicy` directly.
+pub type GrpcExposurePolicy = ExposurePolicy;
 
 /// Asynchronous gRPC metadata authorization hook called before RPC dispatch.
 pub type GrpcAuthorizer = Arc<
@@ -172,9 +156,7 @@ impl GrpcOptions {
 
     /// Expose all resources as read-only: disables create, update, delete, and routine RPCs.
     pub fn read_only(mut self) -> Self {
-        self.exposure.routine = Arc::new(|_| false);
-        let prev = self.exposure.operation.clone();
-        self.exposure.operation = Arc::new(move |r, op| op == "read" && prev(r, op));
+        self.exposure = self.exposure.read_only();
         self
     }
 
@@ -184,12 +166,7 @@ impl GrpcOptions {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let blocked: BTreeSet<String> = names.into_iter().map(Into::into).collect();
-        let prev = self.exposure.resource.clone();
-        self.exposure.resource = Arc::new(move |r| {
-            let qualified = format!("{}.{}", r.schema, r.name);
-            !blocked.contains(&r.name) && !blocked.contains(&qualified) && prev(r)
-        });
+        self.exposure = self.exposure.exclude_resources(names);
         self
     }
 
@@ -199,12 +176,7 @@ impl GrpcOptions {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let blocked: BTreeSet<String> = schemas.into_iter().map(Into::into).collect();
-        let prev_res = self.exposure.resource.clone();
-        let blocked_res = blocked.clone();
-        self.exposure.resource = Arc::new(move |r| !blocked_res.contains(&r.schema) && prev_res(r));
-        let prev_rt = self.exposure.routine.clone();
-        self.exposure.routine = Arc::new(move |r| !blocked.contains(&r.schema) && prev_rt(r));
+        self.exposure = self.exposure.exclude_schemas(schemas);
         self
     }
 

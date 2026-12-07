@@ -264,6 +264,7 @@
     "config": "--config",
     "details": "--details",
     "full": "full",
+    "grpc_bind": "--grpc-bind",
     "language": "--types",
     "log_filter": "--log-level",
     "stdin_close": "--exit-on-stdin-close",

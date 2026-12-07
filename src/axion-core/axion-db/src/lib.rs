@@ -1,10 +1,12 @@
 //! Driver-agnostic schema discovery contract, validation, plugin traits, and execution engine for Axion.
 
 pub mod contract;
+pub mod cursor;
 #[cfg(feature = "display")]
 mod display;
 pub mod driver;
 pub mod engine;
+pub mod exposure;
 mod language;
 pub mod naming;
 pub mod proto;

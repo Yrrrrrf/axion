@@ -12,6 +12,7 @@ export const launcher = {
   "FullCommand": "full",
   "StdinCloseArg": "--exit-on-stdin-close",
   "ConfigArg": "--config",
+  "GrpcBindArg": "--grpc-bind",
   "LanguageArg": "--types",
   "LogFilterArg": "--log-level",
   "DetailsArg": "--details",

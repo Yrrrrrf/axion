@@ -145,6 +145,10 @@ pub struct ServeArgs {
     #[arg(long, value_name = "IP:PORT")]
     pub bind: Option<String>,
 
+    /// Override `[server] grpc_bind` to also serve gRPC alongside HTTP (requires `--features grpc`)
+    #[arg(long, value_name = "IP:PORT")]
+    pub grpc_bind: Option<String>,
+
     /// Log filter such as `info`, `warn` or `info,tower_http=warn` (default: `RUST_LOG`, else `info`)
     #[arg(long, value_name = "FILTER")]
     pub log_level: Option<String>,
@@ -200,6 +204,18 @@ pub struct FullArgs {
     /// Listener address (default: AXION_LISTEN or 127.0.0.1:8000, falling back to :3000)
     #[arg(short, long, value_name = "IP:PORT")]
     pub listen: Option<String>,
+
+    /// Also serve gRPC on this socket address (default: AXION_GRPC_BIND; requires `--features grpc`)
+    #[arg(long, value_name = "IP:PORT")]
+    pub grpc_bind: Option<String>,
+
+    /// SurrealDB namespace (default: AXION_SURREAL_NAMESPACE or SURREAL_NS)
+    #[arg(long, value_name = "NAME")]
+    pub namespace: Option<String>,
+
+    /// SurrealDB database (default: AXION_SURREAL_DATABASE or SURREAL_DB)
+    #[arg(long, value_name = "NAME")]
+    pub database: Option<String>,
 
     /// Mount only Scalar and OpenAPI
     #[arg(long, overrides_with = "no_docs")]

@@ -10,6 +10,7 @@ internal static class LauncherContract
     internal const string FullCommand = "full";
     internal const string StdinCloseArg = "--exit-on-stdin-close";
     internal const string ConfigArg = "--config";
+    internal const string GrpcBindArg = "--grpc-bind";
     internal const string LanguageArg = "--types";
     internal const string LogFilterArg = "--log-level";
     internal const string DetailsArg = "--details";

@@ -9,6 +9,7 @@ const (
 	launcherFullCommand       = "full"
 	launcherStdinCloseArg     = "--exit-on-stdin-close"
 	launcherConfigArg         = "--config"
+	launcherGrpcBindArg       = "--grpc-bind"
 	launcherLanguageArg       = "--types"
 	launcherLogFilterArg      = "--log-level"
 	launcherDetailsArg        = "--details"

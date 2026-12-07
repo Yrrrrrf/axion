@@ -27,7 +27,7 @@ use bytes::Bytes;
 use router::{META_LABELS, RouteTable, compile_routes, metadata};
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     sync::Arc,
     time::Instant,
 };
@@ -310,6 +310,7 @@ impl Published {
         )?);
         let revision = candidate.revision.clone();
         self.current.store(candidate);
+        *self.readiness.lock().await = None;
         Ok(revision)
     }
 }
@@ -352,46 +353,13 @@ impl Generation {
         options: &GeneratedOptions,
         #[cfg(feature = "metrics")] registry: &metrics::Registry,
     ) -> Result<Self, EngineError> {
-        let mut graph = engine.graph().clone();
-        graph
-            .relationships
-            .extend(options.relationships.iter().cloned());
-        let known: BTreeSet<_> = graph
-            .resources
-            .iter()
-            .map(|r| r.resource_id(&graph.source).key())
-            .collect();
-        graph.resources.retain(|r| (options.exposure.resource)(r));
-        for resource in &mut graph.resources {
-            let original = resource.clone();
-            resource
-                .supported_operations
-                .retain(|op| (options.exposure.operation)(&original, op));
-        }
-        graph.routines.retain(|r| {
-            (options.include_extension_routines || r.extension.is_none())
-                && (options.include_restricted_routines || !r.is_restricted())
-                && (options.exposure.routine)(r)
-        });
-        let exposed: BTreeSet<_> = graph
-            .resources
-            .iter()
-            .map(|r| r.resource_id(&graph.source).key())
-            .collect();
-        graph.relationships.retain(|r| {
-            let target = r.target.key();
-            exposed.contains(&r.source.key())
-                && (!known.contains(&target) || exposed.contains(&target))
-                && r.backing_resource
-                    .as_ref()
-                    .is_none_or(|id| exposed.contains(&id.key()))
-        });
-        graph.triggers.retain(|t| {
-            graph
-                .resources
-                .iter()
-                .any(|r| r.schema == t.schema && r.name == t.resource)
-        });
+        let graph = axion_db::exposure::expose_graph(
+            engine.graph(),
+            &options.relationships,
+            &options.exposure,
+            options.include_extension_routines,
+            options.include_restricted_routines,
+        );
         let engine = engine.with_graph(graph)?;
         let graph = engine.graph();
         let routes = compile_routes(graph, options)?;

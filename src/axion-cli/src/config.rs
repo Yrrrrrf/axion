@@ -23,6 +23,7 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawServerSection {
     bind: Option<String>,
+    grpc_bind: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,6 +53,14 @@ pub enum DriverKind {
 }
 
 impl DriverKind {
+    pub const ALL: &'static [Self] = &[
+        Self::Sqlite,
+        Self::Postgres,
+        Self::Turso,
+        Self::Surrealql,
+        Self::Mssql,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sqlite => "sqlite",
@@ -77,6 +86,8 @@ impl DriverKind {
 #[derive(Debug)]
 pub struct ResolvedConfig {
     pub bind: SocketAddr,
+    #[cfg(feature = "grpc")]
+    pub grpc_bind: Option<SocketAddr>,
     pub driver: DriverKind,
     pub url: String,
     pub schemas: Vec<String>,
@@ -89,23 +100,11 @@ pub struct ResolvedConfig {
 }
 
 pub fn compiled_drivers() -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if cfg!(feature = "sqlite") {
-        out.push("sqlite");
-    }
-    if cfg!(feature = "postgres") {
-        out.push("postgres");
-    }
-    if cfg!(feature = "turso") {
-        out.push("turso");
-    }
-    if cfg!(feature = "surrealql") {
-        out.push("surrealql");
-    }
-    if cfg!(feature = "mssql") {
-        out.push("mssql");
-    }
-    out
+    DriverKind::ALL
+        .iter()
+        .filter(|driver| driver.is_compiled_in())
+        .map(|driver| driver.as_str())
+        .collect()
 }
 
 /// TOML, or JSON when the file name ends in `.json`.
@@ -131,6 +130,14 @@ pub fn load_and_resolve(
     path: &Path,
     bind_override: Option<&str>,
 ) -> Result<ResolvedConfig, CliError> {
+    load_and_resolve_with_grpc(path, bind_override, None)
+}
+
+pub fn load_and_resolve_with_grpc(
+    path: &Path,
+    bind_override: Option<&str>,
+    grpc_bind_override: Option<&str>,
+) -> Result<ResolvedConfig, CliError> {
     let content = fs::read_to_string(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             CliError::operational(format!(
@@ -145,7 +152,7 @@ pub fn load_and_resolve(
         }
     })?;
 
-    resolve(parse(path, &content)?, bind_override)
+    resolve(parse(path, &content)?, bind_override, grpc_bind_override)
 }
 
 pub(crate) fn resolve_full(
@@ -153,6 +160,9 @@ pub(crate) fn resolve_full(
     url: String,
     schemas: Vec<String>,
     bind: &str,
+    grpc_bind: Option<&str>,
+    namespace: Option<String>,
+    database: Option<String>,
     api: ServerSettings,
 ) -> Result<ResolvedConfig, CliError> {
     resolve(
@@ -162,15 +172,22 @@ pub(crate) fn resolve_full(
                 driver,
                 url: Some(url),
                 schemas: Some(schemas),
+                namespace,
+                database,
                 ..Default::default()
             },
             api,
         },
         Some(bind),
+        grpc_bind,
     )
 }
 
-fn resolve(raw: RawConfig, bind_override: Option<&str>) -> Result<ResolvedConfig, CliError> {
+fn resolve(
+    raw: RawConfig,
+    bind_override: Option<&str>,
+    grpc_bind_override: Option<&str>,
+) -> Result<ResolvedConfig, CliError> {
     // Resolve socket address (`--bind` wins over `[server].bind`, defaulting to 127.0.0.1:3000).
     let bind_str = bind_override
         .or(raw.server.bind.as_deref())
@@ -180,6 +197,23 @@ fn resolve(raw: RawConfig, bind_override: Option<&str>) -> Result<ResolvedConfig
             "invalid bind address `{bind_str}` (expected IP:PORT such as 127.0.0.1:3000): {err}"
         ))
     })?;
+
+    let _grpc_bind = match grpc_bind_override.or(raw.server.grpc_bind.as_deref()) {
+        Some(raw_addr) => {
+            if cfg!(not(feature = "grpc")) {
+                return Err(CliError::operational(
+                    "gRPC server is not enabled in this build; rebuild with `--features grpc`",
+                ));
+            }
+            let addr: SocketAddr = raw_addr.parse().map_err(|err| {
+                CliError::operational(format!(
+                    "invalid grpc_bind address `{raw_addr}` (expected IP:PORT such as 127.0.0.1:50051): {err}"
+                ))
+            })?;
+            Some(addr)
+        }
+        None => None,
+    };
 
     // Resolve and validate database driver + feature availability before connecting.
     let driver = match raw.database.driver.trim().to_ascii_lowercase().as_str() {
@@ -337,6 +371,8 @@ fn resolve(raw: RawConfig, bind_override: Option<&str>) -> Result<ResolvedConfig
     Ok(ResolvedConfig {
         pool,
         bind,
+        #[cfg(feature = "grpc")]
+        grpc_bind: _grpc_bind,
         driver,
         url,
         schemas,

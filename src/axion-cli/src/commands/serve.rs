@@ -13,7 +13,11 @@ pub fn run(_args: ServeArgs) -> Result<(), CliError> {
 pub fn run(args: ServeArgs) -> Result<(), CliError> {
     run_configured(&args.launcher, || {
         Ok(ServeConfig {
-            database: crate::config::load_and_resolve(&args.config, args.bind.as_deref())?,
+            database: crate::config::load_and_resolve_with_grpc(
+                &args.config,
+                args.bind.as_deref(),
+                args.grpc_bind.as_deref(),
+            )?,
             fallback: None,
             log_filter: args
                 .log_level
@@ -105,9 +109,39 @@ fn run_server(
         let options = cfg.api.apply(GeneratedOptions::default());
 
         tracing::debug!(pool = ?cfg.pool, "connection pool settings");
-        let api = connect_api(&cfg, options)
+        let engine = connect_engine(&cfg)
             .await
             .map_err(|err| err.during_startup(StartupError::DatabaseUnavailable))?;
+        let api = axion::api::GeneratedApi::with_options(engine.clone(), options.clone())
+            .map_err(|err| {
+                CliError::operational(format!("failed to build HTTP API: {err}"))
+                    .during_startup(StartupError::InvalidConfig)
+            })?;
+
+        #[cfg(feature = "grpc")]
+        let grpc_pair = match cfg.grpc_bind {
+            Some(grpc_addr) => {
+                let grpc_opts = grpc_options_from_http(&options);
+                let grpc = axion::grpc::GrpcServer::with_options(engine, grpc_opts).map_err(
+                    |err| {
+                        CliError::operational(format!("failed to build gRPC server: {err}"))
+                            .during_startup(StartupError::InvalidConfig)
+                    },
+                )?;
+                let grpc_listener = bind(grpc_addr, None).await?;
+                let grpc_local = grpc_listener.local_addr().map_err(|err| {
+                    CliError::operational(format!(
+                        "failed to determine bound gRPC socket address: {err}"
+                    ))
+                })?;
+                Some((grpc, grpc_listener, grpc_local))
+            }
+            None => None,
+        };
+        #[cfg(not(feature = "grpc"))]
+        let grpc_local: Option<std::net::SocketAddr> = None;
+        #[cfg(feature = "grpc")]
+        let grpc_local = grpc_pair.as_ref().map(|(_, _, addr)| *addr);
 
         let listener = bind(cfg.bind, server.fallback).await?;
         let local_addr = listener.local_addr().map_err(|err| {
@@ -131,23 +165,61 @@ fn run_server(
         }
         if !ready_json || summary {
             let _ = api.write_summary(&mut out, &base_url);
+            if let Some(addr) = grpc_local {
+                let _ = writeln!(out, "  gRPC: http://{addr}");
+            }
         }
         let _ = out.flush();
 
         if ready_json {
-            launcher::ready(local_addr, cfg.driver.as_str());
+            launcher::ready(local_addr, grpc_local, cfg.driver.as_str());
             *announced = true;
         }
 
-        let stop = async move {
-            match stdin_closed {
-                Some(closed) => {
-                    let _ = closed.await;
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        {
+            let tx = stop_tx.clone();
+            tokio::spawn(async move {
+                let stdin = async move {
+                    match stdin_closed {
+                        Some(closed) => {
+                            let _ = closed.await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    _ = shutdown_signal() => {}
+                    _ = stdin => {}
                 }
-                None => std::future::pending().await,
-            }
+                let _ = tx.send(true);
+            });
+        }
+        let wait_stop = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+            let _ = rx.wait_for(|v| *v).await;
         };
-        api.serve_listener_until(listener, stop)
+
+        #[cfg(feature = "grpc")]
+        if let Some((grpc, grpc_listener, _)) = grpc_pair {
+            let http_stop = stop_rx.clone();
+            let http_fut = async {
+                api.serve_listener_until(listener, wait_stop(http_stop))
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let grpc_fut = async {
+                grpc.serve_with_shutdown(grpc_listener, wait_stop(stop_rx))
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let res = tokio::try_join!(http_fut, grpc_fut);
+            let _ = stop_tx.send(true);
+            return res
+                .map(|((), ())| ())
+                .map_err(|err| CliError::operational(format!("server terminated with error: {err}")));
+        }
+
+        api.serve_listener_until(listener, wait_stop(stop_rx))
             .await
             .map_err(|err| CliError::operational(format!("server terminated with error: {err}")))
     })
@@ -208,13 +280,56 @@ fn watch_stdin() -> tokio::sync::oneshot::Receiver<()> {
 }
 
 #[cfg(feature = "serve")]
-async fn connect_api(
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[cfg(feature = "grpc")]
+fn grpc_options_from_http(http: &axion::api::GeneratedOptions) -> axion::grpc::GrpcOptions {
+    axion::grpc::GrpcOptions {
+        default_limit: http.default_limit,
+        max_limit: http.max_limit,
+        exposure: http.exposure.clone(),
+        relationships: http.relationships.clone(),
+        enable_health: http.enable_health,
+        ready_cache_ms: http.ready_cache_ms,
+        include_extension_routines: http.include_extension_routines,
+        include_restricted_routines: http.include_restricted_routines,
+        ..axion::grpc::GrpcOptions::default()
+    }
+}
+
+#[cfg(feature = "serve")]
+pub(crate) async fn connect_adapter(
     cfg: &crate::config::ResolvedConfig,
-    options: axion::api::GeneratedOptions,
-) -> Result<axion::api::GeneratedApi, CliError> {
+) -> Result<std::sync::Arc<dyn axion::engine::BackendAdapter>, CliError> {
     use crate::config::DriverKind;
-    #[cfg(any(feature = "turso", feature = "surrealql"))]
-    use axion::GeneratedApiConnectExt;
+    #[cfg(any(
+        feature = "sqlite",
+        feature = "postgres",
+        feature = "turso",
+        feature = "surrealql",
+        feature = "mssql"
+    ))]
+    use axion::driver::Driver;
 
     let result = match cfg.driver {
         DriverKind::Sqlite => {
@@ -222,13 +337,7 @@ async fn connect_api(
             {
                 let driver =
                     axion::drivers::sqlite::SqliteDriver::default().pool_config(cfg.pool.clone());
-                axion::api::GeneratedApi::connect_driver(
-                    &driver,
-                    &cfg.url,
-                    cfg.schemas.clone(),
-                    options,
-                )
-                .await
+                driver.connect(&cfg.url).await
             }
             #[cfg(not(feature = "sqlite"))]
             {
@@ -240,13 +349,7 @@ async fn connect_api(
             {
                 let driver = axion::drivers::postgresql::PostgresDriver::default()
                     .pool_config(cfg.pool.clone());
-                axion::api::GeneratedApi::connect_driver(
-                    &driver,
-                    &cfg.url,
-                    cfg.schemas.clone(),
-                    options,
-                )
-                .await
+                driver.connect(&cfg.url).await
             }
             #[cfg(not(feature = "postgres"))]
             {
@@ -256,12 +359,7 @@ async fn connect_api(
         DriverKind::Turso => {
             #[cfg(feature = "turso")]
             {
-                axion::api::GeneratedApi::connect_turso_with_options(
-                    &cfg.url,
-                    cfg.schemas.clone(),
-                    options,
-                )
-                .await
+                axion::drivers::turso::TursoDriver.connect(&cfg.url).await
             }
             #[cfg(not(feature = "turso"))]
             {
@@ -275,14 +373,11 @@ async fn connect_api(
                     .surreal_ns_db
                     .as_ref()
                     .expect("validated surrealql namespace/database");
-                axion::api::GeneratedApi::connect_surreal_with_options(
-                    &cfg.url,
-                    ns,
-                    db,
-                    cfg.schemas.clone(),
-                    options,
-                )
-                .await
+                let driver = axion::drivers::surrealql::SurrealDriver {
+                    namespace: ns.clone(),
+                    database: db.clone(),
+                };
+                driver.connect(&cfg.url).await
             }
             #[cfg(not(feature = "surrealql"))]
             {
@@ -294,13 +389,7 @@ async fn connect_api(
             {
                 let driver =
                     axion::drivers::mssql::MssqlDriver::default().pool_config(cfg.pool.clone());
-                axion::api::GeneratedApi::connect_driver(
-                    &driver,
-                    &cfg.url,
-                    cfg.schemas.clone(),
-                    options,
-                )
-                .await
+                driver.connect(&cfg.url).await
             }
             #[cfg(not(feature = "mssql"))]
             {
@@ -310,11 +399,26 @@ async fn connect_api(
     };
 
     result.map_err(|err| {
-        // Avoid echoing connection strings/credentials that some drivers include in raw errors.
-        let safe_err = crate::describe_error(&err, &cfg.url);
+        let safe = crate::describe_error(&err, &cfg.url);
         CliError::operational(format!(
-            "failed to connect or discover schema with driver `{}`: {safe_err}",
+            "failed to connect with driver `{}`: {safe}",
             cfg.driver.as_str()
         ))
     })
+}
+
+#[cfg(feature = "serve")]
+async fn connect_engine(
+    cfg: &crate::config::ResolvedConfig,
+) -> Result<axion::engine::Engine, CliError> {
+    let adapter = connect_adapter(cfg).await?;
+    axion::engine::Engine::discover(adapter, cfg.schemas.clone(), "default")
+        .await
+        .map_err(|err| {
+            let safe_err = crate::describe_error(&err, &cfg.url);
+            CliError::operational(format!(
+                "failed to discover schema with driver `{}`: {safe_err}",
+                cfg.driver.as_str()
+            ))
+        })
 }

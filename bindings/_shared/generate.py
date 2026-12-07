@@ -20,6 +20,7 @@ def runtime_values(contract):
         "FullCommand": contract["executable"]["full"],
         "StdinCloseArg": contract["executable"]["stdin_close"],
         "ConfigArg": contract["executable"]["config"],
+        "GrpcBindArg": contract["executable"]["grpc_bind"],
         "LanguageArg": contract["executable"]["language"],
         "LogFilterArg": contract["executable"]["log_filter"],
         "DetailsArg": contract["executable"]["details"],

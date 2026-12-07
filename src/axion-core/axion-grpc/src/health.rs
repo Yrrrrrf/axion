@@ -109,11 +109,42 @@ impl ServerStreamingService<HealthCheckRequest> for WatchHandler {
     fn call(&mut self, request: tonic::Request<HealthCheckRequest>) -> Self::Future {
         let state = self.state.clone();
         Box::pin(async move {
-            let status = resolve_status(&state, &request.into_inner().service).await?;
-            let resp = HealthCheckResponse {
-                status: status as i32,
+            let service = request.into_inner().service;
+            let initial = match resolve_status(&state, &service).await {
+                Ok(s) => s,
+                Err(_) => ServingStatus::ServiceUnknown,
             };
-            let stream: Self::ResponseStream = Box::pin(futures::stream::once(async move { Ok(resp) }));
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let _ = tx
+                .send(Ok(HealthCheckResponse {
+                    status: initial as i32,
+                }))
+                .await;
+            let poll_ms = state.options.ready_cache_ms.max(250);
+            tokio::spawn(async move {
+                let mut last = initial;
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(poll_ms));
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        _ = interval.tick() => {
+                            let next = match resolve_status(&state, &service).await {
+                                Ok(s) => s,
+                                Err(_) => ServingStatus::ServiceUnknown,
+                            };
+                            if next != last {
+                                last = next;
+                                if tx.send(Ok(HealthCheckResponse { status: next as i32 })).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            let stream: Self::ResponseStream =
+                Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
             Ok(tonic::Response::new(stream))
         })
     }

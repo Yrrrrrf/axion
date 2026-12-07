@@ -64,12 +64,14 @@ const PROTO_KEYWORDS: &[&str] = &[
     "bytes",
 ];
 
-/// Committed lockfile keeping Protobuf field numbers stable across schema migrations.
+/// Committed lockfile keeping Protobuf field and enum numbers stable across schema migrations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtoLock {
     pub version: u32,
     #[serde(default)]
     pub messages: BTreeMap<String, MessageLock>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enums: BTreeMap<String, EnumLock>,
 }
 
 impl Default for ProtoLock {
@@ -77,8 +79,21 @@ impl Default for ProtoLock {
         Self {
             version: PROTO_LOCK_VERSION,
             messages: BTreeMap::new(),
+            enums: BTreeMap::new(),
         }
     }
+}
+
+/// Persisted enum value numbers and retired reservations for one Protobuf enum.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumLock {
+    pub next_tag: i32,
+    #[serde(default)]
+    pub values: BTreeMap<String, i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reserved_tags: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reserved_names: Vec<String>,
 }
 
 /// Persisted field tags and retired reservations for one Protobuf message.
@@ -175,6 +190,8 @@ pub struct ProtoEnum {
     pub original_name: String,
     /// `(proto_variant_name, tag, wire_value)`; index 0 is always `<PREFIX>_UNSPECIFIED = 0`.
     pub variants: Vec<(String, i32, Option<String>)>,
+    pub reserved_tags: Vec<i32>,
+    pub reserved_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,24 +285,16 @@ impl ProtoPlan {
             used_types.extend([rt.args.clone(), rt.result.clone()]);
         }
 
-        let alloc_type = |preferred: &str, used: &mut HashSet<String>| -> String {
-            if used.insert(preferred.to_owned()) {
-                return preferred.to_owned();
-            }
-            let mut n = 2usize;
-            loop {
-                let candidate = format!("{preferred}{n}");
-                if used.insert(candidate.clone()) {
-                    return candidate;
-                }
-                n += 1;
-            }
+        let list_query_message = alloc_unique("AxionListQuery", "", &mut used_types);
+        let delete_response_message = alloc_unique("AxionDeleteResponse", "", &mut used_types);
+
+        let mut new_lock = ProtoLock {
+            version: PROTO_LOCK_VERSION,
+            messages: BTreeMap::new(),
+            enums: BTreeMap::new(),
         };
 
-        let list_query_message = alloc_type("AxionListQuery", &mut used_types);
-        let delete_response_message = alloc_type("AxionDeleteResponse", &mut used_types);
-
-        // 1. Enums (sorted deterministically by schema + name).
+        // 1. Enums (sorted deterministically by schema + name; tags reconciled via ProtoLock).
         let mut sorted_enums: Vec<&EnumInfo> = graph.enums.iter().collect();
         sorted_enums.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
         let mut enum_map: BTreeMap<(String, String), ProtoEnum> = BTreeMap::new();
@@ -297,30 +306,18 @@ impl ProtoPlan {
                 pascal_segment(&info.schema),
                 pascal_segment(&info.name)
             ));
-            let enum_name = alloc_type(&base, &mut used_types);
-            let prefix = upper_snake(&enum_name);
-            let mut variants = Vec::with_capacity(info.values.len() + 1);
-            let unspec = alloc_variant(&format!("{prefix}_UNSPECIFIED"), &mut used_enum_variants);
-            variants.push((unspec, 0, None));
-            for (idx, val) in info.values.iter().enumerate() {
-                let v_base = format!("{prefix}_{}", upper_snake(val));
-                let v_name = alloc_variant(&v_base, &mut used_enum_variants);
-                variants.push((v_name, (idx + 1) as i32, Some(val.clone())));
-            }
-            let pe = ProtoEnum {
-                name: enum_name,
-                schema: info.schema.clone(),
-                original_name: info.name.clone(),
-                variants,
-            };
+            let enum_name = alloc_unique(&base, "", &mut used_types);
+            let pe = reconcile_enum(
+                &enum_name,
+                info,
+                existing_lock,
+                &mut new_lock,
+                &mut used_enum_variants,
+            );
             enum_map.insert((info.schema.clone(), info.name.clone()), pe.clone());
             enums.push(pe);
         }
 
-        let mut new_lock = ProtoLock {
-            version: PROTO_LOCK_VERSION,
-            messages: BTreeMap::new(),
-        };
         let mut needs_struct_import = false;
         let mut messages = Vec::new();
 
@@ -421,7 +418,7 @@ impl ProtoPlan {
             ));
 
             // ListResponse message
-            let list_resp_name = alloc_type(&format!("{}ListResponse", rn.row), &mut used_types);
+            let list_resp_name = alloc_unique(&format!("{}ListResponse", rn.row), "", &mut used_types);
             messages.push(ProtoMessage {
                 name: list_resp_name.clone(),
                 fields: vec![
@@ -544,7 +541,11 @@ impl ProtoPlan {
                     ProtoScalar::Message(rn.identity.clone()),
                     ProtoCardinality::Plain,
                 )];
-                for col in resource.columns.iter().filter(|c| c.update_allowed()) {
+                for col in resource
+                    .columns
+                    .iter()
+                    .filter(|c| c.update_allowed() && !resource.is_identity(&c.name))
+                {
                     let ty = column_type(col);
                     let (scalar, card) = map_logical_type(
                         &ty,
@@ -628,7 +629,7 @@ impl ProtoPlan {
             let arg_specs: Vec<(String, ProtoScalar, ProtoCardinality)> = routine
                 .parameters
                 .iter()
-                .filter(|p| matches!(p.mode.as_str(), "IN" | "INOUT"))
+                .filter(|p| matches!(p.mode.as_str(), "IN" | "INOUT" | "VARIADIC"))
                 .map(|p| {
                     let optional = p.has_default || p.logical_type.nullable;
                     let (scalar, card) = map_logical_type(
@@ -707,34 +708,14 @@ impl ProtoPlan {
                 if seen_methods.insert(candidate.clone()) {
                     method.name = candidate;
                 } else if let ProtoMethodKind::Invoke { signature_id, .. } = &method.kind {
-                    let suffixed = format!("{candidate}_{signature_id}");
-                    if seen_methods.insert(suffixed.clone()) {
-                        method.name = suffixed;
-                    } else {
-                        let mut n = 2usize;
-                        loop {
-                            let next = format!("{candidate}_{n}");
-                            if seen_methods.insert(next.clone()) {
-                                method.name = next;
-                                break;
-                            }
-                            n += 1;
-                        }
-                    }
+                    method.name =
+                        alloc_unique(&format!("{candidate}_{signature_id}"), "_", &mut seen_methods);
                 } else {
-                    let mut n = 2usize;
-                    loop {
-                        let next = format!("{candidate}{n}");
-                        if seen_methods.insert(next.clone()) {
-                            method.name = next;
-                            break;
-                        }
-                        n += 1;
-                    }
+                    method.name = alloc_unique(&candidate, "", &mut seen_methods);
                 }
             }
             let svc_base = identifier(&format!("{}Service", pascal_segment(&ns)));
-            let svc_name = alloc_type(&svc_base, &mut used_services);
+            let svc_name = alloc_unique(&svc_base, "", &mut used_services);
             services.push(ProtoService {
                 name: svc_name,
                 namespace: ns,
@@ -774,6 +755,7 @@ impl ProtoPlan {
 
         for en in &self.enums {
             let _ = writeln!(out, "enum {} {{", en.name);
+            write_reserved(&mut out, &en.reserved_tags, &en.reserved_names);
             for (v_name, tag, _) in &en.variants {
                 let _ = writeln!(out, "  {v_name} = {tag};");
             }
@@ -782,24 +764,7 @@ impl ProtoPlan {
 
         for msg in &self.messages {
             let _ = writeln!(out, "message {} {{", msg.name);
-            if !msg.reserved_tags.is_empty() {
-                let tags = msg
-                    .reserved_tags
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let _ = writeln!(out, "  reserved {tags};");
-            }
-            if !msg.reserved_names.is_empty() {
-                let names = msg
-                    .reserved_names
-                    .iter()
-                    .map(|n| format!("\"{n}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let _ = writeln!(out, "  reserved {names};");
-            }
+            write_reserved(&mut out, &msg.reserved_tags, &msg.reserved_names);
             for field in &msg.fields {
                 let prefix = match field.cardinality {
                     ProtoCardinality::Plain => "",
@@ -913,6 +878,158 @@ fn map_scalar(
     }
 }
 
+struct ReconciledTags<T> {
+    next_tag: T,
+    assigned: Vec<(String, T)>,
+    lock_map: BTreeMap<String, T>,
+    reserved_tags: Vec<T>,
+    reserved_names: Vec<String>,
+}
+
+/// Shared tag reconciliation for both messages (`u32`) and enums (`i32`): preserves existing tags,
+/// retires dropped keys into `reserved`, and allocates monotonic tags for new keys.
+fn reconcile_tags<T: Copy + Ord + std::hash::Hash>(
+    keys: &[String],
+    prev_map: Option<&BTreeMap<String, T>>,
+    prev_reserved_tags: Option<&[T]>,
+    prev_reserved_names: Option<&[String]>,
+    initial_next: T,
+    extra_taken: &[T],
+    format_reserved_name: impl Fn(&str) -> String,
+    allocate_next: impl Fn(T, &HashSet<T>) -> T,
+    increment: impl Fn(T) -> T,
+) -> ReconciledTags<T> {
+    let mut reserved_tags: BTreeSet<T> = prev_reserved_tags
+        .map(|s| s.iter().copied().collect())
+        .unwrap_or_default();
+    let mut reserved_names: BTreeSet<String> = prev_reserved_names
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+
+    let current_set: HashSet<&str> = keys.iter().map(String::as_str).collect();
+    if let Some(prev) = prev_map {
+        for (old_key, &old_tag) in prev {
+            if !current_set.contains(old_key.as_str()) {
+                reserved_tags.insert(old_tag);
+                reserved_names.insert(format_reserved_name(old_key));
+            }
+        }
+    }
+
+    let mut taken: HashSet<T> = reserved_tags.iter().copied().collect();
+    taken.extend(extra_taken.iter().copied());
+    if let Some(prev) = prev_map {
+        for (k, &t) in prev {
+            if current_set.contains(k.as_str()) {
+                taken.insert(t);
+            }
+        }
+    }
+
+    let mut next_tag = initial_next;
+    let mut lock_map = BTreeMap::new();
+    let mut assigned = Vec::with_capacity(keys.len());
+    for key in keys {
+        let tag = if let Some(&existing) = prev_map.and_then(|m| m.get(key)) {
+            existing
+        } else {
+            let fresh = allocate_next(next_tag, &taken);
+            taken.insert(fresh);
+            next_tag = increment(fresh);
+            fresh
+        };
+        if tag >= next_tag {
+            next_tag = increment(tag);
+        }
+        lock_map.insert(key.clone(), tag);
+        assigned.push((key.clone(), tag));
+    }
+
+    ReconciledTags {
+        next_tag,
+        assigned,
+        lock_map,
+        reserved_tags: reserved_tags.into_iter().collect(),
+        reserved_names: reserved_names.into_iter().collect(),
+    }
+}
+
+fn write_reserved<T: std::fmt::Display>(out: &mut String, tags: &[T], names: &[String]) {
+    if !tags.is_empty() {
+        let joined = tags
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  reserved {joined};");
+    }
+    if !names.is_empty() {
+        let joined = names
+            .iter()
+            .map(|n| format!("\"{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  reserved {joined};");
+    }
+}
+
+fn reconcile_enum(
+    enum_name: &str,
+    info: &EnumInfo,
+    existing_lock: Option<&ProtoLock>,
+    new_lock: &mut ProtoLock,
+    used_enum_variants: &mut HashSet<String>,
+) -> ProtoEnum {
+    let prefix = upper_snake(enum_name);
+    let prev = existing_lock.and_then(|l| l.enums.get(enum_name));
+    let rec = reconcile_tags(
+        &info.values,
+        prev.map(|e| &e.values),
+        prev.map(|e| e.reserved_tags.as_slice()),
+        prev.map(|e| e.reserved_names.as_slice()),
+        prev.map_or(1, |e| e.next_tag.max(1)),
+        &[0],
+        |old_val| format!("{prefix}_{}", upper_snake(old_val)),
+        |mut tag, taken| {
+            while taken.contains(&tag) {
+                tag += 1;
+            }
+            tag
+        },
+        |t| t + 1,
+    );
+
+    for name in &rec.reserved_names {
+        used_enum_variants.insert(name.clone());
+    }
+    let mut variants = Vec::with_capacity(rec.assigned.len() + 1);
+    let unspec = alloc_variant(&format!("{prefix}_UNSPECIFIED"), used_enum_variants);
+    variants.push((unspec, 0, None));
+    for (val, tag) in rec.assigned {
+        let v_name = alloc_variant(&format!("{prefix}_{}", upper_snake(&val)), used_enum_variants);
+        variants.push((v_name, tag, Some(val)));
+    }
+
+    new_lock.enums.insert(
+        enum_name.to_owned(),
+        EnumLock {
+            next_tag: rec.next_tag,
+            values: rec.lock_map,
+            reserved_tags: rec.reserved_tags.clone(),
+            reserved_names: rec.reserved_names.clone(),
+        },
+    );
+
+    ProtoEnum {
+        name: enum_name.to_owned(),
+        schema: info.schema.clone(),
+        original_name: info.name.clone(),
+        variants,
+        reserved_tags: rec.reserved_tags,
+        reserved_names: rec.reserved_names,
+    }
+}
+
 fn reconcile_message(
     name: &str,
     specs: Vec<(String, ProtoScalar, ProtoCardinality)>,
@@ -920,57 +1037,28 @@ fn reconcile_message(
     new_lock: &mut ProtoLock,
 ) -> ProtoMessage {
     let prev = existing_lock.and_then(|l| l.messages.get(name));
-    let mut reserved_tags: BTreeSet<u32> = prev
-        .map(|m| m.reserved_tags.iter().copied().collect())
-        .unwrap_or_default();
-    let mut reserved_names: BTreeSet<String> = prev
-        .map(|m| m.reserved_names.iter().cloned().collect())
-        .unwrap_or_default();
+    let keys: Vec<String> = specs.iter().map(|(k, _, _)| k.clone()).collect();
+    let rec = reconcile_tags(
+        &keys,
+        prev.map(|m| &m.fields),
+        prev.map(|m| m.reserved_tags.as_slice()),
+        prev.map(|m| m.reserved_names.as_slice()),
+        prev.map_or(1, |m| m.next_tag.max(1)),
+        &[],
+        sanitize_proto_field,
+        next_valid_tag,
+        |t| t + 1,
+    );
 
-    let current_keys: HashSet<&str> = specs.iter().map(|(k, _, _)| k.as_str()).collect();
-    if let Some(prev_msg) = prev {
-        for (old_key, &old_tag) in &prev_msg.fields {
-            if !current_keys.contains(old_key.as_str()) {
-                reserved_tags.insert(old_tag);
-                reserved_names.insert(sanitize_proto_field(old_key));
-            }
-        }
-    }
-
-    let mut taken_tags: HashSet<u32> = reserved_tags.iter().copied().collect();
-    if let Some(prev_msg) = prev {
-        for (k, &t) in &prev_msg.fields {
-            if current_keys.contains(k.as_str()) {
-                taken_tags.insert(t);
-            }
-        }
-    }
-
-    let mut next_tag = prev.map_or(1, |m| m.next_tag.max(1));
-    let mut used_proto_names: HashSet<String> = reserved_names.iter().cloned().collect();
-    let mut lock_fields = BTreeMap::new();
+    let mut used_proto_names: HashSet<String> = rec.reserved_names.iter().cloned().collect();
     let mut fields = Vec::with_capacity(specs.len());
-
-    for (wire_key, scalar, cardinality) in specs {
-        let tag = if let Some(&existing_tag) = prev.and_then(|m| m.fields.get(&wire_key)) {
-            existing_tag
-        } else {
-            let assigned = next_valid_tag(next_tag, &taken_tags);
-            taken_tags.insert(assigned);
-            next_tag = assigned + 1;
-            assigned
-        };
-        if tag >= next_tag {
-            next_tag = tag + 1;
-        }
-        lock_fields.insert(wire_key.clone(), tag);
-
+    for ((wire_key, scalar, cardinality), (_, tag)) in specs.into_iter().zip(rec.assigned) {
         let base_proto = match wire_key.as_str() {
             "__identity" => "identity".to_owned(),
             "__unset" => "unset".to_owned(),
             other => sanitize_proto_field(other),
         };
-        let proto_name = alloc_field_name(&base_proto, &mut used_proto_names);
+        let proto_name = alloc_unique(&base_proto, "_", &mut used_proto_names);
         fields.push(ProtoField {
             tag,
             proto_name,
@@ -980,23 +1068,21 @@ fn reconcile_message(
         });
     }
 
-    let reserved_tags_vec: Vec<u32> = reserved_tags.into_iter().collect();
-    let reserved_names_vec: Vec<String> = reserved_names.into_iter().collect();
     new_lock.messages.insert(
         name.to_owned(),
         MessageLock {
-            next_tag,
-            fields: lock_fields,
-            reserved_tags: reserved_tags_vec.clone(),
-            reserved_names: reserved_names_vec.clone(),
+            next_tag: rec.next_tag,
+            fields: rec.lock_map,
+            reserved_tags: rec.reserved_tags.clone(),
+            reserved_names: rec.reserved_names.clone(),
         },
     );
 
     ProtoMessage {
         name: name.to_owned(),
         fields,
-        reserved_tags: reserved_tags_vec,
-        reserved_names: reserved_names_vec,
+        reserved_tags: rec.reserved_tags,
+        reserved_names: rec.reserved_names,
     }
 }
 
@@ -1032,13 +1118,13 @@ fn sanitize_proto_field(raw: &str) -> String {
     ident
 }
 
-fn alloc_field_name(base: &str, used: &mut HashSet<String>) -> String {
+fn alloc_unique(base: &str, sep: &str, used: &mut HashSet<String>) -> String {
     if used.insert(base.to_owned()) {
         return base.to_owned();
     }
     let mut n = 2usize;
     loop {
-        let candidate = format!("{base}_{n}");
+        let candidate = format!("{base}{sep}{n}");
         if used.insert(candidate.clone()) {
             return candidate;
         }
@@ -1057,17 +1143,7 @@ fn alloc_variant(base: &str, used: &mut HashSet<String>) -> String {
     } else {
         base.to_owned()
     };
-    if used.insert(clean.clone()) {
-        return clean;
-    }
-    let mut n = 2usize;
-    loop {
-        let candidate = format!("{clean}_{n}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        n += 1;
-    }
+    alloc_unique(&clean, "_", used)
 }
 
 #[cfg(test)]
@@ -1137,5 +1213,47 @@ mod tests {
         assert_eq!(by_key["display_name"], 4);
         assert_eq!(row2.reserved_tags, vec![3]);
         assert_eq!(row2.reserved_names, vec!["legacy_bio"]);
+    }
+
+    #[test]
+    fn lockfile_preserves_enum_numbers_and_reserves_dropped_variants() {
+        let make_graph = |values: &[&str]| SchemaGraph {
+            source: "default".into(),
+            namespaces: vec!["app".into()],
+            enums: vec![EnumInfo {
+                schema: "app".into(),
+                name: "status".into(),
+                values: values.iter().map(|s| (*s).to_owned()).collect(),
+            }],
+            ..Default::default()
+        };
+
+        let (p1, lock1) = ProtoPlan::build(&make_graph(&["draft", "active", "archived"]), None);
+        let e1 = &p1.enums[0];
+        assert_eq!(
+            e1.variants
+                .iter()
+                .filter_map(|(_, tag, w)| w.as_deref().map(|v| (v, *tag)))
+                .collect::<Vec<_>>(),
+            vec![("draft", 1), ("active", 2), ("archived", 3)]
+        );
+
+        // Insert "pending" at the front and drop "active" (2): draft stays 1, archived stays 3,
+        // 2 is reserved, and pending gets 4.
+        let (p2, _lock2) = ProtoPlan::build(
+            &make_graph(&["pending", "draft", "archived"]),
+            Some(&lock1),
+        );
+        let e2 = &p2.enums[0];
+        let by_val: BTreeMap<_, _> = e2
+            .variants
+            .iter()
+            .filter_map(|(_, tag, w)| w.as_deref().map(|v| (v, *tag)))
+            .collect();
+        assert_eq!(by_val["draft"], 1);
+        assert_eq!(by_val["archived"], 3);
+        assert_eq!(by_val["pending"], 4);
+        assert_eq!(e2.reserved_tags, vec![2]);
+        assert_eq!(e2.reserved_names, vec!["APP_STATUS_ENUM_ACTIVE"]);
     }
 }

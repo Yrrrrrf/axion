@@ -11,7 +11,7 @@ use crate::{
     server::{GrpcGeneration, GrpcState},
 };
 use axion_db::{
-    contract::{ErrorCode, Operation, QuerySpec, RecordRef, Resource, ResourceId, ResultSpec},
+    contract::{ErrorCode, Operation, QuerySpec, RecordRef, Resource, ResourceId, Routine},
     engine::{Engine, EngineError, ExecutionContext, HttpResult},
 };
 use bytes::Bytes;
@@ -278,27 +278,55 @@ impl Service<Request<Body>> for EngineServiceServer {
     }
 }
 
+pub(crate) async fn authorize(
+    state: &GrpcState,
+    metadata: &MetadataMap,
+    admin: bool,
+) -> Result<(), Status> {
+    if let Some(auth) = &state.options.authorize {
+        auth(metadata).await?;
+    }
+    if admin && let Some(auth_admin) = &state.options.authorize_admin {
+        auth_admin(metadata).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn authorize_and_context(
     state: &GrpcState,
     metadata: &MetadataMap,
     admin: bool,
 ) -> Result<ExecutionContext, Status> {
-    if admin {
-        if let Some(auth) = state
-            .options
-            .authorize_admin
-            .as_ref()
-            .or(state.options.authorize.as_ref())
-        {
-            auth(metadata).await?;
-        }
-    } else if let Some(auth) = &state.options.authorize {
-        auth(metadata).await?;
-    }
+    authorize(state, metadata, admin).await?;
     match &state.options.context_extractor {
         Some(extract) => extract(metadata).await,
         None => Ok(ExecutionContext::default()),
     }
+}
+
+pub(crate) fn rows_from_value(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(rows) => rows,
+        other => vec![other],
+    }
+}
+
+pub(crate) async fn invoke_routine(
+    engine: &Engine,
+    routine: &Routine,
+    args: Value,
+    ctx: &ExecutionContext,
+) -> Result<Value, Status> {
+    engine.invoke_http_with(routine, args, ctx).await.map_err(|err| {
+        if matches!(err, EngineError::InvalidRecord(_)) {
+            status_from_code(
+                ErrorCode::Internal,
+                "Adapter returned an invalid routine result",
+            )
+        } else {
+            status_from_error(err)
+        }
+    })
 }
 
 pub(crate) fn lookup_resource<'a>(
@@ -406,7 +434,7 @@ fn handle_get_graph(
     req: tonic::Request<GetGraphRequest>,
 ) -> Pin<Box<dyn Future<Output = Result<tonic::Response<GetGraphResponse>, Status>> + Send>> {
     Box::pin(async move {
-        authorize_and_context(&state, req.metadata(), false).await?;
+        authorize(&state, req.metadata(), false).await?;
         let generation = state.current.load();
         Ok(tonic::Response::new(GetGraphResponse {
             revision: generation.revision.clone(),
@@ -420,7 +448,7 @@ fn handle_reload(
     req: tonic::Request<ReloadCacheRequest>,
 ) -> Pin<Box<dyn Future<Output = Result<tonic::Response<ReloadCacheResponse>, Status>> + Send>> {
     Box::pin(async move {
-        authorize_and_context(&state, req.metadata(), true).await?;
+        authorize(&state, req.metadata(), true).await?;
         let revision = state.reload().await.map_err(status_from_error)?;
         Ok(tonic::Response::new(ReloadCacheResponse { revision }))
     })
@@ -439,6 +467,7 @@ fn handle_list(
         let query = build_list_query(
             &generation.engine,
             resource,
+            &generation.engine.graph().capabilities,
             inner.limit,
             inner.offset,
             inner.sort.as_deref(),
@@ -451,17 +480,9 @@ fn handle_list(
             .cursor
             .as_ref()
             .map(|_| (query.sort.clone(), query.limit));
-        let op = Operation {
-            kind: "read".into(),
-            resource: res_id,
-            query,
-            identity: Vec::new(),
-            values: Vec::new(),
-            unset: Vec::new(),
-        };
         let result = generation
             .engine
-            .execute_http_raw_with(op, &ctx)
+            .execute_http_raw_with(Operation::read(res_id, query), &ctx)
             .await
             .map_err(status_from_error)?;
         let next = cursor_meta.and_then(|(sort, limit)| next_cursor(&result, &sort, limit));
@@ -493,6 +514,7 @@ impl ServerStreamingService<ListRequest> for StreamListHandler {
             let query = build_list_query(
                 &generation.engine,
                 resource,
+                &generation.engine.graph().capabilities,
                 inner.limit,
                 inner.offset,
                 inner.sort.as_deref(),
@@ -501,30 +523,19 @@ impl ServerStreamingService<ListRequest> for StreamListHandler {
                 state.options.default_limit,
                 state.options.max_limit,
             )?;
-            let op = Operation {
-                kind: "read".into(),
-                resource: res_id,
-                query,
-                identity: Vec::new(),
-                values: Vec::new(),
-                unset: Vec::new(),
-            };
             let value = generation
                 .engine
-                .execute_http_with(op, &ctx)
+                .execute_http_with(Operation::read(res_id, query), &ctx)
                 .await
                 .map_err(status_from_error)?;
-            let rows = match value {
-                Value::Array(rows) => rows,
-                other => vec![other],
-            };
-            let stream: Self::ResponseStream = Box::pin(futures::stream::iter(rows.into_iter().map(|row| {
-                serde_json::to_vec(&row)
-                    .map(|b| RecordChunk {
-                        record_json: Bytes::from(b),
-                    })
-                    .map_err(|e| status_from_code(ErrorCode::Internal, e.to_string()))
-            })));
+            let stream: Self::ResponseStream =
+                Box::pin(futures::stream::iter(rows_from_value(value).into_iter().map(|row| {
+                    serde_json::to_vec(&row)
+                        .map(|b| RecordChunk {
+                            record_json: Bytes::from(b),
+                        })
+                        .map_err(|e| status_from_code(ErrorCode::Internal, e.to_string()))
+                })));
             Ok(tonic::Response::new(stream))
         })
     }
@@ -542,24 +553,9 @@ fn handle_get(
             lookup_resource(&generation, &inner.namespace, &inner.resource, "read")?;
         let identity =
             parse_identity_bytes(&generation.engine, resource, &res_id, &inner.identity_json)?;
-        let op = Operation {
-            kind: "read".into(),
-            resource: res_id,
-            query: QuerySpec {
-                limit: 2,
-                result: ResultSpec {
-                    cardinality: "one".into(),
-                    field: Vec::new(),
-                },
-                ..Default::default()
-            },
-            identity,
-            values: Vec::new(),
-            unset: Vec::new(),
-        };
         let result = generation
             .engine
-            .execute_http_with(op, &ctx)
+            .execute_http_with(Operation::single_read(res_id, identity), &ctx)
             .await
             .map_err(status_from_error)?;
         if result.is_null() {
@@ -583,17 +579,9 @@ fn handle_create(
         let (res_id, _) =
             lookup_resource(&generation, &inner.namespace, &inner.resource, "create")?;
         let values = parse_values_bytes(&inner.values_json)?;
-        let op = Operation {
-            kind: "create".into(),
-            resource: res_id,
-            query: Default::default(),
-            identity: Vec::new(),
-            values,
-            unset: Vec::new(),
-        };
         let result = generation
             .engine
-            .execute_http_with(op, &ctx)
+            .execute_http_with(Operation::create(res_id, values), &ctx)
             .await
             .map_err(status_from_error)?;
         let record_json = serde_json::to_vec(&result)
@@ -616,17 +604,9 @@ fn handle_update(
         let identity =
             parse_identity_bytes(&generation.engine, resource, &res_id, &inner.identity_json)?;
         let values = parse_values_bytes(&inner.values_json)?;
-        let op = Operation {
-            kind: "update".into(),
-            resource: res_id,
-            query: Default::default(),
-            identity,
-            values,
-            unset: inner.unset,
-        };
         let result = generation
             .engine
-            .execute_http_with(op, &ctx)
+            .execute_http_with(Operation::update(res_id, identity, values, inner.unset), &ctx)
             .await
             .map_err(status_from_error)?;
         if result.is_null() {
@@ -651,17 +631,9 @@ fn handle_delete(
             lookup_resource(&generation, &inner.namespace, &inner.resource, "delete")?;
         let identity =
             parse_identity_bytes(&generation.engine, resource, &res_id, &inner.identity_json)?;
-        let op = Operation {
-            kind: "delete".into(),
-            resource: res_id,
-            query: Default::default(),
-            identity,
-            values: Vec::new(),
-            unset: Vec::new(),
-        };
         let result = generation
             .engine
-            .execute_http_with(op, &ctx)
+            .execute_http_with(Operation::delete(res_id, identity), &ctx)
             .await
             .map_err(status_from_error)?;
         let deleted = result.as_u64().unwrap_or(1);
@@ -698,17 +670,9 @@ fn handle_query(
                 format!("QuerySpec limit must be between 1 and {}", state.options.max_limit),
             ));
         }
-        let op = Operation {
-            kind: "read".into(),
-            resource: res_id,
-            query,
-            identity: Vec::new(),
-            values: Vec::new(),
-            unset: Vec::new(),
-        };
         let result = generation
             .engine
-            .execute_http_raw_with(op, &ctx)
+            .execute_http_raw_with(Operation::read(res_id, query), &ctx)
             .await
             .map_err(status_from_error)?;
         Ok(tonic::Response::new(QueryResponse {
@@ -778,20 +742,7 @@ fn handle_invoke(
             })?
         };
 
-        let result = generation
-            .engine
-            .invoke_http_with(routine, args, &ctx)
-            .await
-            .map_err(|err| {
-                if matches!(err, EngineError::InvalidRecord(_)) {
-                    status_from_code(
-                        ErrorCode::Internal,
-                        "Adapter returned an invalid routine result",
-                    )
-                } else {
-                    status_from_error(err)
-                }
-            })?;
+        let result = invoke_routine(&generation.engine, routine, args, &ctx).await?;
 
         let result_json = serde_json::to_vec(&result)
             .map(Bytes::from)

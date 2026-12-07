@@ -42,6 +42,8 @@ struct Ready<'a> {
     event: &'static str,
     protocol_version: u32,
     url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grpc_url: Option<String>,
     version: &'static str,
     driver: &'a str,
 }
@@ -61,17 +63,24 @@ fn write_event(event: impl Serialize) {
     }
 }
 
-pub fn ready(mut address: SocketAddr, driver: &str) {
+fn normalize_local(mut address: SocketAddr) -> SocketAddr {
     if address.ip().is_unspecified() {
         address.set_ip(match address.ip() {
             IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
             IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
         });
     }
+    address
+}
+
+pub fn ready(address: SocketAddr, grpc_address: Option<SocketAddr>, driver: &str) {
+    let address = normalize_local(address);
+    let grpc_url = grpc_address.map(|addr| format!("http://{}", normalize_local(addr)));
     write_event(Ready {
         event: READY,
         protocol_version: PROTOCOL_VERSION,
         url: format!("http://{address}"),
+        grpc_url,
         version: env!("CARGO_PKG_VERSION"),
         driver,
     });
@@ -115,6 +124,7 @@ pub fn contract() -> Value {
             "full": "full",
             "stdin_close": EXIT_ON_STDIN_CLOSE,
             "config": "--config",
+            "grpc_bind": "--grpc-bind",
             "language": "--types",
             "log_filter": "--log-level",
             "details": "--details",

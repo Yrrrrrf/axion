@@ -365,52 +365,14 @@ impl WireSchema {
         value: &Value,
         buf: &mut BytesMut,
     ) -> Result<(), Status> {
+        if is_packable(scalar) {
+            if omit_default && self.is_default_packable(scalar, value)? {
+                return Ok(());
+            }
+            write_key(buf, tag, expected_wire_type(scalar));
+            return self.encode_packed_scalar(scalar, value, buf);
+        }
         match scalar {
-            ProtoScalar::Int32 => {
-                let n = json_to_i64(value)? as i32;
-                if omit_default && n == 0 {
-                    return Ok(());
-                }
-                write_key(buf, tag, WIRE_VARINT);
-                // Protobuf int32 negative numbers sign-extend to 64-bit varint.
-                write_varint(buf, (n as i64) as u64);
-            }
-            ProtoScalar::Int64 => {
-                let n = json_to_i64(value)?;
-                if omit_default && n == 0 {
-                    return Ok(());
-                }
-                write_key(buf, tag, WIRE_VARINT);
-                write_varint(buf, n as u64);
-            }
-            ProtoScalar::UInt64 => {
-                let n = json_to_u64(value)?;
-                if omit_default && n == 0 {
-                    return Ok(());
-                }
-                write_key(buf, tag, WIRE_VARINT);
-                write_varint(buf, n);
-            }
-            ProtoScalar::Bool => {
-                let b = value
-                    .as_bool()
-                    .ok_or_else(|| bad_encode("expected boolean"))?;
-                if omit_default && !b {
-                    return Ok(());
-                }
-                write_key(buf, tag, WIRE_VARINT);
-                write_varint(buf, u64::from(b));
-            }
-            ProtoScalar::Double => {
-                let f = value
-                    .as_f64()
-                    .ok_or_else(|| bad_encode("expected number"))?;
-                if omit_default && f == 0.0 && f.is_sign_positive() {
-                    return Ok(());
-                }
-                write_key(buf, tag, WIRE_64BIT);
-                buf.put_f64_le(f);
-            }
             ProtoScalar::String => {
                 let s = match value {
                     Value::String(s) => s.clone(),
@@ -433,21 +395,6 @@ impl WireSchema {
                 write_key(buf, tag, WIRE_LEN);
                 write_bytes(buf, &raw);
             }
-            ProtoScalar::Enum(enum_name) => {
-                let s = value
-                    .as_str()
-                    .ok_or_else(|| bad_encode("expected string for enum"))?;
-                let en = self
-                    .enums
-                    .get(enum_name)
-                    .ok_or_else(|| bad_encode("unknown enum"))?;
-                let code = en.by_value.get(s).copied().unwrap_or(0);
-                if omit_default && code == 0 {
-                    return Ok(());
-                }
-                write_key(buf, tag, WIRE_VARINT);
-                write_varint(buf, (code as i64) as u64);
-            }
             ProtoScalar::Message(nested_name) => {
                 let obj = value
                     .as_object()
@@ -465,9 +412,37 @@ impl WireSchema {
                 write_key(buf, tag, WIRE_LEN);
                 write_bytes(buf, &nested);
             }
-            ProtoScalar::StringMap => {}
+            _ => {}
         }
         Ok(())
+    }
+
+    fn is_default_packable(&self, scalar: &ProtoScalar, value: &Value) -> Result<bool, Status> {
+        Ok(match scalar {
+            ProtoScalar::Int32 => json_to_i64(value)? as i32 == 0,
+            ProtoScalar::Int64 => json_to_i64(value)? == 0,
+            ProtoScalar::UInt64 => json_to_u64(value)? == 0,
+            ProtoScalar::Bool => !value
+                .as_bool()
+                .ok_or_else(|| bad_encode("expected boolean"))?,
+            ProtoScalar::Double => {
+                let f = value
+                    .as_f64()
+                    .ok_or_else(|| bad_encode("expected number"))?;
+                f == 0.0 && f.is_sign_positive()
+            }
+            ProtoScalar::Enum(enum_name) => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| bad_encode("expected string for enum"))?;
+                let en = self
+                    .enums
+                    .get(enum_name)
+                    .ok_or_else(|| bad_encode("unknown enum"))?;
+                en.by_value.get(s).copied().unwrap_or(0) == 0
+            }
+            _ => false,
+        })
     }
 
     fn encode_packed_scalar(
@@ -499,12 +474,11 @@ impl WireSchema {
                 let s = value
                     .as_str()
                     .ok_or_else(|| bad_encode("expected enum string"))?;
-                let code = self
+                let en = self
                     .enums
                     .get(enum_name)
-                    .and_then(|e| e.by_value.get(s))
-                    .copied()
-                    .unwrap_or(0);
+                    .ok_or_else(|| bad_encode("unknown enum"))?;
+                let code = en.by_value.get(s).copied().unwrap_or(0);
                 write_varint(buf, (code as i64) as u64);
             }
             _ => return Err(bad_encode("non-packable type in packed encoder")),

@@ -19,7 +19,7 @@ pub mod reflection;
 mod server;
 mod wire;
 
-pub use axion_db::proto::{DEFAULT_PROTO_PACKAGE, MessageLock, ProtoLock, ProtoPlan};
+pub use axion_db::proto::{DEFAULT_PROTO_PACKAGE, EnumLock, MessageLock, ProtoLock, ProtoPlan};
 pub use engine_service::EngineServiceClient;
 pub use error::{ERROR_CODE_HEADER, grpc_code, status_from_code, status_from_error};
 pub use health::{HealthCheckRequest, HealthCheckResponse, HealthClient, ServingStatus};

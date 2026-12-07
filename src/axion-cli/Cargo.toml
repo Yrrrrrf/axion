@@ -38,6 +38,7 @@ postgres = ["serve", "axion/postgres"]
 turso = ["serve", "axion/turso"]
 surrealql = ["serve", "axion/surrealql"]
 mssql = ["serve", "axion/mssql"]
+grpc = ["serve", "axion/grpc"]
 # Use mimalloc instead of the system allocator.
 mimalloc = ["dep:mimalloc"]
 

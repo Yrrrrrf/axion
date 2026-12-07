@@ -659,3 +659,251 @@ async fn routines_work_over_both_layer1_and_layer2_grpc() {
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn notin_filter_and_http_grpc_graph_parity() {
+    use tower::ServiceExt as _;
+
+    let engine = blog_engine().await;
+
+    // Identical exposure settings on HTTP and gRPC must publish the exact same graph & revision.
+    let http = GeneratedApi::with_options(
+        engine.clone(),
+        GeneratedOptions::new().exclude_resources(["posts"]),
+    )
+    .unwrap();
+    let grpc_server = GrpcServer::with_options(
+        engine,
+        GrpcOptions::new().exclude_resources(["posts"]),
+    )
+    .unwrap();
+
+    let http_resp = http
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/dt/graph")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let http_bytes = axum::body::to_bytes(http_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let http_graph: Value = serde_json::from_slice(&http_bytes).unwrap();
+
+    let (channel, shutdown) = spawn_grpc(grpc_server).await;
+    let mut client = EngineServiceClient::new(channel);
+
+    let grpc_graph_resp = client.get_graph(GetGraphRequest {}).await.unwrap().into_inner();
+    let grpc_graph: Value = serde_json::from_slice(&grpc_graph_resp.graph_json).unwrap();
+    assert_eq!(http_graph, grpc_graph);
+    assert_eq!(http_graph["revision"], grpc_graph_resp.revision);
+
+    // Regression: `name__notin` comma-separated membership filter works cleanly over gRPC.
+    for name in ["Ada", "Grace", "Alan"] {
+        client
+            .create(CreateRequest {
+                namespace: "main".into(),
+                resource: "authors".into(),
+                values_json: Bytes::from(serde_json::to_vec(&json!({"name": name})).unwrap()),
+            })
+            .await
+            .unwrap();
+    }
+    let filtered = client
+        .list(ListRequest {
+            namespace: "main".into(),
+            resource: "authors".into(),
+            limit: Some(10),
+            offset: None,
+            sort: Some("id".into()),
+            filters: HashMap::from([("name__notin".into(), "Ada,Alan".into())]),
+            cursor: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let rows: Value = serde_json::from_slice(&filtered.rows_json).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["name"], "Grace");
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn reload_cache_preserves_proto_lock_history_across_migrations() {
+    use axion::grpc::engine_service::ReloadCacheRequest;
+
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, legacy TEXT)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let engine = Engine::sqlite(pool.clone(), vec![]).await.unwrap();
+    let server = GrpcServer::new(engine).unwrap();
+
+    let (_, lock0) = server.proto_plan();
+    assert_eq!(lock0.messages["MainNotes"].fields["legacy"], 3);
+
+    let (channel, shutdown) = spawn_grpc(server.clone()).await;
+    let mut client = EngineServiceClient::new(channel);
+
+    // Reload 1: drop `legacy` (tag 3 must become reserved).
+    sqlx::query("ALTER TABLE notes DROP COLUMN legacy")
+        .execute(&pool)
+        .await
+        .unwrap();
+    client.reload_cache(ReloadCacheRequest {}).await.unwrap();
+    let (_, lock1) = server.proto_plan();
+    assert_eq!(lock1.messages["MainNotes"].reserved_tags, vec![3]);
+
+    // Reload 2: add `summary` (must get tag 4, NEVER reusing reserved tag 3).
+    sqlx::query("ALTER TABLE notes ADD COLUMN summary TEXT")
+        .execute(&pool)
+        .await
+        .unwrap();
+    client.reload_cache(ReloadCacheRequest {}).await.unwrap();
+    let (_, lock2) = server.proto_plan();
+    assert_eq!(lock2.messages["MainNotes"].fields["summary"], 4);
+    assert_eq!(lock2.messages["MainNotes"].reserved_tags, vec![3]);
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn health_watch_emits_status_transitions() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query("CREATE TABLE ping_items (id INTEGER PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let engine = Engine::sqlite(pool.clone(), vec![]).await.unwrap();
+    let server = GrpcServer::with_options(engine, GrpcOptions::new().ready_cache_ms(0)).unwrap();
+    let (channel, shutdown) = spawn_grpc(server).await;
+
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await.unwrap();
+    let mut stream = grpc
+        .server_streaming::<_, axion::grpc::HealthCheckResponse, _>(
+            Request::new(HealthCheckRequest {
+                service: String::new(),
+            }),
+            http::uri::PathAndQuery::from_static("/grpc.health.v1.Health/Watch"),
+            ProstCodec::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.status, ServingStatus::Serving as i32);
+
+    // Closing the SQLite pool should cause Watch to emit NotServing on its next tick.
+    pool.close().await;
+    let second = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+        .await
+        .expect("expected NotServing transition")
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.status, ServingStatus::NotServing as i32);
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn health_watch_unknown_service_and_admin_auth_and_context_isolation() {
+    use axion::grpc::engine_service::ReloadCacheRequest;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tonic::Status;
+
+    let engine = blog_engine().await;
+    let ctx_calls = Arc::new(AtomicUsize::new(0));
+    let ctx_calls_hook = ctx_calls.clone();
+
+    let server = GrpcServer::with_options(
+        engine,
+        GrpcOptions::new()
+            .with_reflection(false)
+            .require_bearer_secret("user-token")
+            .authorize_admin(Arc::new(|metadata| {
+                let ok = metadata
+                    .get("x-admin")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v == "yes");
+                Box::pin(async move {
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(Status::permission_denied("admin required"))
+                    }
+                })
+            }))
+            .context_extractor(Arc::new(move |_| {
+                ctx_calls_hook.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(Status::invalid_argument("tenant header missing")) })
+            })),
+    )
+    .unwrap();
+
+    let (channel, shutdown) = spawn_grpc(server).await;
+
+    // 1. With reflection disabled, Health/Check reports NOT_FOUND for ServerReflection,
+    //    while Health/Watch emits SERVICE_UNKNOWN on the stream per grpc.health.v1.
+    let mut health = HealthClient::new(channel.clone());
+    let err = health
+        .check(HealthCheckRequest {
+            service: "grpc.reflection.v1.ServerReflection".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+
+    let mut raw_grpc = tonic::client::Grpc::new(channel.clone());
+    raw_grpc.ready().await.unwrap();
+    let mut watch = raw_grpc
+        .server_streaming::<_, axion::grpc::HealthCheckResponse, _>(
+            Request::new(HealthCheckRequest {
+                service: "nonexistent.Service".into(),
+            }),
+            http::uri::PathAndQuery::from_static("/grpc.health.v1.Health/Watch"),
+            ProstCodec::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let msg = watch.next().await.unwrap().unwrap();
+    assert_eq!(msg.status, ServingStatus::ServiceUnknown as i32);
+
+    // 2. ReloadCache must run BOTH authorize AND authorize_admin (cannot bypass authorize with x-admin alone).
+    let mut client = EngineServiceClient::new(channel);
+    let mut admin_only = Request::new(ReloadCacheRequest {});
+    admin_only
+        .metadata_mut()
+        .insert("x-admin", "yes".parse().unwrap());
+    let err = client.reload_cache(admin_only).await.unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated);
+
+    // 3. GetGraph and ReloadCache must NOT invoke context_extractor.
+    let mut graph_req = Request::new(GetGraphRequest {});
+    graph_req
+        .metadata_mut()
+        .insert("authorization", "Bearer user-token".parse().unwrap());
+    client.get_graph(graph_req).await.unwrap();
+
+    let mut reload_req = Request::new(ReloadCacheRequest {});
+    reload_req
+        .metadata_mut()
+        .insert("authorization", "Bearer user-token".parse().unwrap());
+    reload_req
+        .metadata_mut()
+        .insert("x-admin", "yes".parse().unwrap());
+    client.reload_cache(reload_req).await.unwrap();
+    assert_eq!(ctx_calls.load(Ordering::SeqCst), 0);
+
+    let _ = shutdown.send(());
+}

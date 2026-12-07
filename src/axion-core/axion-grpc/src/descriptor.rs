@@ -25,6 +25,7 @@ impl ReflectionIndex {
         enable_engine: bool,
         enable_typed: bool,
         enable_health: bool,
+        enable_reflection: bool,
     ) -> Self {
         let mut files = Vec::new();
         let mut services = Vec::new();
@@ -52,7 +53,9 @@ impl ReflectionIndex {
             }
             files.push(file);
         }
-        services.push("grpc.reflection.v1.ServerReflection".into());
+        if enable_reflection {
+            services.push("grpc.reflection.v1.ServerReflection".into());
+        }
 
         let mut files_by_name = HashMap::new();
         let mut file_by_symbol = HashMap::new();
@@ -122,8 +125,15 @@ fn plan_file_descriptor(plan: &ProtoPlan) -> FileDescriptorProto {
                 })
                 .collect(),
             options: None,
-            reserved_range: vec![],
-            reserved_name: vec![],
+            reserved_range: en
+                .reserved_tags
+                .iter()
+                .map(|&t| prost_types::enum_descriptor_proto::EnumReservedRange {
+                    start: Some(t),
+                    end: Some(t),
+                })
+                .collect(),
+            reserved_name: en.reserved_names.clone(),
         })
         .collect();
 
@@ -178,7 +188,7 @@ fn build_message_descriptor(msg: &ProtoMessage, pkg_prefix: &str) -> DescriptorP
 
     for field in &msg.fields {
         if field.scalar == ProtoScalar::StringMap {
-            let entry_name = format!("{}Entry", pascal_ident(&field.proto_name));
+            let entry_name = format!("{}Entry", to_camel(&field.proto_name, true));
             nested_types.push(DescriptorProto {
                 name: Some(entry_name.clone()),
                 field: vec![
@@ -279,7 +289,7 @@ fn engine_file_descriptor() -> FileDescriptorProto {
         ..Default::default()
     };
 
-    let mut list_req = DescriptorProto {
+    let list_req = DescriptorProto {
         name: Some("ListRequest".into()),
         field: vec![
             simple_field("namespace", 1, Type::String, Label::Optional, None),
@@ -319,7 +329,6 @@ fn engine_file_descriptor() -> FileDescriptorProto {
             .collect(),
         ..Default::default()
     };
-    let _ = &mut list_req;
 
     let rpc = |name: &str, inp: &str, out: &str, stream: bool| MethodDescriptorProto {
         name: Some(name.into()),
@@ -668,8 +677,12 @@ fn oneof_field(
 }
 
 fn json_camel(snake: &str) -> String {
+    to_camel(snake, false)
+}
+
+fn to_camel(snake: &str, capitalize_first: bool) -> String {
     let mut out = String::with_capacity(snake.len());
-    let mut upper_next = false;
+    let mut upper_next = capitalize_first;
     for ch in snake.chars() {
         if ch == '_' {
             upper_next = true;
@@ -683,18 +696,102 @@ fn json_camel(snake: &str) -> String {
     out
 }
 
-fn pascal_ident(snake: &str) -> String {
-    let mut out = String::with_capacity(snake.len());
-    let mut upper_next = true;
-    for ch in snake.chars() {
-        if ch == '_' {
-            upper_next = true;
-        } else if upper_next {
-            out.push(ch.to_ascii_uppercase());
-            upper_next = false;
-        } else {
-            out.push(ch);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        path::Path,
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn engine_proto_matches_handwritten_descriptor() {
+        let proto_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("proto");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let out_pb = std::env::temp_dir().join(format!("axion_engine_proto_{nonce}.pb"));
+
+        let protoc = protoc_bin_vendored::protoc_bin_path().unwrap();
+        let include = protoc_bin_vendored::include_path().unwrap();
+        let output = Command::new(protoc)
+            .arg("-I")
+            .arg(&proto_dir)
+            .arg("-I")
+            .arg(&include)
+            .arg(format!("--descriptor_set_out={}", out_pb.display()))
+            .arg("axion/v1/engine.proto")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "protoc failed on engine.proto:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = fs::read(&out_pb).unwrap();
+        let _ = fs::remove_file(&out_pb);
+
+        let compiled = FileDescriptorSet::decode(bytes.as_slice()).unwrap();
+        let expected = compiled
+            .file
+            .iter()
+            .find(|f| f.name.as_deref() == Some("axion/v1/engine.proto"))
+            .expect("compiled engine.proto");
+        let actual = engine_file_descriptor();
+
+        assert_eq!(actual.package, expected.package);
+        assert_eq!(actual.syntax, expected.syntax);
+
+        // Compare services and methods (names, input/output types, streaming flags).
+        let svc_sig = |fd: &FileDescriptorProto| -> Vec<_> {
+            fd.service
+                .iter()
+                .map(|s| {
+                    let methods: Vec<_> = s
+                        .method
+                        .iter()
+                        .map(|m| {
+                            (
+                                m.name.clone(),
+                                m.input_type.clone(),
+                                m.output_type.clone(),
+                                m.client_streaming.unwrap_or(false),
+                                m.server_streaming.unwrap_or(false),
+                            )
+                        })
+                        .collect();
+                    (s.name.clone(), methods)
+                })
+                .collect()
+        };
+        assert_eq!(svc_sig(&actual), svc_sig(expected));
+
+        // Compare every message and its fields (name, tag, type, label, type_name, proto3_optional).
+        let msg_sig = |fd: &FileDescriptorProto| -> Vec<_> {
+            fd.message_type
+                .iter()
+                .map(|m| {
+                    let fields: Vec<_> = m
+                        .field
+                        .iter()
+                        .map(|f| {
+                            (
+                                f.name.clone(),
+                                f.number,
+                                f.r#type,
+                                f.label,
+                                f.type_name.clone(),
+                                f.proto3_optional.unwrap_or(false),
+                            )
+                        })
+                        .collect();
+                    (m.name.clone(), fields)
+                })
+                .collect()
+        };
+        assert_eq!(msg_sig(&actual), msg_sig(expected));
     }
-    out
 }

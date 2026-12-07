@@ -5,15 +5,14 @@
 //! CRUD/routine RPCs and server-streaming `StreamList<Resource>` RPCs with zero recompilation.
 
 use crate::{
-    cursor::{build_list_query, next_cursor},
-    engine_service::authorize_and_context,
+    cursor::{build_list_query, next_cursor_from_value},
+    engine_service::{authorize_and_context, invoke_routine, rows_from_value},
     error::{status_from_code, status_from_error},
     health::unimplemented_response,
     server::{GrpcGeneration, GrpcState},
 };
 use axion_db::{
-    contract::{ErrorCode, Operation, QuerySpec, ResultSpec},
-    engine::{EngineError, HttpResult},
+    contract::{ErrorCode, Operation, QuerySpec},
     proto::{ProtoMethod, ProtoMethodKind},
 };
 use bytes::{Buf, BufMut, Bytes};
@@ -179,36 +178,21 @@ impl ServerStreamingService<Bytes> for DynamicStreamHandler {
             let ProtoMethodKind::StreamList { resource: res_id } = &method.kind else {
                 return Err(Status::unimplemented("Method is not server-streaming"));
             };
-            let resource = generation
-                .resource_index
-                .get(res_id)
-                .map(|&idx| &generation.engine.graph().resources[idx])
-                .ok_or_else(|| status_from_code(ErrorCode::NotFound, "Resource not found"))?;
+            let resource = generation.resource(res_id)?;
             let query = list_query_from_decoded(&state, &generation, resource, &input_obj)?.0;
-            let op = Operation {
-                kind: "read".into(),
-                resource: res_id.clone(),
-                query,
-                identity: Vec::new(),
-                values: Vec::new(),
-                unset: Vec::new(),
-            };
             let value = generation
                 .engine
-                .execute_http_with(op, &ctx)
+                .execute_http_with(Operation::read(res_id.clone(), query), &ctx)
                 .await
                 .map_err(status_from_error)?;
-            let rows = match value {
-                Value::Array(rows) => rows,
-                other => vec![other],
-            };
             let out_msg = method.output_type.clone();
-            let stream: Self::ResponseStream = Box::pin(futures::stream::iter(rows.into_iter().map(move |row| {
-                let obj = row.as_object().ok_or_else(|| {
-                    status_from_code(ErrorCode::Internal, "Expected JSON object row")
-                })?;
-                generation.wire.encode_message(&out_msg, obj)
-            })));
+            let stream: Self::ResponseStream =
+                Box::pin(futures::stream::iter(rows_from_value(value).into_iter().map(move |row| {
+                    let obj = row.as_object().ok_or_else(|| {
+                        status_from_code(ErrorCode::Internal, "Expected JSON object row")
+                    })?;
+                    generation.wire.encode_message(&out_msg, obj)
+                })));
             Ok(tonic::Response::new(stream))
         })
     }
@@ -224,29 +208,17 @@ async fn execute_unary(
     let graph = generation.engine.graph();
     match &method.kind {
         ProtoMethodKind::List { resource: res_id } => {
-            let resource = generation
-                .resource_index
-                .get(res_id)
-                .map(|&idx| &graph.resources[idx])
-                .ok_or_else(|| status_from_code(ErrorCode::NotFound, "Resource not found"))?;
+            let resource = generation.resource(res_id)?;
             let (query, has_cursor) =
                 list_query_from_decoded(state, generation, resource, &input)?;
             let cursor_meta = has_cursor.then(|| (query.sort.clone(), query.limit));
-            let op = Operation {
-                kind: "read".into(),
-                resource: res_id.clone(),
-                query,
-                identity: Vec::new(),
-                values: Vec::new(),
-                unset: Vec::new(),
-            };
             let rows_val = generation
                 .engine
-                .execute_http_with(op, ctx)
+                .execute_http_with(Operation::read(res_id.clone(), query), ctx)
                 .await
                 .map_err(status_from_error)?;
-            let http_res = HttpResult::Json(rows_val.clone());
-            let next = cursor_meta.and_then(|(sort, limit)| next_cursor(&http_res, &sort, limit));
+            let next = cursor_meta
+                .and_then(|(sort, limit)| next_cursor_from_value(&rows_val, &sort, limit));
             let mut resp_obj = Map::new();
             resp_obj.insert("rows".into(), rows_val);
             if let Some(c) = next {
@@ -255,68 +227,31 @@ async fn execute_unary(
             generation.wire.encode_message(&method.output_type, &resp_obj)
         }
         ProtoMethodKind::Get { resource: res_id } => {
-            let resource = generation
-                .resource_index
-                .get(res_id)
-                .map(|&idx| &graph.resources[idx])
-                .ok_or_else(|| status_from_code(ErrorCode::NotFound, "Resource not found"))?;
+            let resource = generation.resource(res_id)?;
             let identity = generation
                 .engine
                 .parse_identity(resource, input.into_iter().collect())
                 .map_err(status_from_error)?;
-            let op = Operation {
-                kind: "read".into(),
-                resource: res_id.clone(),
-                query: QuerySpec {
-                    limit: 2,
-                    result: ResultSpec {
-                        cardinality: "one".into(),
-                        field: Vec::new(),
-                    },
-                    ..Default::default()
-                },
-                identity,
-                values: Vec::new(),
-                unset: Vec::new(),
-            };
             let result = generation
                 .engine
-                .execute_http_with(op, ctx)
+                .execute_http_with(Operation::single_read(res_id.clone(), identity), ctx)
                 .await
                 .map_err(status_from_error)?;
-            if result.is_null() {
-                return Err(status_from_code(ErrorCode::NotFound, "Record not found"));
-            }
-            let obj = result
-                .as_object()
-                .ok_or_else(|| status_from_code(ErrorCode::Internal, "Expected JSON object"))?;
-            generation.wire.encode_message(&method.output_type, obj)
+            encode_record_or_not_found(generation, &method.output_type, &result)
         }
         ProtoMethodKind::Create { resource: res_id } => {
-            let op = Operation {
-                kind: "create".into(),
-                resource: res_id.clone(),
-                query: Default::default(),
-                identity: Vec::new(),
-                values: input.into_iter().collect(),
-                unset: Vec::new(),
-            };
             let result = generation
                 .engine
-                .execute_http_with(op, ctx)
+                .execute_http_with(
+                    Operation::create(res_id.clone(), input.into_iter().collect()),
+                    ctx,
+                )
                 .await
                 .map_err(status_from_error)?;
-            let obj = result
-                .as_object()
-                .ok_or_else(|| status_from_code(ErrorCode::Internal, "Expected JSON object"))?;
-            generation.wire.encode_message(&method.output_type, obj)
+            encode_record_or_not_found(generation, &method.output_type, &result)
         }
         ProtoMethodKind::Update { resource: res_id } => {
-            let resource = generation
-                .resource_index
-                .get(res_id)
-                .map(|&idx| &graph.resources[idx])
-                .ok_or_else(|| status_from_code(ErrorCode::NotFound, "Resource not found"))?;
+            let resource = generation.resource(res_id)?;
             let id_val = input.remove("__identity").ok_or_else(|| {
                 status_from_code(ErrorCode::InvalidArgument, "Update `identity` is required")
             })?;
@@ -337,48 +272,25 @@ async fn execute_unary(
                     .collect(),
                 _ => Vec::new(),
             };
-            let op = Operation {
-                kind: "update".into(),
-                resource: res_id.clone(),
-                query: Default::default(),
-                identity,
-                values: input.into_iter().collect(),
-                unset,
-            };
             let result = generation
                 .engine
-                .execute_http_with(op, ctx)
+                .execute_http_with(
+                    Operation::update(res_id.clone(), identity, input.into_iter().collect(), unset),
+                    ctx,
+                )
                 .await
                 .map_err(status_from_error)?;
-            if result.is_null() {
-                return Err(status_from_code(ErrorCode::NotFound, "Record not found"));
-            }
-            let obj = result
-                .as_object()
-                .ok_or_else(|| status_from_code(ErrorCode::Internal, "Expected JSON object"))?;
-            generation.wire.encode_message(&method.output_type, obj)
+            encode_record_or_not_found(generation, &method.output_type, &result)
         }
         ProtoMethodKind::Delete { resource: res_id } => {
-            let resource = generation
-                .resource_index
-                .get(res_id)
-                .map(|&idx| &graph.resources[idx])
-                .ok_or_else(|| status_from_code(ErrorCode::NotFound, "Resource not found"))?;
+            let resource = generation.resource(res_id)?;
             let identity = generation
                 .engine
                 .parse_identity(resource, input.into_iter().collect())
                 .map_err(status_from_error)?;
-            let op = Operation {
-                kind: "delete".into(),
-                resource: res_id.clone(),
-                query: Default::default(),
-                identity,
-                values: Vec::new(),
-                unset: Vec::new(),
-            };
             let result = generation
                 .engine
-                .execute_http_with(op, ctx)
+                .execute_http_with(Operation::delete(res_id.clone(), identity), ctx)
                 .await
                 .map_err(status_from_error)?;
             let deleted = result.as_u64().unwrap_or(1);
@@ -403,20 +315,7 @@ async fn execute_unary(
                         && &r.signature_id == signature_id
                 })
                 .ok_or_else(|| status_from_code(ErrorCode::NotFound, "Routine not found"))?;
-            let result = generation
-                .engine
-                .invoke_http_with(routine, Value::Object(input), ctx)
-                .await
-                .map_err(|err| {
-                    if matches!(err, EngineError::InvalidRecord(_)) {
-                        status_from_code(
-                            ErrorCode::Internal,
-                            "Adapter returned an invalid routine result",
-                        )
-                    } else {
-                        status_from_error(err)
-                    }
-                })?;
+            let result = invoke_routine(&generation.engine, routine, Value::Object(input), ctx).await?;
             let mut resp = Map::new();
             if !*is_void && !result.is_null() {
                 resp.insert("value".into(), result);
@@ -427,6 +326,20 @@ async fn execute_unary(
             Err(Status::internal("StreamList routed to unary handler"))
         }
     }
+}
+
+fn encode_record_or_not_found(
+    generation: &GrpcGeneration,
+    output_type: &str,
+    result: &Value,
+) -> Result<Bytes, Status> {
+    if result.is_null() {
+        return Err(status_from_code(ErrorCode::NotFound, "Record not found"));
+    }
+    let obj = result
+        .as_object()
+        .ok_or_else(|| status_from_code(ErrorCode::Internal, "Expected JSON object"))?;
+    generation.wire.encode_message(output_type, obj)
 }
 
 fn list_query_from_decoded(
@@ -452,6 +365,7 @@ fn list_query_from_decoded(
     let query = build_list_query(
         &generation.engine,
         resource,
+        &generation.engine.graph().capabilities,
         limit,
         offset,
         sort,

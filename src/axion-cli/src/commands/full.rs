@@ -42,6 +42,18 @@ fn configure(args: &FullArgs) -> Result<ServeConfig, CliError> {
         .map(str::to_owned)
         .collect();
     let listen = args.listen.clone().or_else(|| nonempty(&["AXION_LISTEN"]));
+    let grpc_bind = args
+        .grpc_bind
+        .clone()
+        .or_else(|| nonempty(&["AXION_GRPC_BIND"]));
+    let namespace = args
+        .namespace
+        .clone()
+        .or_else(|| nonempty(&["AXION_SURREAL_NAMESPACE", "SURREAL_NS"]));
+    let surreal_db = args
+        .database
+        .clone()
+        .or_else(|| nonempty(&["AXION_SURREAL_DATABASE", "SURREAL_DB"]));
     let docs = if args.no_docs {
         DocsConfig::none()
     } else if args.scalar_only {
@@ -65,6 +77,9 @@ fn configure(args: &FullArgs) -> Result<ServeConfig, CliError> {
         url,
         schemas,
         listen.as_deref().unwrap_or("127.0.0.1:8000"),
+        grpc_bind.as_deref(),
+        namespace,
+        surreal_db,
         ServerSettings {
             docs: Some(docs),
             cors: Some(true),

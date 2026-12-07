@@ -1,36 +1,17 @@
 //! Configuration, exposure policies, and builder helpers for [`super::GeneratedApi`].
 use crate::api::docs::DocsConfig;
 use axion_db::{
-    contract::{Relationship, Resource, Routine},
+    contract::Relationship,
     engine::ExecutionContext,
+};
+pub use axion_db::exposure::{
+    ExposurePolicy, OperationPredicate, ResourcePredicate, RoutinePredicate,
 };
 use axum::{
     http::{Method, request::Parts},
     response::Response,
 };
-use std::{collections::BTreeSet, future::Future, pin::Pin, sync::Arc};
-
-pub type ResourcePredicate = Arc<dyn Fn(&Resource) -> bool + Send + Sync>;
-pub type OperationPredicate = Arc<dyn Fn(&Resource, &str) -> bool + Send + Sync>;
-pub type RoutinePredicate = Arc<dyn Fn(&Routine) -> bool + Send + Sync>;
-
-/// Application exposure predicates applied before graph and route publication.
-#[derive(Clone)]
-pub struct ExposurePolicy {
-    pub resource: ResourcePredicate,
-    pub operation: OperationPredicate,
-    pub routine: RoutinePredicate,
-}
-
-impl Default for ExposurePolicy {
-    fn default() -> Self {
-        Self {
-            resource: Arc::new(|_| true),
-            operation: Arc::new(|_, _| true),
-            routine: Arc::new(|_| true),
-        }
-    }
-}
+use std::{future::Future, pin::Pin, sync::Arc};
 
 /// An asynchronous request-parts authorization hook. The hook can return its own denial response.
 pub type Authorizer = Arc<
@@ -292,9 +273,7 @@ impl GeneratedOptions {
     /// Expose all resources as read-only: disables create, update and delete routes, and
     /// routines, since a routine may write.
     pub fn read_only(mut self) -> Self {
-        self.exposure.routine = Arc::new(|_| false);
-        let prev = self.exposure.operation.clone();
-        self.exposure.operation = Arc::new(move |r, op| op == "read" && prev(r, op));
+        self.exposure = self.exposure.read_only();
         self
     }
     /// Exclude resources by name (matches either `table` or `schema.table`).
@@ -303,12 +282,7 @@ impl GeneratedOptions {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let blocked: BTreeSet<String> = names.into_iter().map(Into::into).collect();
-        let prev = self.exposure.resource.clone();
-        self.exposure.resource = Arc::new(move |r| {
-            let qualified = format!("{}.{}", r.schema, r.name);
-            !blocked.contains(&r.name) && !blocked.contains(&qualified) && prev(r)
-        });
+        self.exposure = self.exposure.exclude_resources(names);
         self
     }
     /// Exclude entire schemas from resource and routine exposure.
@@ -317,12 +291,7 @@ impl GeneratedOptions {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let blocked: BTreeSet<String> = schemas.into_iter().map(Into::into).collect();
-        let prev_res = self.exposure.resource.clone();
-        let blocked_res = blocked.clone();
-        self.exposure.resource = Arc::new(move |r| !blocked_res.contains(&r.schema) && prev_res(r));
-        let prev_rt = self.exposure.routine.clone();
-        self.exposure.routine = Arc::new(move |r| !blocked.contains(&r.schema) && prev_rt(r));
+        self.exposure = self.exposure.exclude_schemas(schemas);
         self
     }
     pub fn authorize(mut self, hook: Authorizer) -> Self {

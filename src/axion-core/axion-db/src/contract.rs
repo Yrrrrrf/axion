@@ -1241,6 +1241,68 @@ pub struct Operation {
     pub unset: Vec<String>,
 }
 impl Operation {
+    pub fn read(resource: ResourceId, query: QuerySpec) -> Self {
+        Self {
+            kind: "read".into(),
+            resource,
+            query,
+            identity: Vec::new(),
+            values: Vec::new(),
+            unset: Vec::new(),
+        }
+    }
+
+    pub fn single_read(resource: ResourceId, identity: Fields) -> Self {
+        Self {
+            kind: "read".into(),
+            resource,
+            query: QuerySpec {
+                limit: 2,
+                result: ResultSpec {
+                    cardinality: "one".into(),
+                    field: Vec::new(),
+                },
+                ..Default::default()
+            },
+            identity,
+            values: Vec::new(),
+            unset: Vec::new(),
+        }
+    }
+
+    pub fn create(resource: ResourceId, values: Fields) -> Self {
+        Self {
+            kind: "create".into(),
+            resource,
+            query: Default::default(),
+            identity: Vec::new(),
+            values,
+            unset: Vec::new(),
+        }
+    }
+
+    pub fn update(resource: ResourceId, identity: Fields, values: Fields, unset: Vec<String>) -> Self {
+        Self {
+            kind: "update".into(),
+            resource,
+            query: Default::default(),
+            identity,
+            values,
+            unset,
+        }
+    }
+
+    pub fn delete(resource: ResourceId, identity: Fields) -> Self {
+        Self {
+            kind: "delete".into(),
+            resource,
+            query: Default::default(),
+            identity,
+            values: Vec::new(),
+            unset: Vec::new(),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ContractError> {
         self.resource.validate()?;
         self.query.validate()?;

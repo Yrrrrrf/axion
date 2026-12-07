@@ -31,3 +31,6 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+protoc-bin-vendored = "3"
