@@ -18,6 +18,13 @@ def main():
     assert "url" not in config["database"]
     assert os.environ[env_key] == "mock-database-credential"
     assert os.environ[env_key] not in raw and os.environ[env_key] not in args
+    case = os.environ["AXION_TEST_CASE"]
+    database = config["database"]
+    if case == "surreal":
+        assert database["driver"] == "surrealql"
+        assert database["namespace"] == "test_ns" and database["database"] == "test_db"
+    else:
+        assert "namespace" not in database and "database" not in database
     if args[:2] == ["db", "check"]:
         return 0
     assert all(argument in args for argument in cli["args"])
@@ -26,7 +33,6 @@ def main():
     with Path(os.environ["AXION_TEST_RECORD"]).open("a") as record:
         record.write(json.dumps([address, str(config_path)]) + "\n")
 
-    case = os.environ["AXION_TEST_CASE"]
     version = contract["protocol_version"]
     if case in ("occupied", "unavailable"):
         if case == "occupied":

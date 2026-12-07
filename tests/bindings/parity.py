@@ -268,14 +268,16 @@ def check_launchers(languages, work: Path):
             "AXION_TEST_RECORD": str(record), "AXION_TEST_VERSION": version,
             "AXION_TEST_LANGUAGE": language_ids[language],
         }
-        for case in (*failures, "ready", "legacy"):
+        for case in (*failures, "ready", "legacy", "surreal"):
             record.write_text("")
             result = subprocess.run(
                 command, cwd=work, env={**env, "AXION_TEST_CASE": case},
                 capture_output=True, text=True, timeout=15,
             )
             output = result.stdout + result.stderr
-            attempt, *events = map(json.loads, record.read_text().splitlines())
+            recorded = record.read_text().splitlines()
+            assert recorded, (language, case, output)
+            attempt, *events = map(json.loads, recorded)
             assert attempt[0] == "127.0.0.1:0" and not Path(attempt[1]).exists()
             if case in failures:
                 assert result.returncode == 1 and failures[case] in output, (language, case, output)
@@ -287,7 +289,7 @@ def check_launchers(languages, work: Path):
         print(f"{language} launcher contract passed", flush=True)
 
 
-def build_go_examples(archive_path: Path, work: Path, probe_source: Path) -> tuple[Path, Path]:
+def prepare_go_consumer(archive_path: Path, work: Path) -> tuple[Path, Path]:
     dependency = work / "go-dependency"
     with tarfile.open(archive_path) as archive:
         archive.extractall(dependency, filter="data")
@@ -296,12 +298,20 @@ def build_go_examples(archive_path: Path, work: Path, probe_source: Path) -> tup
     module = "github.com/Yrrrrrf/axion/bindings/go"
     consumer = work / "go-consumer"
     consumer.mkdir()
+    for command in [
+        ["mod", "init", "axion-parity"],
+        ["mod", "edit", f"-require={module}@v0.0.0", f"-replace={module}={module_dir}"],
+    ]:
+        subprocess.run(["go", *command], cwd=consumer, env={**os.environ, "GOWORK": "off"}, check=True)
+    return consumer, module_dir
+
+
+def build_go_examples(archive_path: Path, work: Path, probe_source: Path) -> tuple[Path, Path]:
+    consumer, module_dir = prepare_go_consumer(archive_path, work)
     shutil.copy(module_dir / "examples/full.go", consumer)
     shutil.copy(probe_source, consumer)
     example, probe = work / "full-go", work / "launcher-go"
     for command in [
-        ["mod", "init", "axion-parity"],
-        ["mod", "edit", f"-require={module}@v0.0.0", f"-replace={module}={module_dir}"],
         ["build", "-o", str(example), "full.go"],
         ["build", "-o", str(probe), "launcher.go"],
     ]:

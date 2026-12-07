@@ -4,7 +4,12 @@ import sys
 from axion import Axion, AxionStartError
 
 try:
-    with Axion.start(os.environ["DATABASE_URL"], driver="mssql") as server:
+    url = os.environ["DATABASE_URL"]
+    if os.environ.get("AXION_TEST_CASE") == "surreal":
+        server = Axion.start(url, driver="surrealql", namespace="test_ns", database="test_db")
+    else:
+        server = Axion.start(url, driver="mssql")
+    with server:
         print(server.base_url, flush=True)
 except AxionStartError as error:
     print(error, file=sys.stderr)

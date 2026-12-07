@@ -11,8 +11,8 @@ axion/
 ├── Cargo.toml                            # Workspace root (v0.0.6, resolver = "3")
 ├── docs/                                 # Deep-dive docs: grpc.md, cli.md, drivers.md, packaging.md
 ├── bindings/                             # Polyglot native launchers sharing `_shared/launcher.json` (docs/packaging.md)
-│   ├── _shared/                          # Canonical launcher contract (`launcher.json` + `generate.py`)
-│   ├── dotnet/                           # Axion.Core + Axion.MSSql NuGet packages (Native AOT, ASP.NET Core hosting)
+│   ├── _shared/                          # Canonical launcher contract (`launcher.json` + `generate.rs` + `native.nu`)
+│   ├── dotnet/                           # Axion.Core, Axion.MSSql, and Axion.All NuGet packages (Native AOT, ASP.NET Core hosting)
 │   ├── go/                               # Go module embedding the native server + HTTP/gRPC launcher
 │   ├── python/                           # Python wheel (`axion-db`) + HTTP/gRPC launcher
 │   └── typescript/                       # Node.js / TypeScript package (`@yrrrrrf/axion`) + HTTP/gRPC launcher
@@ -28,7 +28,7 @@ axion/
     └── axion-drivers/
         ├── axion-postgres/               # PostgreSQL driver (sqlx/postgres, catalog introspection, pool builder, RLS set_config, array/interval/routine codecs)
         ├── axion-sqlite/                 # SQLite driver (sqlx/sqlite, PRAGMA introspection, pool builder, :memory: safety, DDL constraint parsing)
-        ├── axion-turso/                  # Turso v0.7.2 driver (STRICT tables, F32_BLOB(N) vectors, MVCC BusySnapshot -> Transient)
+        ├── axion-turso/                  # Turso v0.8.4 driver (STRICT tables, F32_BLOB(N) vectors, MVCC BusySnapshot -> Transient)
         ├── axion-surrealql/              # SurrealDB 4.0.1 driver (INFO FOR DB/TABLE, record<T> IDs, TYPE RELATION edges, UNSET, $auth, PERMISSIONS NONE filtering)
         └── axion-mssql/                  # Microsoft SQL Server driver (tiberius 0.13 + rustls + bb8, sys.* introspection, OUTPUT INSERTED.*, sp_set_session_context RLS)
 ```
@@ -105,7 +105,7 @@ flowchart TD
 | --- | --- | --- | --- | --- |
 | `axion-postgres` | `sqlx` (`postgres`) | Repeatable-read `pg_catalog` snapshot (tables, views, matviews, enums, domains, arrays, composite types, routines, triggers) | Configurable pool builder (`PostgresDriver`), cached `ResourceMeta` (`casts`, `O(1)` column index, pre-quoted SQL idents), zero-parse `RawJson` passthrough (`json_agg` / `row_to_json`), canonical `.persistent(true)` prepared statements, batched `unnest` RLS (`begin_with` → `set_config`), overloaded `/fn/*` & `/proc/*`, native array/interval/decimal/JSONB codecs, `pg_pool()`, `pg_transaction()` | SQLSTATE `23*` → `Conflict`; `40001`/`40P01`/`55P03`/`PoolTimedOut` → `Transient` |
 | `axion-sqlite` | `sqlx` (`sqlite`) | `PRAGMA database_list`, `sqlite_master`, `table_xinfo`, `index_list`, `foreign_key_list` + DDL constraint parser | Configurable pool builder (`SqliteDriver`), automatic `max_connections(1)` + disabled idle/lifetime eviction for `sqlite::memory:`, `sqlite_pool()`, `sqlite_transaction()` | Constraint (`1299`/`23*`) → `Conflict`; busy/locked (`5`/`6`/`517`/`PoolTimedOut`) → `Transient` |
-| `axion-turso` | `turso` `0.7.2` | `PRAGMA` + `list_types` + DDL vector enrichment | `STRICT` tables, `F32_BLOB(N)` / `F64_BLOB(N)` vector columns, `RETURNING *`, guaranteed `Rows` drain/drop before commit, `turso_db()` | `Busy` / `BusySnapshot` / MVCC write-write → `Transient`; constraints → `Conflict` |
+| `axion-turso` | `turso` `0.8.4` | `PRAGMA` + `list_types` + DDL vector enrichment | `STRICT` tables, `F32_BLOB(N)` / `F64_BLOB(N)` vector columns, `RETURNING *`, guaranteed `Rows` drain/drop before commit, `turso_db()` | `Busy` / `BusySnapshot` / MVCC write-write → `Transient`; constraints → `Conflict` |
 | `axion-surrealql` | `surrealdb` `=4.0.1` | `INFO FOR DB` + `INFO FOR TABLE` DDL parser (tables, fields, indexes, `fn::*` functions) | `SCHEMAFULL`/`SCHEMALESS`, `record<T>` native IDs, `TYPE RELATION` graph edges (`->rel->` / `<-rel<-` + `with_edge`), `UNSET` (`unset_fields: true`), `ExecutionContext` (`namespace`/`database`/`token`/`session`), `.check()?` on every query, `surreal_client()` | `AlreadyExists` / unique → `Conflict`; `TransactionConflict` → `Transient` |
 | `axion-mssql` | `tiberius` `0.13` (`rustls`) + `bb8` | `sys.schemas`, `sys.objects`, `sys.columns`, `sys.types`, `sys.indexes`, `sys.foreign_keys`, `sys.check_constraints`, `sys.triggers` | Configurable `bb8` pool builder (`MssqlDriver`), `mssql://` / `sqlserver://` & ADO.NET parser, `OUTPUT INSERTED.*` mutations, `OFFSET ... FETCH NEXT`, `sp_set_session_context` RLS (auto-cleared on commit/rollback), `mssql_pool()` | Error `2601`/`2627`/`547` → `Conflict`; `1205`/`1222`/`4060`/`40197`/`40501`/`40613`/`49918`/pool timeout → `Transient` |
 
@@ -211,7 +211,7 @@ All macros expand through `axion::__private` (overridable via `crate = "..."`), 
 | `sqlite` | Yes | `axion-sqlite`, `sqlx/sqlite` |
 | `display` | Yes | `owo-colors`, `comfy-table` |
 | `macros` | Yes | `axion-macros` (`syn 3`, `quote`, `proc-macro2`) |
-| `turso` | No | `axion-turso`, `turso 0.7.2` |
+| `turso` | No | `axion-turso`, `turso 0.8.4` |
 | `surrealql` | No | `axion-surrealql`, `surrealdb =4.0.1` (`protocol-http`, `protocol-ws` — remote client only, fast build) |
 | `surrealql-mem` | No | `surrealql` + `surrealdb/kv-mem` (embedded in-memory SurrealDB engine) |
 | `mssql` | No | `axion-mssql`, `tiberius 0.13` (`rustls` + `bb8` — zero OpenSSL) |

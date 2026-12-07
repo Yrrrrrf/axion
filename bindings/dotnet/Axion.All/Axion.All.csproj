@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Axion API server with PostgreSQL, SQLite, SQL Server, SurrealDB, and Turso drivers.</Description>
+    <AxionExecutable Condition="'$(AxionExecutable)' == ''">$(MSBuildThisFileDirectory)../dist/linux-x64/axion-all</AxionExecutable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Axion.Core" Version="[$(Version)]" />
+    <None Include="$(AxionExecutable)" Pack="true" PackagePath="runtimes/linux-x64/native/" />
+  </ItemGroup>
+  <Target Name="RequireAxionExecutable" BeforeTargets="GenerateNuspec">
+    <Error Condition="!Exists('$(AxionExecutable)')" Text="Build the server first: $(AxionExecutable) is missing." />
+  </Target>
+</Project>

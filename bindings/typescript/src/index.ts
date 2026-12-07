@@ -6,12 +6,16 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { launcher } from "./launcher.generated.js";
 
-export type Driver = "postgres" | "mssql";
+export type Driver = "postgres" | "mssql" | "sqlite" | "turso" | "surrealql";
 
 export interface AxionOptions {
   driver: Driver;
   databaseUrl: string;
   schemas?: string[];
+  /** Required for SurrealDB. */
+  namespace?: string;
+  /** Required for SurrealDB. */
+  database?: string;
   listen?: string;
   grpcListen?: string;
   settings?: Record<string, unknown>;
@@ -73,7 +77,13 @@ export async function startAxion(options: AxionOptions): Promise<AxionServer> {
     const config = join(directory, "server.json");
     await writeFile(config, JSON.stringify({
       server: { bind: options.listen ?? launcher.DefaultBind },
-      database: { driver: options.driver, url_env: launcher.DatabaseUrlEnv, schemas: options.schemas },
+      database: {
+        driver: options.driver,
+        url_env: launcher.DatabaseUrlEnv,
+        schemas: options.schemas,
+        namespace: options.namespace,
+        database: options.database,
+      },
       api: options.settings,
     }), { mode: 0o600 });
     const executable = locateExecutable(options.executable);

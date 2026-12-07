@@ -28,11 +28,12 @@ casing, and `full.cs` mirrors `examples/full.rs`.
 | Option types | `settings.rs` | packaging | `Axion.Core` |
 | Table types and client | the database schema | `axion-<driver> generate` | consumer project |
 
-Driver executables are built with their driver feature and `remote`.
+`Axion.MSSql` builds the SQL Server driver with `remote` and `grpc`. `Axion.All` packages the same all-driver build as Go, Python, and TypeScript and makes it available to .NET as `axion-all`.
 
 ```text
 bindings/dotnet/Axion.Core/      hand-written helper and generated option types
 bindings/dotnet/Axion.MSSql/     connect methods and native executable
+bindings/dotnet/Axion.All/       all-driver native executable
 ```
 
 ## Precedence
@@ -123,7 +124,7 @@ End-to-end checks:
 | Recipe | Does |
 |---|---|
 | `just gen` / `just gen --check` | write or verify the schema and generated types |
-| `just pkg mssql` | container build, then `dotnet pack` into `dist/nuget/` |
+| `just pkg mssql` / `just pkg all` | container build, then `dotnet pack` into `dist/nuget/` |
 | `just consume <project>` | copy the packages into `<project>/vendor/` and pin their version |
 | `just e2e <project>` | run the project's `test/axion/e2e.sh`: pod, checks, teardown |
 

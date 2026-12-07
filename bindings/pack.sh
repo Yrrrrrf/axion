@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the PostgreSQL and SQL Server executable once for all bindings.
+# Build the all-driver executable once for the Go, Python, and TypeScript packages.
 set -euo pipefail
 
 target=${1:-all}
@@ -10,14 +10,15 @@ esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
-source "$here/_shared/native.sh"
-version=$(axion_workspace_version "$repo")
+native="$here/_shared/native.nu"
+axion_all_features=$(nu "$native" all-features)
+version=$(nu "$native" version "$repo")
 dist="$here/dist"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$dist" "$work/native"
 
-axion_build_native "$repo" "$work/native" axion postgres,mssql,remote
+nu "$native" build "$repo" "$work/native" axion "$axion_all_features"
 
 if [[ "$target" == all ]]; then
   mkdir -p "$work/typescript/bin" "$work/python/src/axion/bin"

@@ -17,4 +17,4 @@ pkg-bindings target="all":
 # Generate the launcher contract and binding constants, or pass --check.
 [group('bindings')]
 gen-bindings *args:
-    ^uv run --no-project bindings/_shared/generate.py {{args}}
+    ^cargo run --locked --quiet -p axion-cli --bin gen-bindings -- {{args}}

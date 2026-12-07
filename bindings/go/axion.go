@@ -23,8 +23,11 @@ import (
 type Driver string
 
 const (
-	Postgres Driver = "postgres"
-	MSSQL    Driver = "mssql"
+	Postgres  Driver = "postgres"
+	MSSQL     Driver = "mssql"
+	SQLite    Driver = "sqlite"
+	Turso     Driver = "turso"
+	SurrealQL Driver = "surrealql"
 )
 
 // Options configures the server and its startup report.
@@ -32,6 +35,8 @@ type Options struct {
 	Driver      Driver
 	DatabaseURL string
 	Schemas     []string
+	Namespace   string // Required for SurrealDB.
+	Database    string // Required for SurrealDB.
 	Listen      string
 	GrpcListen  string
 	Settings    map[string]any
@@ -174,12 +179,19 @@ func Start(ctx context.Context, options Options) (*Server, error) {
 	if err != nil {
 		return nil, &StartError{Err: fmt.Errorf("find Axion executable: %w", err)}
 	}
+	database := map[string]any{
+		"driver": options.Driver, "url_env": launcherDatabaseUrlEnv, "schemas": options.Schemas,
+	}
+	if options.Namespace != "" {
+		database["namespace"] = options.Namespace
+	}
+	if options.Database != "" {
+		database["database"] = options.Database
+	}
 	config, err := json.Marshal(map[string]any{
-		"server": map[string]any{"bind": options.Listen},
-		"database": map[string]any{
-			"driver": options.Driver, "url_env": launcherDatabaseUrlEnv, "schemas": options.Schemas,
-		},
-		"api": options.Settings,
+		"server":   map[string]any{"bind": options.Listen},
+		"database": database,
+		"api":      options.Settings,
 	})
 	if err != nil {
 		return nil, err

@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 from ._launcher_generated import LAUNCHER
 
-Driver = Literal["postgres", "mssql"]
+Driver = Literal["postgres", "mssql", "sqlite", "turso", "surrealql"]
 __all__ = ["Axion", "AxionError", "AxionStartError", "Driver", "docs_preset", "exec_full"]
 
 
@@ -136,6 +136,8 @@ class Axion:
         *,
         driver: Driver,
         schemas: list[str] | None = None,
+        namespace: str | None = None,
+        database: str | None = None,
         listen: str = LAUNCHER["DefaultBind"],
         grpc_listen: str | None = None,
         settings: dict[str, object] | None = None,
@@ -144,14 +146,20 @@ class Axion:
         log_filter: str = LAUNCHER["DefaultLogFilter"],
         executable: str | Path | None = None,
     ) -> "Axion":
+        """Start Axion. SurrealDB requires both namespace and database."""
         executable = _executable(executable)
+        database_settings: dict[str, object] = {
+            "driver": driver, "url_env": LAUNCHER["DatabaseUrlEnv"], "schemas": schemas or [],
+        }
+        if namespace is not None:
+            database_settings["namespace"] = namespace
+        if database is not None:
+            database_settings["database"] = database
         with TemporaryDirectory(prefix="axion-") as directory:
             config = Path(directory) / "server.json"
             config.write_text(json.dumps({
                 "server": {"bind": listen},
-                "database": {
-                    "driver": driver, "url_env": LAUNCHER["DatabaseUrlEnv"], "schemas": schemas or [],
-                },
+                "database": database_settings,
                 "api": settings or {},
             }), encoding="utf-8")
             args = [

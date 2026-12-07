@@ -2,6 +2,7 @@
 
 [package]
 name = "axion-cli"
+default-run = "axion"
 version.workspace = true
 edition.workspace = true
 description = "Native CLI for Axion: code generation, schema export, and standalone API serving"
@@ -15,6 +16,10 @@ categories = ["command-line-utilities", "database"]
 [[bin]]
 name = "axion"
 path = "src/main.rs"
+
+[[bin]]
+name = "gen-bindings"
+path = "../../bindings/_shared/generate.rs"
 
 [features]
 default = ["remote", "sqlite", "postgres"]

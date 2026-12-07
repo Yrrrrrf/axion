@@ -31,6 +31,8 @@ public sealed class GeneratedApi : IAsyncDisposable
     private readonly string[] _schemas;
     private readonly GeneratedOptions _options;
     private readonly PoolConfig? _pool;
+    private readonly string? _namespace;
+    private readonly string? _database;
     private readonly Queue<string> _recentLog = new();
     private Process? _process;
     private HttpClient? _http;
@@ -38,7 +40,7 @@ public sealed class GeneratedApi : IAsyncDisposable
 
     private GeneratedApi(
         string executable, string driver, string databaseUrl, string[] schemas,
-        GeneratedOptions options, PoolConfig? pool)
+        GeneratedOptions options, PoolConfig? pool, string? @namespace, string? database)
     {
         _executable = executable;
         _driver = driver;
@@ -46,6 +48,8 @@ public sealed class GeneratedApi : IAsyncDisposable
         _schemas = schemas;
         _options = options;
         _pool = pool;
+        _namespace = @namespace;
+        _database = database;
     }
 
     /// <summary>Receives the server's log lines. Defaults to standard error.</summary>
@@ -67,14 +71,34 @@ public sealed class GeneratedApi : IAsyncDisposable
     /// For driver packages: check that the database is reachable with
     /// <paramref name="executable"/> and return a server that is not yet listening.
     /// </summary>
-    public static async Task<GeneratedApi> ConnectAsync(
+    public static Task<GeneratedApi> ConnectAsync(
         string executable, string driver, string databaseUrl, string[]? schemas = null,
         GeneratedOptions? options = null, PoolConfig? pool = null,
+        CancellationToken cancellationToken = default) =>
+        ConnectCoreAsync(executable, driver, databaseUrl, schemas, options, pool,
+            null, null, cancellationToken);
+
+    /// <summary>Check the SurrealDB connection and select its namespace and database.</summary>
+    public static Task<GeneratedApi> ConnectSurrealAsync(
+        string executable, string databaseUrl, string @namespace, string database,
+        string[]? schemas = null, GeneratedOptions? options = null,
         CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(@namespace);
+        ArgumentException.ThrowIfNullOrWhiteSpace(database);
+        return ConnectCoreAsync(executable, "surrealql", databaseUrl, schemas, options, null,
+            @namespace, database, cancellationToken);
+    }
+
+    private static async Task<GeneratedApi> ConnectCoreAsync(
+        string executable, string driver, string databaseUrl, string[]? schemas,
+        GeneratedOptions? options, PoolConfig? pool, string? @namespace, string? database,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(databaseUrl);
         var api = new GeneratedApi(
-            Locate(executable), driver, databaseUrl, schemas ?? [], options ?? new(), pool);
+            Locate(executable), driver, databaseUrl, schemas ?? [], options ?? new(), pool,
+            @namespace, database);
         await api.RunAsync(["db", "check"], cancellationToken);
         return api;
     }
@@ -411,6 +435,10 @@ public sealed class GeneratedApi : IAsyncDisposable
             ["url_env"] = LauncherContract.DatabaseUrlEnv,
             ["schemas"] = schemas,
         };
+        if (_namespace is not null)
+            database["namespace"] = _namespace;
+        if (_database is not null)
+            database["database"] = _database;
         _pool?.AddTo(database);
         var config = new JsonObject
         {

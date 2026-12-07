@@ -1,7 +1,10 @@
 import { AxionStartError, startAxion } from "@yrrrrrf/axion";
 
 try {
-  const server = await startAxion({ driver: "mssql", databaseUrl: process.env.DATABASE_URL! });
+  const databaseUrl = process.env.DATABASE_URL!;
+  const server = await startAxion(process.env.AXION_TEST_CASE === "surreal"
+    ? { driver: "surrealql", databaseUrl, namespace: "test_ns", database: "test_db" }
+    : { driver: "mssql", databaseUrl });
   console.log(server.baseUrl);
   await server.close();
 } catch (error) {

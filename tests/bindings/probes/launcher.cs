@@ -3,8 +3,10 @@ using Axion;
 
 try
 {
-    await using var server = await GeneratedApi.ConnectMSSqlAsync(
-        Environment.GetEnvironmentVariable("DATABASE_URL")!);
+    var url = Environment.GetEnvironmentVariable("DATABASE_URL")!;
+    await using var server = Environment.GetEnvironmentVariable("AXION_TEST_CASE") == "surreal"
+        ? await GeneratedApi.ConnectSurrealAsync("axion-mssql", url, "test_ns", "test_db")
+        : await GeneratedApi.ConnectMSSqlAsync(url);
     await server.StartAsync();
     Console.WriteLine(server.BaseAddress);
     return 0;

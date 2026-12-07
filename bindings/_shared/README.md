@@ -6,6 +6,8 @@ Axion’s .NET, TypeScript, Python, and Go bindings start the same CLI under the
 
 Use the command and options in `executable` from the contract. The config file is JSON with `server`, `database`, and optional `api` sections. Put the database URL in the child’s environment using `database_url_env`, and refer to that variable as `database.url_env` in the config. The `api_schema` entry describes server settings.
 
+For `database.driver = "surrealql"`, include `database.namespace` and `database.database`. The CLI validates these fields when it loads the config for both connection checks and server startup.
+
 ```json
 {
   "server": { "bind": "127.0.0.1:0" },
@@ -38,7 +40,7 @@ Use a current Axion executable when overriding the binary for a foreground examp
 ## Add a binding
 
 1. Choose its package format, executable location, supported drivers, and report language.
-2. Add a renderer to [generate.py](generate.py) for the shared values. Use the same generated flags, environment variable, defaults, and event names in the new launcher.
+2. Add a renderer to [generate.rs](generate.rs) for the shared values. Use the same generated flags, environment variable, defaults, and event names in the new launcher.
 3. Add the package to the [conformance runner](../../tests/bindings/README.md). It checks the installed runtime with a stand-in executable before running against live databases.
 
-After changing the Rust protocol, run `just gen-bindings`. Use `just gen-bindings --check` to detect stale generated files. The [native build helper](native.sh) builds portable executables for both packaging recipes.
+After changing the Rust protocol, run `just gen-bindings`. Use `just gen-bindings --check` to detect stale generated files. The [native build helper](native.nu) builds portable executables for both packaging recipes.

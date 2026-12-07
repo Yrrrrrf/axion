@@ -13,8 +13,8 @@ pkg driver:
 
 # Point a .NET project at the freshly packed packages
 [group('dotnet')]
-consume project:
-    ^bash bindings/dotnet/consume.sh {{project}}
+consume project package="Axion.MSSql":
+    ^bash bindings/dotnet/consume.sh {{project}} {{package}}
 
 # Run a consumer project's end-to-end checks (podman)
 [group('dotnet')]

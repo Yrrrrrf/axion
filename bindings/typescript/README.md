@@ -1,7 +1,7 @@
 # Axion for TypeScript
 
 The package starts Axion's Rust server from Node.js and exposes its HTTP address. It
-ships a Linux x64 glibc executable with PostgreSQL and SQL Server enabled.
+ships a Linux x64 glibc executable with PostgreSQL, SQLite, SQL Server, SurrealDB, and Turso enabled.
 
 Build a local tarball from the repository root with `just pkg-bindings`, then install
 it into your project with `npm install /path/to/axion/bindings/dist/yrrrrrf-axion-0.0.6.tgz`.
@@ -26,6 +26,8 @@ try {
 to a free loopback port. Settings are the keys in the `api` section of
 [`settings.schema.json`](../dotnet/settings.schema.json). Set `AXION_BIN` to use a
 local build of the executable.
+
+For SurrealDB, set `driver: "surrealql"` and pass `namespace` and `database` to `startAxion`.
 
 Use `axion generate --graph axion.schema.json --target client --out axion.ts`
 and pass `server.baseUrl` to the generated `createAxionClient({ baseUrl })` for

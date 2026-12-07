@@ -10,6 +10,7 @@ stops it, and talks to it over HTTP. It works with Native AOT.
 | Package | Database |
 |---|---|
 | `Axion.MSSql` | Microsoft SQL Server |
+| `Axion.All` | PostgreSQL, SQLite, SQL Server, SurrealDB, and Turso |
 | `Axion.Core` | Shared runtime; installed with a driver package |
 
 Linux x64 only for now.
@@ -24,6 +25,13 @@ await using var api = await GeneratedApi.ConnectMSSqlAsync(
     "Server=127.0.0.1,1433;Database=app;User Id=sa;Password=…;TrustServerCertificate=true",
     ["dbo"]);
 api.PrintDetails();                 // tables, triggers and the route tree, with C# types
+await api.ServeAsync("127.0.0.1:8000");
+```
+
+Build `Axion.All` locally with `just pkg all`. With this package, use `GeneratedApi.ConnectAsync("axion-all", driver, databaseUrl)` for PostgreSQL, SQLite, SQL Server, or Turso. For SurrealDB, pass the namespace and database explicitly.
+
+```csharp
+await using var api = await GeneratedApi.ConnectSurrealAsync("axion-all", databaseUrl, "a_hub", "a_hub");
 await api.ServeAsync("127.0.0.1:8000");
 ```
 

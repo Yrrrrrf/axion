@@ -1,7 +1,7 @@
 # Axion for Go
 
 The Go module starts Axion as a child process and exposes an HTTP client. The local package
-embeds the Linux x64 glibc executable with PostgreSQL and SQL Server enabled.
+embeds the Linux x64 glibc executable with PostgreSQL, SQLite, SQL Server, SurrealDB, and Turso enabled.
 
 From the Axion checkout, run `just pkg-bindings go`. Extract the resulting archive and add the
 module to an existing Go project.
@@ -37,6 +37,8 @@ Axion. `Request` decodes JSON into your structs and returns an `*axion.HTTPError
 code, and detail for unsuccessful responses. Use `BaseURL` and `Client` for custom HTTP requests.
 The `Settings` map accepts the keys under `api` in
 [`settings.schema.json`](../dotnet/settings.schema.json).
+
+For SurrealDB, use `axion.SurrealQL` and set `Options.Namespace` and `Options.Database`.
 
 Run [`examples/full.go`](examples/full.go) from the extracted module or copy it into your project.
 
