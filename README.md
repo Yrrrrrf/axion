@@ -152,17 +152,22 @@ See [docs/grpc.md](docs/grpc.md) for the full gRPC architecture, wire mapping, a
 ### From C# and .NET
 
 `Axion.MSSql` runs the Axion server next to your app, with a typed client and ASP.NET Core
-hosting. See [bindings/dotnet/README.md](bindings/dotnet/README.md), and
+hosting. `Axion.All` includes all five database drivers. See [bindings/dotnet/README.md](bindings/dotnet/README.md), and
 [docs/packaging.md](docs/packaging.md) for how the packages are built.
 
 ### From Node.js, Python, and Go
 
-Build the local npm package, Python wheel, and Go module archive with `just pkg-bindings`.
-Each includes Axion for Linux x64 with PostgreSQL and SQL Server. The [TypeScript binding](bindings/typescript/README.md)
+The local npm package, Python wheel, and Go module archive include Axion for Linux x64
+with all five database drivers. The [TypeScript binding](bindings/typescript/README.md)
 works with the generated client. The [Python binding](bindings/python/README.md) runs with `uv`
-and provides a JSON HTTP client. The [Go binding](bindings/go/README.md) uses the Go standard
-library. The [cross-language example checks](tests/bindings/README.md) compare all three
-examples with the Rust and C# examples.
+and provides a JSON HTTP client. The [Go binding](bindings/go/README.md) uses the Go standard library.
+
+### From Kotlin and Java
+
+`just pkg-bindings kotlin` builds `io.github.yrrrrrf:axion-kotlin` into `bindings/dist/maven`.
+The JVM binding uses JDK 17 or later and packages the same all-driver Linux x64 executable.
+Run `just pkg-bindings` to build the npm, Python, Go, and JVM packages together.
+[Kotlin and Java examples](bindings/kotlin/README.md)
 
 ### Documentation
 

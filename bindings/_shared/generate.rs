@@ -312,6 +312,37 @@ fn render_csharp(values: &[(&'static str, RuntimeValue)]) -> String {
     out
 }
 
+fn render_kotlin(values: &[(&'static str, RuntimeValue)], presets: &Value) -> String {
+    let literal = |value: &str| serde_json::to_string(value).unwrap().replace('$', "\\$");
+    let mut out = format!(
+        "// {HEADER}\npackage io.github.yrrrrrf.axion\n\ninternal object LauncherContract {{\n"
+    );
+    for (key, value) in values {
+        match value {
+            RuntimeValue::StrList(items) => {
+                let args: Vec<_> = items.iter().map(|item| literal(item)).collect();
+                writeln!(out, "    val {key} = listOf({})", args.join(", ")).unwrap();
+            }
+            RuntimeValue::Str(value) => {
+                writeln!(out, "    const val {key} = {}", literal(value)).unwrap();
+            }
+            RuntimeValue::Int(value) => {
+                writeln!(out, "    const val {key} = {value}").unwrap();
+            }
+        }
+    }
+    out.push_str("\n    val DocsPresets = mapOf(\n");
+    for (name, preset) in presets.as_object().expect("docs presets") {
+        writeln!(out, "        {} to mapOf(", literal(name)).unwrap();
+        for (setting, value) in preset.as_object().expect("docs preset settings") {
+            writeln!(out, "            {} to {value},", literal(setting)).unwrap();
+        }
+        out.push_str("        ),\n");
+    }
+    out.push_str("    )\n}\n");
+    out
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -377,6 +408,10 @@ fn main() -> ExitCode {
         (
             "bindings/dotnet/Axion.Core/LauncherContract.g.cs",
             render_csharp(&values).into_bytes(),
+        ),
+        (
+            "bindings/kotlin/src/main/kotlin/io/github/yrrrrrf/axion/LauncherContract.kt",
+            render_kotlin(&values, presets).into_bytes(),
         ),
     ];
 

@@ -8,9 +8,9 @@ Run the main five-engine check from the Axion repo root. Pass your local A-Hub t
 just verify-ahub ~/Downloads/ahub-test-server
 ```
 
-The recipe builds the Go archive, npm package, Python wheel, and `Axion.All` NuGet package, then installs them in temporary consumers. It runs A-Hub’s native verification and tests Rust, Go, TypeScript, Python, and C# against each selected engine. Each launch runs the HTTP contract, checks gRPC health, and shuts down. The SurrealDB checks also verify resource exclusion and schedule writes. Run logs and `matrix.json` are kept in the temporary log directory printed at startup. Disposable databases and consumers are removed when the run ends.
+The recipe builds the Go archive, npm package, Python wheel, Kotlin Maven package, and `Axion.All` NuGet package, then installs them in temporary consumers. It runs A-Hub’s native verification and tests Rust, Go, TypeScript, Python, C#, and Kotlin against each selected engine. Each launch runs the HTTP contract, checks gRPC health, and shuts down. The SurrealDB checks also verify resource exclusion and schedule writes. Run logs and `matrix.json` are kept in the temporary log directory printed at startup. Disposable databases and consumers are removed when the run ends.
 
-Use Linux x64 with Podman, Nushell, Hurl, `curl` with HTTP/2 support, Node.js and npm, Go, uv, and the .NET 10 SDK or newer. Use A-Hub’s existing SQL Server license setting in its `.env`, or set `ACCEPT_EULA=Y` after accepting the license.
+Use Linux x64 with Podman, Nushell, Hurl, `curl` with HTTP/2 support, Node.js and npm, Go, uv, a JDK 17 or newer, Gradle 8.14, and the .NET 10 SDK or newer. Use A-Hub’s existing SQL Server license setting in its `.env`, or set `ACCEPT_EULA=Y` after accepting the license.
 
 Pass engine names for a targeted run. Use `--bindings-dir` to test existing packages from a directory containing `dist/` and `dotnet/dist/`.
 
@@ -45,7 +45,7 @@ The recovery budget measures from the restart command until HTTP and gRPC respon
 
 `parity.py` installs the selected packages in a temporary directory and builds the Go example
 from a separate consumer module. Podman starts isolated PostgreSQL and SQL Server fixtures on free
-loopback ports. The suite compares `full.ts`, `full.py`, and `full.go` against `full.rs` on
+loopback ports. The suite compares `full.ts`, `full.py`, `full.go`, and `full.kt` against `full.rs` on
 PostgreSQL and the Native AOT build of `full.cs` on SQL Server.
 
 It checks the startup report, route counts, schema graph, seeded rows, readiness, CORS, docs
@@ -91,7 +91,15 @@ uv run --no-project tests/bindings/parity.py \
   --npm bindings/dist/yrrrrrf-axion-0.0.6.tgz \
   --wheel bindings/dist/axion_db-0.0.6-py3-none-linux_x86_64.whl \
   --go-package bindings/dist/axion-go-0.0.6.tar.gz \
+  --kotlin-repo bindings/dist/maven \
   --csharp-probe bindings/dotnet/dist/parity-probe/launcher
 ```
 
 To check Go by itself, build with `just pkg-bindings go` and pass only `--go-package`.
+
+To check Kotlin's launcher protocol and the Java SQLite smoke test independently, run:
+
+```sh
+just pkg-bindings kotlin
+uv run --no-project tests/bindings/parity.py --launcher-only --kotlin-repo bindings/dist/maven
+```

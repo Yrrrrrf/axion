@@ -550,9 +550,11 @@ def package_fingerprints(bindings: Path, package: Path, server: str):
         native / f"axion-go-{version}.tar.gz": f"axion-go-{version}/axion-linux-amd64",
         native / f"yrrrrrf-axion-{version}.tgz": "package/bin/axion",
         native / f"axion_db-{version}-py3-none-linux_x86_64.whl": f"axion_db-{version}.data/purelib/axion/bin/axion",
+        native / "maven/io/github/yrrrrrf/axion-kotlin" / version / f"axion-kotlin-{version}.jar":
+            "io/github/yrrrrrf/axion/linux-x64/axion",
     }
     for file, entry in bundled.items():
-        if file.suffix == ".whl":
+        if file.suffix in (".whl", ".jar"):
             with ZipFile(file) as archive, archive.open(entry) as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
         else:

@@ -62,6 +62,10 @@ def main():
         event["driver"] = "unexpected"
     elif case == "url":
         event["url"] = "file:///private"
+    elif case in ("grpc", "grpc-url"):
+        assert args[args.index(cli["grpc_bind"]) + 1] == "127.0.0.1:0"
+        event["url"] = "http://0.0.0.0:12345"
+        event["grpc_url"] = "http://[::]:54321" if case == "grpc" else "file:///private"
     print('{"note":"ready"}', flush=True)
     print(json.dumps(event), flush=True)
     print("fixture ready event written", flush=True)

@@ -179,7 +179,7 @@ pub struct LauncherArgs {
     #[arg(long)]
     pub exit_on_stdin_close: bool,
 
-    /// Language whose type names --details shows: rust, csharp, typescript, python or go
+    /// Language whose type names --details shows: rust, csharp, typescript, python, go or kotlin
     #[arg(long, default_value = "rust")]
     pub types: String,
 }

@@ -17,6 +17,7 @@ pub enum Language {
     TypeScript,
     Python,
     Go,
+    Kotlin,
 }
 
 impl FromStr for Language {
@@ -29,8 +30,9 @@ impl FromStr for Language {
             "typescript" | "ts" => Ok(Self::TypeScript),
             "python" | "py" => Ok(Self::Python),
             "go" | "golang" => Ok(Self::Go),
+            "kotlin" | "kt" => Ok(Self::Kotlin),
             other => Err(format!(
-                "unknown language `{other}` (expected rust, csharp, typescript, python or go)"
+                "unknown language `{other}` (expected rust, csharp, typescript, python, go or kotlin)"
             )),
         }
     }
@@ -44,6 +46,7 @@ impl Language {
             Self::TypeScript => "TypeScript",
             Self::Python => "Python",
             Self::Go => "Go",
+            Self::Kotlin => "Kotlin",
         }
     }
 
@@ -59,11 +62,12 @@ impl Language {
             Self::TypeScript => typescript_type(ty),
             Self::Python => python_type(ty),
             Self::Go => return go_type(ty),
+            Self::Kotlin => kotlin_type(ty),
             Self::Rust => return rust_type_name(ty, sql_hint, enum_name),
         };
         match self {
             _ if !ty.nullable => base,
-            Self::CSharp => format!("{base}?"),
+            Self::CSharp | Self::Kotlin => format!("{base}?"),
             Self::Python if base == "Any" => base,
             Self::Python => format!("{base} | None"),
             _ if base == "unknown" => base,
@@ -208,6 +212,31 @@ fn go_type(ty: &LogicalType) -> String {
     } else {
         scalar.into()
     }
+}
+
+/// Kotlin types of the JSON values, including nullable list elements.
+fn kotlin_type(ty: &LogicalType) -> String {
+    match ty.kind.as_str() {
+        "integer" => match ty.bits {
+            Some(bits) if bits <= 16 => "Short",
+            Some(32) => "Int",
+            _ => "Long",
+        },
+        "number" => "Double",
+        "boolean" => "Boolean",
+        "string" | "enum" | "decimal" | "uuid" | "date" | "time" | "datetime" | "duration"
+        | "binary" => "String",
+        "array" | "set" => {
+            let element = ty.element.as_deref().map_or_else(
+                || "JsonElement".into(),
+                |el| Language::Kotlin.type_name(el, None, None),
+            );
+            return format!("List<{element}>");
+        }
+        "object" => "JsonObject",
+        _ => "JsonElement",
+    }
+    .into()
 }
 
 /// Maps a [`LogicalType`] (with optional SQL type hint and enum name) to its Rust equivalent.

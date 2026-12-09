@@ -117,7 +117,7 @@ Other targets: `settings-schema`, `csharp-options`, `launcher-contract` (these t
 
 ## 5. Launcher Protocol (`--ready-json` & `--exit-on-stdin-close`)
 
-Language bindings (`.NET`, `TypeScript`, `Python`, `Go`) spawn `axion serve --ready-json --exit-on-stdin-close`:
+Language bindings (`.NET`, `TypeScript`, `Python`, `Go`, and `Kotlin`) spawn `axion serve --ready-json --exit-on-stdin-close`:
 - Emits a single-line JSON `ready` event on stdout once bound:
   ```json
   {"event":"ready","protocol_version":1,"version":"0.0.6","driver":"postgres","url":"http://127.0.0.1:41234","grpc_url":"http://127.0.0.1:41235"}

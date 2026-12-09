@@ -18,7 +18,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-from parity import ROOT, get, poll, prepare_go_consumer
+from parity import ROOT, get, poll, prepare_go_consumer, prepare_kotlin_consumer
 
 
 DRIVERS = {
@@ -84,12 +84,15 @@ def install_consumers(bindings: Path, work: Path, logs: Path):
     run_logged(["dotnet", "restore", "--source", dotnet / "nuget", "--source", "https://api.nuget.org/v3/index.json",
                 "--ignore-failed-sources"], logs / "dotnet-restore.log", cwd=cs)
     run_logged(["dotnet", "build", "--no-restore", "--output", "out"], logs / "dotnet-build.log", cwd=cs)
+    with (logs / "kotlin-build.log").open("w") as output:
+        java = prepare_kotlin_consumer(dist / "maven", work, PROBES / "Start.kt", output=output)
     return {
         "Rust": [dotnet / "linux-x64/axion-all"],
         "Go": [go_bin],
         "TypeScript": ["node", ts / "start.mts"],
         "Python": [python, work / "start.py"],
         "C#": ["dotnet", cs / "out/Consumer.dll"],
+        "Kotlin": [*java, "axion.probe.StartKt"],
     }
 
 
@@ -321,7 +324,7 @@ def main():
     ahub = args.ahub.resolve()
     if not (ahub / "tests/http/run.nu").is_file():
         parser.error(f"A-Hub test runner not found in {ahub}")
-    for tool in ("just", "nu", "podman", "hurl", "curl", "go", "npm", "node", "dotnet"):
+    for tool in ("just", "nu", "podman", "hurl", "curl", "go", "npm", "node", "dotnet", "gradle", "java"):
         if shutil.which(tool) is None:
             parser.error(f"{tool} is required on PATH")
 

@@ -179,6 +179,7 @@ When `--ready-json` is enabled, the launcher `Ready` event includes `"grpc_url":
 - **Python:** `Axion.start(..., grpc_listen="127.0.0.1:0")` → `server.grpc_url`
 - **TypeScript:** `startAxion({ ..., grpcListen: "127.0.0.1:0" })` → `server.grpcUrl`
 - **Go:** `axion.Start(ctx, axion.Options{ ..., GrpcListen: "127.0.0.1:0" })` → `server.GrpcURL`
+- **Kotlin:** `Axion.start(AxionOptions(..., grpcListen = "127.0.0.1:0"))` → `server.grpcUrl`
 - **.NET:** `api.StartAsync(grpcAddress: "127.0.0.1:0")` → `api.GrpcAddress`
 
 ### CLI: Generate `.proto` + Maintain Lockfile

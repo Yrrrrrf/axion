@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -150,7 +151,12 @@ def observe(command, mode, docs, envfile, schema, work, language):
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
                 raise
-    assert process.returncode in ((0, -signal.SIGTERM) if language in ("Rust", "C#") else (0,))
+    exit_codes = {
+        "Rust": (0, -signal.SIGTERM),
+        "C#": (0, -signal.SIGTERM),
+        "Kotlin": (0, 128 + signal.SIGTERM),
+    }
+    assert process.returncode in exit_codes.get(language, (0,))
     try:
         get(base_url + "/health/live")
     except URLError:
@@ -171,10 +177,11 @@ def main():
     parser.add_argument("--npm", type=Path)
     parser.add_argument("--wheel", type=Path)
     parser.add_argument("--go-package", type=Path)
+    parser.add_argument("--kotlin-repo", type=Path, help="local Maven repository containing axion-kotlin")
     parser.add_argument("--launcher-only", action="store_true", help="skip the live database fixtures")
     args = parser.parse_args()
-    if not (args.npm or args.wheel or args.go_package):
-        parser.error("provide at least one of --npm, --wheel, or --go-package")
+    if not (args.npm or args.wheel or args.go_package or args.kotlin_repo):
+        parser.error("provide at least one of --npm, --wheel, --go-package, or --kotlin-repo")
     with TemporaryDirectory(prefix="axion-parity-") as directory:
         work = Path(directory)
         languages = []
@@ -200,7 +207,26 @@ def main():
             example, probe = build_go_examples(args.go_package, work, probe_dir / "launcher.go")
             languages.append(("Go", [str(example)]))
             probes.append(("Go", [str(probe)]))
+        if args.kotlin_repo:
+            java = prepare_kotlin_consumer(
+                args.kotlin_repo, work, ROOT / "bindings/kotlin/examples/full.kt",
+                probe_dir / "kotlin/Launcher.kt", probe_dir / "kotlin/JavaSmoke.java",
+            )
+            languages.append(("Kotlin", [*java, "io.github.yrrrrrf.axion.examples.FullKt"]))
+            probes.append(("Kotlin", [*java, "axion.probe.LauncherKt"]))
         check_launchers(probes, work)
+        if args.kotlin_repo:
+            db = work / "jvm-smoke.db"
+            with sqlite3.connect(db) as connection:
+                connection.executescript("""
+                    CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                    INSERT INTO items VALUES (1, 'Sample item');
+                """)
+            subprocess.run(
+                [*java, "axion.probe.JavaSmoke", f"sqlite:{db}"],
+                check=True, timeout=30,
+                env={key: value for key, value in os.environ.items() if key != "AXION_BIN"},
+            )
         if args.launcher_only:
             return
         for driver, reference, baseline in [("postgres", "Rust", args.rust), ("mssql", "C#", args.csharp)]:
@@ -253,7 +279,7 @@ def check_launchers(languages, work: Path):
     executable.write_text(f"#!{sys.executable}\n" + (ROOT / "tests/bindings/launcher_child.py").read_text())
     executable.chmod(0o755)
     record = work / "launcher-record.jsonl"
-    language_ids = {"TypeScript": "typescript", "Python": "python", "Go": "go", "C#": "csharp"}
+    language_ids = {"TypeScript": "typescript", "Python": "python", "Go": "go", "C#": "csharp", "Kotlin": "kotlin"}
     failures = {
         "version": "Unsupported Axion launcher protocol version",
         "driver": "unexpected driver",
@@ -268,7 +294,9 @@ def check_launchers(languages, work: Path):
             "AXION_TEST_RECORD": str(record), "AXION_TEST_VERSION": version,
             "AXION_TEST_LANGUAGE": language_ids[language],
         }
-        for case in (*failures, "ready", "legacy", "surreal"):
+        failed_cases = failures | ({"grpc-url": "invalid HTTP gRPC URL"} if language == "Kotlin" else {})
+        successes = ("ready", "legacy", "surreal", "grpc") if language == "Kotlin" else ("ready", "legacy", "surreal")
+        for case in (*failed_cases, *successes):
             record.write_text("")
             result = subprocess.run(
                 command, cwd=work, env={**env, "AXION_TEST_CASE": case},
@@ -279,8 +307,8 @@ def check_launchers(languages, work: Path):
             assert recorded, (language, case, output)
             attempt, *events = map(json.loads, recorded)
             assert attempt[0] == "127.0.0.1:0" and not Path(attempt[1]).exists()
-            if case in failures:
-                assert result.returncode == 1 and failures[case] in output, (language, case, output)
+            if case in failed_cases:
+                assert result.returncode == 1 and failed_cases[case] in output, (language, case, output)
                 flag = "true" if case == "occupied" else "false"
                 assert f"occupied={flag}" in output, (language, case, output)
             else:
@@ -317,6 +345,23 @@ def build_go_examples(archive_path: Path, work: Path, probe_source: Path) -> tup
     ]:
         subprocess.run(["go", *command], cwd=consumer, env={**os.environ, "GOWORK": "off"}, check=True)
     return example, probe
+
+
+def prepare_kotlin_consumer(repository: Path, work: Path, *sources: Path, output=None):
+    consumer = work / "kotlin-consumer"
+    consumer.mkdir()
+    shutil.copy(ROOT / "tests/bindings/probes/kotlin/build.gradle.kts", consumer)
+    for source in sources:
+        language = "java" if source.suffix == ".java" else "kotlin"
+        directory = consumer / "src/main" / language
+        directory.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, directory)
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    subprocess.run([
+        "gradle", "--no-daemon", "--refresh-dependencies", "-p", str(consumer), "runtime",
+        f"-PaxionVersion={version}", f"-PaxionRepository={repository.resolve()}",
+    ], check=True, stdout=output, stderr=subprocess.STDOUT if output else None, timeout=180)
+    return ["java", "-cp", str(consumer / "build/runtime/*")]
 
 
 if __name__ == "__main__":

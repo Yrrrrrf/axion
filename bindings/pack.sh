@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build the all-driver executable once for the Go, Python, and TypeScript packages.
+# Build the all-driver executable once for the Go, Python, TypeScript, and Kotlin packages.
 set -euo pipefail
 
 target=${1:-all}
 case "$target" in
-  all|go) ;;
-  *) echo "usage: pack.sh [all|go]" >&2; exit 2 ;;
+  all|go|kotlin) ;;
+  *) echo "usage: pack.sh [all|go|kotlin]" >&2; exit 2 ;;
 esac
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -40,6 +40,20 @@ if [[ "$target" == all ]]; then
   )
   sed -i -E "s/^version = .*/version = \"$version\"/" "$work/python/pyproject.toml"
   uv build --wheel --out-dir "$dist" "$work/python"
+fi
+
+if [[ "$target" == all || "$target" == kotlin ]]; then
+  mkdir -p "$work/kotlin"
+  cp "$here/kotlin/"{build.gradle.kts,settings.gradle.kts} "$work/kotlin/"
+  cp -r "$here/kotlin/src" "$work/kotlin/"
+  gradle --no-daemon -p "$work/kotlin" publishAxionPublicationToBindingsRepository \
+    -PaxionVersion="$version" -PaxionExecutable="$work/native/axion" \
+    -PaxionLicense="$repo/LICENSE" -PaxionRepository="$dist/maven"
+  echo "Built $dist/maven/io/github/yrrrrrf/axion-kotlin/$version"
+fi
+
+if [[ "$target" == kotlin ]]; then
+  exit 0
 fi
 
 module="axion-go-$version"

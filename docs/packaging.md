@@ -28,7 +28,10 @@ casing, and `full.cs` mirrors `examples/full.rs`.
 | Option types | `settings.rs` | packaging | `Axion.Core` |
 | Table types and client | the database schema | `axion-<driver> generate` | consumer project |
 
-`Axion.MSSql` builds the SQL Server driver with `remote` and `grpc`. `Axion.All` packages the same all-driver build as Go, Python, and TypeScript and makes it available to .NET as `axion-all`.
+`Axion.MSSql` builds the SQL Server driver with `remote` and `grpc`. `Axion.All` packages the same all-driver build as Go, Python, TypeScript, and Kotlin and makes it available to .NET as `axion-all`.
+
+`just pkg-bindings kotlin` packages the JVM library and native executable as
+`io.github.yrrrrrf:axion-kotlin` in `bindings/dist/maven`. The recipe uses Gradle and the JDK.
 
 ```text
 bindings/dotnet/Axion.Core/      hand-written helper and generated option types
@@ -91,7 +94,7 @@ A language helper passes its own `--types` value; type names come from `axion-db
 
 ## Local build rules
 
-The .NET, TypeScript, Python, and Go launchers use the [shared launcher contract](bindings/_shared/README.md).
+The .NET, TypeScript, Python, Go, and Kotlin launchers use the [shared launcher contract](../bindings/_shared/README.md).
 `just gen-bindings --check` verifies their generated constants against the Rust CLI.
 
 - **Build in a container.** Binaries built under Nix load from `/nix/store` and will not run

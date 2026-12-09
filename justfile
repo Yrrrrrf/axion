@@ -8,7 +8,7 @@ import 'scripts/check.just'
 import 'scripts/deploy.just'
 import 'scripts/dotnet.just'
 
-# Build the local npm, Python, and Go packages. Pass "go" for Go only.
+# Build the local npm, Python, Go, and Kotlin packages. Pass "go" or "kotlin" for one.
 [group('bindings')]
 [script('bash')]
 pkg-bindings target="all":

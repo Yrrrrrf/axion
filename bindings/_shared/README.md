@@ -1,6 +1,6 @@
 # Axion Launcher Contract
 
-Axion’s .NET, TypeScript, Python, and Go bindings start the same CLI under their native process APIs. The CLI owns the launcher protocol and generates [launcher.json](launcher.json), which records the flags, environment variable, timeouts, startup codes, docs presets, and API settings schema.
+Axion’s .NET, TypeScript, Python, Go, and Kotlin bindings start the same CLI under their native process APIs. The CLI owns the launcher protocol and generates [launcher.json](launcher.json), which records the flags, environment variable, timeouts, startup codes, docs presets, and API settings schema.
 
 ## Start a server from a binding
 
@@ -24,7 +24,7 @@ Drain both output streams while keeping stdin open. Stdout can contain report te
 
 | Event | Fields | Behavior |
 | --- | --- | --- |
-| `ready` | `protocol_version`, `url`, `version`, `driver` | Check the protocol and requested driver before using the HTTP URL. The CLI advertises a loopback URL for wildcard binds. |
+| `ready` | `protocol_version`, `url`, `version`, `driver`, optional `grpc_url` | Check the protocol and requested driver before using the reported URLs. The CLI advertises loopback URLs for wildcard binds. |
 | `startup_error` | `protocol_version`, `code`, `message` | Fail startup and use `code` for decisions such as whether to try a fallback port. Human diagnostics also go to stderr. |
 
 Existing executables can emit the earlier `ready` event with no `protocol_version`. The adapters accept that form and normalize wildcard URLs when needed. A versioned event with an unsupported protocol version fails startup. The .NET binding also checks the executable’s Axion release version against the managed package.
@@ -33,7 +33,7 @@ Close the child’s stdin when the caller disposes or cancels startup. Wait for 
 
 ## Run a foreground example
 
-The four `full` examples forward their arguments to the bundled `axion full` command. The CLI loads `.env`, resolves PostgreSQL and SQL Server connection settings, selects docs, and handles the default port fallback once. A named file overrides inherited values. The nearest implicit `.env` fills in missing values.
+The `full` examples forward their arguments to the bundled `axion full` command. The CLI loads `.env`, resolves PostgreSQL and SQL Server connection settings, selects docs, and handles the default port fallback once. A named file overrides inherited values. The nearest implicit `.env` fills in missing values.
 
 Use a current Axion executable when overriding the binary for a foreground example. Programmatic launchers keep the config-based `serve` protocol and its legacy ready-event support.
 
