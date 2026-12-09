@@ -10,7 +10,7 @@ class AxionWheel(bdist_wheel):
         if get_platform() != "linux-x86_64":
             raise RuntimeError("Axion currently packages a Linux x86-64 executable")
         if not Path("src/axion/bin/axion").is_file():
-            raise RuntimeError("Build the Axion executable with bindings/pack.sh first")
+            raise RuntimeError("Build the Axion executable with bindings/pack.nu first")
         super().finalize_options()
         self.root_is_pure = False
 

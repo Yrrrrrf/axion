@@ -9,12 +9,12 @@ gen *args:
 # Build a driver's server in a container and pack it into bindings/dotnet/dist/nuget
 [group('dotnet')]
 pkg driver:
-    ^bash bindings/dotnet/pack.sh {{driver}}
+    ^nu bindings/dotnet/pack.nu {{driver}}
 
 # Point a .NET project at the freshly packed packages
 [group('dotnet')]
 consume project package="Axion.MSSql":
-    ^bash bindings/dotnet/consume.sh {{project}} {{package}}
+    ^nu bindings/dotnet/consume.nu {{project}} {{package}}
 
 # Run a consumer project's end-to-end checks (podman)
 [group('dotnet')]

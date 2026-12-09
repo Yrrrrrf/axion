@@ -35,59 +35,51 @@ coverage *args:
 
 [doc('Run black-box Hurl HTTP contract tests against the compiled axion CLI binary')]
 [group('test')]
+[script]
 hurl:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    command -v hurl >/dev/null 2>&1 || { echo "error: 'hurl' is not installed on PATH" >&2; exit 1; }
-    cargo build --quiet -p axion-cli
-    tmpdir="$(mktemp -d)"
-    server_pid=""
-    cleanup() {
-        [[ -n "$server_pid" ]] && kill "$server_pid" 2>/dev/null || true
-        rm -rf "$tmpdir"
+    if (which hurl | is-empty) { error make {msg: "'hurl' is not installed on PATH"} }
+    ^cargo build --quiet -p axion-cli
+    let tmp = (mktemp -d)
+    try {
+        let db = ($tmp | path join "contract.db")
+        stor open | query db "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, note TEXT)"
+        stor open | query db "INSERT INTO items (name, note) VALUES ('Sample item', 'seeded')"
+        stor export --file-name $db | ignore
+
+        let config = ($tmp | path join "axion.toml")
+        {
+            server: {bind: "127.0.0.1:0"}
+            database: {driver: "sqlite", url: $"sqlite:($db)"}
+            api: {title: "Axion Hurl Contract", metadata: true, health: true}
+        } | to toml | save $config
+
+        let log = ($tmp | path join "stderr.log")
+        let server = (job spawn { ^./target/debug/axion serve --config $config o> ($tmp | path join "stdout.log") e> $log })
+        try {
+            mut base = ""
+            for _ in 1..50 {
+                sleep 100ms
+                # The summary header: `<title> <version> at http://… (N routes mounted)`
+                let found = if ($log | path exists) {
+                    open --raw $log | parse --regex ' at (?<url>http://\S+) .*routes mounted\)'
+                } else { [] }
+                if ($found | is-not-empty) {
+                    $base = $found.0.url
+                    break
+                }
+            }
+            if ($base | is-empty) {
+                let output = if ($log | path exists) { open --raw $log } else { "" }
+                error make {msg: $"axion serve failed to become ready\n($output)"}
+            }
+            ^hurl --test --variable $"base=($base)" tests/contract/api.hurl
+        } finally {
+            # The job is already gone if the server exited on its own.
+            if $server in (job list | get id) { job kill $server }
+        }
+    } finally {
+        rm -r -f $tmp
     }
-    trap cleanup EXIT
-    seed_sql="CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, note TEXT); INSERT INTO items (name, note) VALUES ('Sample item', 'seeded');"
-    if command -v sqlite3 >/dev/null 2>&1; then
-        sqlite3 "$tmpdir/contract.db" "$seed_sql"
-    elif command -v python3 >/dev/null 2>&1; then
-        python3 -c "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit()" "$tmpdir/contract.db" "$seed_sql"
-    elif command -v bun >/dev/null 2>&1; then
-        bun -e "import { Database } from 'bun:sqlite'; const db = new Database(process.argv[1]); db.exec(process.argv[2]); db.close();" "$tmpdir/contract.db" "$seed_sql"
-    else
-        echo "error: need 'sqlite3', 'python3', or 'bun' to seed the temporary SQLite fixture" >&2
-        exit 1
-    fi
-    cat > "$tmpdir/axion.toml" <<EOF
-    [server]
-    bind = "127.0.0.1:0"
-
-    [database]
-    driver = "sqlite"
-    url = "sqlite:$tmpdir/contract.db"
-
-    [api]
-    title = "Axion Hurl Contract"
-    metadata = true
-    health = true
-    EOF
-    ./target/debug/axion serve --config "$tmpdir/axion.toml" >"$tmpdir/stdout.log" 2>"$tmpdir/stderr.log" &
-    server_pid=$!
-    base_url=""
-    for _ in $(seq 1 50); do
-        # The summary header: `<title> <version> at http://… (N routes mounted)`
-        if grep -q " at http://.* routes mounted)" "$tmpdir/stderr.log"; then
-            base_url="$(grep -m1 -o " at http://[^ ]*" "$tmpdir/stderr.log" | sed "s/^ at //")"
-            break
-        fi
-        sleep 0.1
-    done
-    if [[ -z "$base_url" ]]; then
-        echo "error: axion serve failed to become ready" >&2
-        cat "$tmpdir/stderr.log" >&2
-        exit 1
-    fi
-    hurl --test --variable "base=$base_url" tests/contract/api.hurl
 
 [doc('Run the cross-database Axion benchmark CLI (e.g. `just bench surql --only expand_d1 --diff`)')]
 [group('test')]

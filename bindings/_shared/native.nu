@@ -38,25 +38,3 @@ export def axion-build-native [
         ' bash $features $executable
     ]
 }
-
-# CLI entrypoints so bash packers can also call `nu bindings/_shared/native.nu <all-features|version|build> ...`.
-export def "main all-features" [] {
-    print $AXION_ALL_FEATURES
-}
-
-export def "main version" [repo: path] {
-    print (axion-workspace-version $repo)
-}
-
-export def "main build" [
-    repo: path
-    output: path
-    executable: string
-    features: string
-] {
-    axion-build-native $repo $output $executable $features
-}
-
-def main [] {
-    error make {msg: "usage: native.nu <version <repo> | build <repo> <output> <executable> <features>>"}
-}

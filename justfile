@@ -10,9 +10,8 @@ import 'scripts/dotnet.just'
 
 # Build the local npm, Python, Go, and Kotlin packages. Pass "go" or "kotlin" for one.
 [group('bindings')]
-[script('bash')]
 pkg-bindings target="all":
-    bash bindings/pack.sh {{quote(target)}}
+    ^nu bindings/pack.nu {{quote(target)}}
 
 # Generate the launcher contract and binding constants, or pass --check.
 [group('bindings')]

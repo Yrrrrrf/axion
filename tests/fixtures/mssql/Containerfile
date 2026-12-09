@@ -1,12 +1,15 @@
+FROM ghcr.io/nushell/nushell:0.116.1-alpine AS nushell
+
 FROM mcr.microsoft.com/mssql/server:2022-latest
 
 ENV ACCEPT_EULA=Y MSSQL_PID=Developer
 
 USER root
+COPY --from=nushell /usr/bin/nu /usr/bin/nu
 RUN mkdir -p /opt/axion-db
-COPY schema.sql entrypoint.sh /opt/axion-db/
-RUN chmod 755 /opt/axion-db/entrypoint.sh && chmod 644 /opt/axion-db/schema.sql
+COPY schema.sql entrypoint.nu /opt/axion-db/
+RUN chmod 755 /opt/axion-db/entrypoint.nu && chmod 644 /opt/axion-db/schema.sql
 
 USER mssql
 EXPOSE 1433
-ENTRYPOINT ["/opt/axion-db/entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/nu", "/opt/axion-db/entrypoint.nu"]
